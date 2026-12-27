@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod looks;
+pub mod ocr;
 
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};

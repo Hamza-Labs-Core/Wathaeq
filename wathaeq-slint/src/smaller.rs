@@ -64,6 +64,7 @@ fn not_made(err: &Error) -> Said {
 /// Everything a copy is made from.
 struct Job {
     flatten: bool,
+    scans: Option<Vec<usize>>,
     edit: EditSession,
     consent: bool,
     source: PathBuf,
@@ -73,6 +74,48 @@ struct Job {
 
 impl Job {
     fn run(&self, show: &mut dyn FnMut(f32)) -> Said {
+        if let Some(pages) = &self.scans {
+            let (copy, count) = match wathaeq_render::ocr::searchable(
+                &self.edit,
+                pages,
+                self.consent,
+                &self.stop,
+                show,
+            ) {
+                Ok(Some(result)) => result,
+                Ok(None) => {
+                    return done(
+                        "No scanned text recognized. No copy made.".into(),
+                        "لم يُتعرّف على نص ممسوح. لم تُنشأ نسخة.".into(),
+                    )
+                }
+                Err(Error::Cancelled) => return not_made(&Error::Cancelled),
+                Err(_) => {
+                    return failed(
+                        "Couldn’t create the searchable PDF.",
+                        "تعذّر إنشاء ملف قابل للبحث.",
+                    )
+                }
+            };
+            if self.stop.load(Ordering::Relaxed) {
+                return not_made(&Error::Cancelled);
+            }
+            return match self.writer.searchable(&self.source, &copy.bytes) {
+                Ok(path) => {
+                    let name = name_of(&path);
+                    unclear(
+                        done(
+                            format!(
+                                "Recognized text on {count} scanned pages. Open {name} to search."
+                            ),
+                            format!("عدد الصفحات التي تعرّفنا على نصها {count}. افتح {name} للبحث."),
+                        ),
+                        copy.unclear,
+                    )
+                }
+                Err(err) => not_written(&err),
+            };
+        }
         if self.flatten {
             tracing::debug!("Starting flattened PDF export");
             let bytes = match self.edit.flattened(self.consent, &self.stop, show) {
@@ -131,7 +174,7 @@ struct Shrinker {
 }
 
 impl Shrinker {
-    fn start(&self, flatten: bool) -> Result<(), Option<Said>> {
+    fn start(&self, flatten: bool, scope: Option<i32>) -> Result<(), Option<Said>> {
         let win = self.weak.upgrade().ok_or(None)?;
         let tabs = self.tabs.upgrade().ok_or(None)?;
         let ui = win.global::<Shrinking>();
@@ -153,7 +196,17 @@ impl Shrinker {
             }
             s.edit.snapshot()
         };
+        let scans = scope.map(|choice| match choice {
+            0 => vec![(win.get_current_page().max(1) - 1) as usize],
+            1 => state.borrow().selected_pages.iter().copied().collect(),
+            _ => (0..edit.page_count()).collect(),
+        });
+        if scans.as_ref().is_some_and(Vec::is_empty) {
+            return Err(Some(failed("Select pages first.", "حدّد الصفحات أولًا.")));
+        }
+        ui.set_recognizing(scans.is_some());
         let job = Job {
+            scans,
             flatten,
             consent,
             edit,
@@ -219,13 +272,19 @@ pub(crate) fn set_writer(tabs: &Rc<TabSet>, win: &ViewerWindow, writer: Arc<dyn 
     ui.set_available(true);
     let s = Rc::clone(&shrinker);
     ui.on_start(move || {
-        if let (Err(Some(said)), Some(win)) = (s.start(false), s.weak.upgrade()) {
+        if let (Err(Some(said)), Some(win)) = (s.start(false, None), s.weak.upgrade()) {
             say(&win, said);
         }
     });
     let s = Rc::clone(&shrinker);
     ui.on_flatten(move || {
-        if let (Err(Some(said)), Some(win)) = (s.start(true), s.weak.upgrade()) {
+        if let (Err(Some(said)), Some(win)) = (s.start(true, None), s.weak.upgrade()) {
+            say(&win, said);
+        }
+    });
+    let s = Rc::clone(&shrinker);
+    ui.on_recognize(move |scope| {
+        if let (Err(Some(said)), Some(win)) = (s.start(false, Some(scope)), s.weak.upgrade()) {
             say(&win, said);
         }
     });

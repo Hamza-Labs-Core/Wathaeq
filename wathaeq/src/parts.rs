@@ -72,6 +72,12 @@ impl PartsWriter for BesideSource {
         })
     }
 
+    fn searchable(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        first_free(source, "searchable.pdf", |path| {
+            edited_copy::create_new(path, bytes)
+        })
+    }
+
     fn flattened(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         first_free(source, "flattened.pdf", |path| {
             edited_copy::create_new(path, bytes)

@@ -39,3 +39,27 @@ By default, you do not need to write the text exactly as it appears:
 Click **Copy** or press <kbd>Ctrl+C</kbd> to copy the text you selected. See [Read a PDF](03-read-a-pdf.md#copy-text).
 
 There is no Replace. Wathaeq does not change the text of a page.
+
+## Recognize text in scanned pages
+
+1. Press <kbd>Ctrl+K</kbd>, type OCR and choose **Recognize text in scanned pages (OCR)**.
+2. Choose the current page, selected pages or all pages. For a range, select pages in the organizer first. Use <kbd>Tab</kbd> and <kbd>Enter</kbd> to choose, or **Stop** during recognition.
+3. Open the searchable copy beside the original. Press <kbd>Ctrl+F</kbd> to find words. You can select and copy them. Save and Save As retain the invisible text.
+
+Recognition runs on your device without uploading anything. It skips pages with six or more non-space characters and avoids duplicating short headings. The original stays intact. Digital signatures lose validity in the copy. Check the words against the picture, especially names and numbers. Handwriting, photographs, unfamiliar fonts and faint or touching letters can produce wrong or missing words.
+
+From a terminal, use `wathaeq ocr input.pdf --pages 2-5 -o searchable.pdf`. Omit `--pages` for the whole document.
+
+## Recognition sample results
+
+These are small synthetic tests of the recognizer, using fonts also used for its letter samples. They do not predict accuracy on paper scans. The tests render connected 12-point lines at 25 or 50 pixels per em, with an extra 38-pixel line. The degraded line has a 1 in 80 slope, a 3 by 3 blur and one black pixel every 503 pixels. Character error rate (CER) counts insertions, deletions and substitutions divided by reference characters, excluding spaces. Word accuracy uses one minus the same error rate on whole words. Words are compared in picture order with letters in reading order.
+
+| Sample | CER | Word accuracy |
+| --- | --- | --- |
+| Noto Naskh Arabic, 300 dpi | 0/23 (0%) | 6/6 (100%) |
+| Noto Naskh Arabic, 150 dpi | 0/23 (0%) | 6/6 (100%) |
+| Noto Naskh Arabic, 300 dpi degraded | 2/23 (8.7%) | 4/6 (66.7%) |
+| Noto Naskh Arabic, 38 pixels | 2/35 (5.7%) | 6/7 (85.7%) |
+| Alexandria Arabic, 300 dpi | 0/21 (0%) | 6/6 (100%) |
+| Alexandria Arabic, PDF and both digit sets | 0/20 (0%) | 5/5 (100%) |
+| Alexandria English and digits | 1/13 (7.7%) | 2/3 (66.7%) |
