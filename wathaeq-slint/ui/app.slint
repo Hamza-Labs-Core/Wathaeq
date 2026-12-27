@@ -40,7 +40,7 @@ import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
     PrintState, PrintRow, PrintRowKind, PrintPanel, StateIcon, StateKind,
-    CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
+    CaretKeys, MaktabSettings, SettingsWindow as KitSettings, SettingsRow, SettingsSection, SettingsSwitch, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
     RecentFile, RecentFiles,
     FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog,
 } from "@maktab-kit/kit.slint";
@@ -49,7 +49,46 @@ import {
 // the tooltip state, which tests read the shown tooltip from).
 export { SearchRow, DocumentProperties, ContentEditor, Linking, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, CloseWaits, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
-export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
+export { FileNames, CaretKeys, MaktabSettings, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
+
+export component SettingsWindow inherits KitSettings {
+    in property <bool> remember-reading: true;
+    in property <bool> reading-error;
+    in property <bool> places-cleared;
+    callback remember-places(bool);
+    callback clear-places();
+    private property <string> remember-label: Tokens.rtl ? "تذكّر آخر موضع للقراءة" : "Remember last reading place";
+    private property <string> clear-label: Tokens.rtl ? "مسح مواضع القراءة المحفوظة" : "Clear saved reading places";
+    private property <string> result: root.reading-error
+        ? (Tokens.rtl ? "تعذّر حفظ التغيير." : "Could not save the change.")
+        : root.places-cleared ? (Tokens.rtl ? "مُسحت مواضع القراءة." : "Reading places cleared.") : "";
+    SettingsSection {
+        title: Tokens.rtl ? "وثائق" : "Wathaeq";
+        remember-row := SettingsRow {
+            label: root.remember-label;
+            hint: Tokens.rtl ? "يؤدي إيقافه إلى مسح المواضع على هذا الجهاز." : "Turning this off clears places on this device.";
+            SettingsSwitch {
+                label: root.remember-label;
+                description: root.result != "" ? root.result : remember-row.hint;
+                checked: root.remember-reading;
+                toggled(on) => { root.remember-places(on); }
+            }
+        }
+        SettingsRow {
+            label: root.clear-label;
+            hint: root.result;
+            accessible-role: groupbox;
+            accessible-label: root.result;
+            accessible-live-region: polite;
+            Button {
+                text: Tokens.rtl ? "مسح" : "Clear";
+                accessible-label: root.clear-label;
+                accessible-description: root.result;
+                clicked => { root.clear-places(); }
+            }
+        }
+    }
+}
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -221,6 +260,7 @@ export component ViewerWindow inherits Window {
     // What an update brings back: how far the view is into the current page (in page points),
     // the sideways position and the selected text as "page from to".
     out property <float> page-offset: view.page-offset;
+    out property <bool> restoring-place: view.restoring-place;
     out property <float> sideways: view.sideways;
     callback selected-range() -> string;
     callback select-range-again(int, int, int);

@@ -151,6 +151,7 @@ pub(crate) fn install(win: &ViewerWindow) {
             ui.set_dark(look.dark);
             ui.set_rtl(look.rtl);
         },
+        opened: crate::tabs::reading::settings,
     }
     #[cfg(feature = "winit")]
     listen(win, |_, _| {});

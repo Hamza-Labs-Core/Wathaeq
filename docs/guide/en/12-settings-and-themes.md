@@ -10,6 +10,14 @@ Language, theme and dark page are in Settings. They are one choice for all Makta
 
 A choice applies at once. You do not have to save it.
 
+## Reopen a file where you left off
+
+**Remember last reading place** is on by default. When you switch tabs, close a file or quit Wathaeq, it saves your page, scroll position and zoom or fit choice on this computer. Open the same file again to resume. If the file now has fewer pages, you return to the last available page.
+
+In **Settings**, under **Wathaeq**, choose **Clear saved reading places** to forget all positions. Wathaeq can save new places as you continue reading. Turn off **Remember last reading place** to clear them and stop saving. Use <kbd>Tab</kbd> to reach either control and <kbd>Space</kbd> to activate it.
+
+Wathaeq keeps up to 100 places. This is separate from **Open these files next time** and the list of recent files.
+
 ## Language
 
 Choose Arabic, English or **Same as system**, the language of your computer. Until you choose, Wathaeq follows the system.

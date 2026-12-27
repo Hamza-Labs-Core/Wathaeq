@@ -611,6 +611,9 @@ export component WathaeqViewer inherits Rectangle {
     }
 
     public function report() {
+        // The list can still report the previous document's viewport while it replaces
+        // the rows. Do not let that transient position choose the current page.
+        if root.restoring-place { return; }
         root.scrolled(root.view-top, root.view-height, root.scale, root.gap / 1px);
     }
     changed view-top => { root.report(); }
@@ -622,12 +625,21 @@ export component WathaeqViewer inherits Rectangle {
         return root.single-page-mode || page < 0 ? 0px : root.page-top(page);
     }
     // How far the view is into the current page, in page points.
-    out property <float> page-offset: (root.view-top - root.seen-top(root.current-page - 1) / 1px) / root.scale;
+    // Closing again during layout must save the intended offset, not a clamped viewport.
+    out property <float> page-offset: root.restoring-place ? root.back-offset
+        : (root.view-top - root.seen-top(root.current-page - 1) / 1px) / root.scale;
     out property <float> sideways: pan.value;
 
     // Return to a place saved by an earlier window. The pages must have been laid out at the
     // window's own size first, so this is done again shortly after the window appears.
     private property <int> back-page;
+    out property <bool> restoring-place: root.back-page > 0;
+    // A newly populated list can clamp content-y to zero using its old (empty)
+    // extent. Land again as soon as the new rows have been measured.
+    private property <length> book-height: book.content-height;
+    changed book-height => {
+        if root.restoring-place { root.go-back(); }
+    }
     private property <float> back-offset;
     private property <float> back-sideways;
     private property <bool> back-invert;
@@ -677,6 +689,7 @@ export component WathaeqViewer inherits Rectangle {
         triggered => {
             root.go-back();
             root.back-page = 0;
+            root.report();
         }
     }
     changed current-page => {

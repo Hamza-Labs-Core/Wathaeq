@@ -5889,6 +5889,7 @@ dependencies = [
  "maktab-kit",
  "miniz_oxide 0.8.9",
  "pdf-writer 0.16.0",
+ "sha2 0.10.9",
  "slint",
  "slint-build",
  "tracing",

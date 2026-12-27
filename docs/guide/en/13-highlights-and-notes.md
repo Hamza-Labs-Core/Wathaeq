@@ -43,7 +43,7 @@ This text lies on top of the page. The text that was already in the file does no
 
 - Click a comment on the page or in the list to select it.
 - Click a color to change it.
-- Click **Delete** to remove it. Replies to it go with it, and the line at the bottom says so.
+- Click <kbd>Delete</kbd> to remove it. Replies to it go with it, and the line at the bottom says so.
 - **Undo** and **Redo** take back one change at a time.
 
 ## Reply to a comment
@@ -74,17 +74,17 @@ Comments are saved the same way as other changes. See [Save](10-save.md). Other 
 
 ## Edit page content
 
-On the page you want, press **Ctrl+K** and run **Edit page content**. Use **Tab** to reach **Next item**. Items follow the order in which the PDF draws them. The panel gives the item number and the total.
+On the page you want, press <kbd>Ctrl+K</kbd> and run **Edit page content**. Use <kbd>Tab</kbd> to reach **Next item**. Items follow the order in which the PDF draws them. The panel gives the item number and the total.
 
-- For text, edit the whole field and press **Enter**. Arabic letters join automatically. The panel tells you when a substitute font was used. Check that longer text fits.
-- For a picture, choose **Replace picture** and select a PNG, JPEG, WebP or TIFF. The new picture fills the old frame. To move it, enter two percentages separated by a space and press **Enter**. For example, `10 -5` moves it right by a tenth of its width and down by a twentieth of its height along the picture’s axes.
-- **Remove** takes this occurrence off the page. Press **Esc** to close, check the result, then undo or save. For confidential information use [Black out](20-black-out.md). Removing an item can leave the original data in the file.
+- For text, edit the whole field and press <kbd>Enter</kbd>. Arabic letters join automatically. The panel tells you when a substitute font was used. Check that longer text fits.
+- For a picture, choose **Replace picture** and select a PNG, JPEG, WebP or TIFF. The new picture fills the old frame. To move it, enter two percentages separated by a space and press <kbd>Enter</kbd>. For example, `10 -5` moves it right by a tenth of its width and down by a twentieth of its height along the picture’s axes.
+- **Remove** takes this occurrence off the page. Press <kbd>Esc</kbd> to close, check the result, then undo or save. For confidential information use [Black out](20-black-out.md). Removing an item can leave the original data in the file.
 
 The editor lists simple, separate text runs and individual picture references. It skips complex fonts and layouts, pictures inside groups and text within scans.
 
 ## Find and share comments
 
-Open **Comments** and use **Tab** to reach **Find text or author**. Use @ before a name to search authors only, or enter part of a comment, then choose a kind. Use the arrow keys and **Enter** to sort by page, author, kind or newest first. Clear the search and choose **All kinds** to restore the list.
+Open **Comments** and use <kbd>Tab</kbd> to reach **Find text or author**. Use @ before a name to search authors only, or enter part of a comment, then choose a kind. Use the arrow keys and <kbd>Enter</kbd> to sort by page, author, kind or newest first. Clear the search and choose **All kinds** to restore the list.
 
 - **Save summary** writes the visible list in its current order to an HTML file. Open it in a browser to print it. Check names and text before sharing.
 - **Export comments** saves visible top-level notes, highlights, underlines and strikethroughs. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Replies, review decisions, text boxes, signatures and drawings are not transferred. Use the summary to read replies.
