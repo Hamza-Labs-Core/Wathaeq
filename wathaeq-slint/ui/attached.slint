@@ -9,6 +9,10 @@ import { Across } from "across.slint";
 
 export struct AttachmentEntry {
     name: string,
+    description: string,
+    // One-based, or zero for a document attachment.
+    page: int,
+    can-jump: bool,
     // In bytes, or -1 when the PDF does not tell.
     size: float,
     warning: bool,
@@ -53,6 +57,7 @@ export global Attached {
 
 export component AttachedPane inherits VerticalLayout {
     in property <[AttachmentEntry]> files;
+    callback jump(int);
     in property <bool> enabled: true;
 
     if Attached.available && root.files.length > 1: VerticalLayout {
@@ -88,8 +93,18 @@ export component AttachedPane inherits VerticalLayout {
     }
     ListView {
         vertical-stretch: 1;
-        for file[i] in root.files: Rectangle {
-            height: 44px;
+        for file[i] in root.files: row := Rectangle {
+            height: file.description == "" ? 44px : 64px;
+            property <string> location: file.page == 0 ? ""
+                : file.can-jump ? (Tokens.rtl ? "الصفحة " : "Page ") + file.page
+                : (Tokens.rtl ? "الصفحة الأصلية " : "Original page ") + file.page;
+            property <string> details: (location == "" ? "" : location + " · ")
+                + (file.here ? Attached.size-text(file.size)
+                    : Tokens.rtl ? "ليس داخل ملف PDF" : "Not inside this PDF");
+            property <string> caption: file.description == "" ? ""
+                : "\u{2068}" + file.description + "\u{2069}";
+            accessible-role: groupbox;
+            accessible-label: "\u{2068}" + file.name + "\u{2069}. " + details + ". " + caption;
             width: root.width - 4px;
             Across {
                 padding: 8px;
@@ -116,17 +131,32 @@ export component AttachedPane inherits VerticalLayout {
                         }
                     }
                     Text {
-                        text: file.here ? Attached.size-text(file.size)
-                            : Tokens.rtl ? "ليس داخل ملف PDF" : "Not inside this PDF";
+                        min-width: 0px;
+                        text: row.details;
+                        font-size: 11px;
+                        color: Tokens.ink-body;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                        overflow: elide;
+                    }
+                    if file.description != "": Text {
+                        min-width: 0px;
+                        text: row.caption;
                         font-size: 11px;
                         color: Tokens.ink-body;
                         horizontal-alignment: Tokens.rtl ? right : left;
                         overflow: elide;
                     }
                 }
+                if file.can-jump: IconButton {
+                    icon: AppIcons.reader;
+                    text: (Tokens.rtl ? "انتقل إلى الصفحة " : "Go to page ") + file.page;
+                    enabled: root.enabled;
+                    clicked => { root.jump(file.page - 1); }
+                }
                 if Attached.available && file.here: IconButton {
                     icon: AppIcons.save;
-                    text: (Tokens.rtl ? "حفظ " : "Save ") + "\u{2068}" + file.name + "\u{2069}";
+                    text: (Tokens.rtl ? "حفظ " : "Save ") + "\u{2068}" + file.name + "\u{2069}"
+                        + (row.location == "" ? "" : " · " + row.location);
                     enabled: root.enabled && !Attached.busy;
                     clicked => { Attached.save(i); }
                 }

@@ -2865,6 +2865,7 @@ export component WathaeqViewer inherits Rectangle {
                         vertical-stretch: 1;
                         width: root.sidebar-w;
                         files: root.attachments;
+                        jump(page) => { root.travel(page, 0, false); }
                         enabled: !root.update-installing;
                     }
 

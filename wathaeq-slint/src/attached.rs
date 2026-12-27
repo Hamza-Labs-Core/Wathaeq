@@ -60,12 +60,33 @@ pub trait AttachedStore: Send + Sync {
 }
 
 /// The files of the document, as the window lists them.
-pub(crate) fn entries(doc: &Document) -> ModelRc<AttachmentEntry> {
-    let entries: Vec<AttachmentEntry> = doc
-        .embedded_files()
+pub(crate) fn entries(edit: &wathaeq_core::EditSession) -> ModelRc<AttachmentEntry> {
+    let files = edit.base_document().embedded_files();
+    // Extraction indices stay in the original document even after a page move.
+    let mut positions = std::collections::HashMap::new();
+    if files.iter().any(|file| file.page.is_some()) {
+        for page in edit.page_summaries() {
+            if let Some(base) = page.base_page {
+                positions.entry(base).or_insert(page.index);
+            }
+        }
+    }
+    let entries: Vec<AttachmentEntry> = files
         .iter()
         .map(|f| AttachmentEntry {
             name: f.name.as_str().into(),
+            page: f
+                .page
+                .map_or(0, |p| (positions.get(&p).copied().unwrap_or(p) + 1) as i32),
+            can_jump: f.page.is_some_and(|p| positions.contains_key(&p)),
+            description: f
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into(),
             size: f.size_bytes.map_or(-1.0, |size| size as f32),
             warning: f.potentially_executable,
             here: f.is_here(),

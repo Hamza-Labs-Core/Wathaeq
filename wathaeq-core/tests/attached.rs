@@ -259,3 +259,66 @@ fn names_and_contents_tell_what_can_run() {
         );
     }
 }
+
+#[test]
+fn comments_follow_named_files_and_share_their_extraction_and_limits() {
+    let name = unicode("../تقرير.pdf.exe");
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(note) 5 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Annots 7 0 R >>".to_vec(),
+        b"<< /F (note.txt) /EF << /F 6 0 R >> >>".to_vec(),
+        b"<< /Length 4 >>\nstream\nnote\nendstream".to_vec(),
+        b"[<< /Subtype /Text /FS 5 0 R >> << /Subtype /FileAttachment >> 8 0 R << /Subtype /FileAttachment /FS << /UF () /F (../other.txt) /Desc (fallback) /EF << /F 6 0 R >> >> >>]".to_vec(),
+        b"<< /Type /Annot /Subtype /FileAttachment /Contents (comment) /FS 9 0 R >>".to_vec(),
+        format!("<< /UF {name} /F (plain.txt) /Desc (description) /EF << /UF 10 0 R >> >>").into_bytes(),
+        b"<< /Type /EmbeddedFile /Length 3 /Params << /Size 3 >> >>\nstream\nabc\nendstream".to_vec(),
+    ];
+    let doc = Document::open(file(&objects), Limits::attachment()).unwrap();
+    let files = doc.embedded_files();
+    assert_eq!(files.len(), 3);
+    assert_eq!(doc.security_report().embedded_files, 3);
+    assert_eq!(files[0].page, None);
+    assert_eq!(read(&doc, 0).unwrap().bytes, b"note");
+    assert_eq!(files[1].page, Some(1));
+    assert_eq!(files[1].name, "تقرير.pdf.exe");
+    assert_eq!(files[1].description.as_deref(), Some("comment"));
+    assert_eq!(files[1].size_bytes, Some(3));
+    assert!(files[1].potentially_executable && files[1].misleading);
+    let program = read(&doc, 1).unwrap();
+    assert_eq!(program.bytes, b"abc");
+    assert_eq!(program.risk, Some(Risk::Program));
+    assert_eq!(files[2].name, "other.txt");
+    assert_eq!(files[2].description.as_deref(), Some("fallback"));
+    assert_eq!(read(&doc, 2).unwrap().bytes, b"note");
+    let looks = doc.look_at_attached(11, &AtomicBool::new(false)).unwrap();
+    assert_eq!(looks[1].risk, Some(Risk::Program));
+    let mut limits = Limits::attachment();
+    limits.max_embedded_files = 2;
+    let limited = Document::open(file(&objects), limits).unwrap();
+    assert_eq!(limited.embedded_files(), &files[..2]);
+    assert!(limited.has_more_embedded_files());
+}
+
+#[test]
+fn comments_without_a_name_tree_never_read_external_files() {
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [<< /Subtype /FileAttachment /FS << /F (data.txt) /EF << /F 4 0 R >> >> >> << /Subtype /FileAttachment /FS << /F (external.txt) >> >>] >>".to_vec(),
+        b"<< /Length 3 >>\nstream\n#!/\nendstream".to_vec(),
+    ];
+    let doc = Document::open(file(&objects), Limits::attachment()).unwrap();
+    assert_eq!(doc.embedded_files()[0].page, Some(0));
+    let script = read(&doc, 0).unwrap();
+    assert_eq!(script.risk, Some(Risk::Script));
+    assert!(script.misleading);
+    assert!(!doc.embedded_files()[1].is_here());
+    assert!(read(&doc, 1).is_err());
+    let mut limits = Limits::attachment();
+    limits.max_page_annotations = 1;
+    let limited = Document::open(file(&objects), limits).unwrap();
+    assert_eq!(limited.embedded_files().len(), 1);
+    assert!(limited.has_more_embedded_files());
+}
