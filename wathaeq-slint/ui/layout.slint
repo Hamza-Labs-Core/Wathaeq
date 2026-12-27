@@ -102,6 +102,9 @@ export component LayoutMenu inherits Rectangle {
     // -1 whole page, 0 page width, otherwise a scale
     in property <float> zoom;
     in property <bool> single;
+    in property <bool> editable;
+    in property <int> tool;
+    callback inspect(int);
     callback fit-width();
     callback fit-page();
     callback toggle-single();
@@ -121,9 +124,13 @@ export component LayoutMenu inherits Rectangle {
         if row <= 0 { a.take(); }
         else if row == 1 { b.take(); }
         else if row == 2 { c.take(); }
-        else if row == 3 || !PageLayout.two { d.take(); }
-        else if row == 4 { e.take(); }
-        else { f.take(); }
+        else if row == 3 { d.take(); }
+        else if row == 4 && PageLayout.two { e.take(); }
+        else if row == 5 && PageLayout.two { f.take(); }
+        else if row == 5 { d.take(); }
+        else if row <= 6 { g.take(); }
+        else if row == 7 || !root.editable { h.take(); }
+        else { j.take(); }
     }
 
     FocusScope {
@@ -180,6 +187,25 @@ export component LayoutMenu inherits Rectangle {
                 enabled: PageLayout.two;
                 pick => { root.toggle-side(); }
                 go(by) => { root.focus-row(5 + by); }
+            }
+            g := Choice {
+                label: Tokens.rtl ? "تكبير منطقة" : "Zoom to area";
+                chosen: root.tool == 1;
+                pick => { root.done(); root.inspect(1); }
+                go(by) => { root.focus-row(6 + by); }
+            }
+            h := Choice {
+                label: Tokens.rtl ? "عدسة مكبرة" : "Magnifier";
+                chosen: root.tool == 2;
+                pick => { root.done(); root.inspect(2); }
+                go(by) => { root.focus-row(7 + by); }
+            }
+            j := Choice {
+                enabled: root.editable;
+                label: Tokens.rtl ? "القياس على الصفحة" : "Measure on a page";
+                chosen: root.tool >= 3;
+                pick => { root.done(); root.inspect(3); }
+                go(by) => { root.focus-row(8 + by); }
             }
         }
     }

@@ -30,6 +30,7 @@ mod content;
 mod links;
 mod markup;
 mod numbering;
+mod page_tools;
 mod paper;
 mod parts;
 mod picture;
@@ -2056,6 +2057,18 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("go-back", "Back to where you were", "الرجوع إلى حيث كنت", "Alt+Left", false),
     ("go-forward", "Forward again", "التقدم مرة أخرى", "Alt+Right", false),
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
+    ("zoom-area", "Zoom to area", "تكبير منطقة", "", false),
+    ("magnifier", "Magnifier", "عدسة مكبرة", "", false),
+    (
+        "measure",
+        "Measure on a page",
+        "القياس على الصفحة",
+        "",
+        false,
+    ),
+    ("insert-text", "Insert text", "إدراج نص", "", false),
+    ("replace-text", "Replace text", "استبدال نص", "", false),
+    ("squiggly", "Wavy underline", "تسطير متموج", "", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
     (
@@ -2398,7 +2411,17 @@ pub fn palette_rows(
             && (can_save
                 || !matches!(
                     name,
-                    "save" | "save-as" | "password" | "redact" | "add-title" | "edit-links" | "edit-content"
+                    "insert-text"
+                        | "replace-text"
+                        | "squiggly"
+                        | "measure"
+                        | "save"
+                        | "save-as"
+                        | "password"
+                        | "redact"
+                        | "add-title"
+                        | "edit-links"
+                        | "edit-content"
                 ))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));

@@ -6,11 +6,12 @@ use std::fmt::Write;
 
 /// Maximum size of an interchange file, on disk.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
-const TYPES: [(&str, MarkKind); 4] = [
+const TYPES: [(&str, MarkKind); 5] = [
     ("text", MarkKind::Note),
     ("highlight", MarkKind::Highlight),
     ("underline", MarkKind::Underline),
     ("strikeout", MarkKind::StrikeOut),
+    ("squiggly", MarkKind::Squiggly),
 ];
 fn bad() -> Error {
     Error::InvalidPdf("invalid or unsupported comment file".into())
@@ -46,7 +47,7 @@ pub fn export(rows: &[Mark], fdf: bool) -> Result<Vec<u8>> {
     let mut count = 0;
     for m in rows
         .iter()
-        .filter(|m| m.kind.drawn_here() && m.answers.is_none())
+        .filter(|m| TYPES.iter().any(|(_, k)| *k == m.kind) && m.answers.is_none())
     {
         if m.quads.is_empty() {
             return Err(bad());
