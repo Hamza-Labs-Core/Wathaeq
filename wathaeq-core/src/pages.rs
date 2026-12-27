@@ -2139,6 +2139,101 @@ impl EditSession {
         Ok(())
     }
 
+    /// Reverse the selected positions in document order. An empty selection means all pages.
+    #[tracing::instrument(level = "debug", skip_all, fields(count = selected.len()))]
+    pub fn reverse_pages(&mut self, selected: &[usize]) -> Result<()> {
+        let n = self.page_count();
+        let mut order: Vec<_> = (0..n).collect();
+        if selected.is_empty() {
+            order.reverse();
+        } else {
+            let positions: BTreeSet<_> = selected.iter().copied().collect();
+            for (&at, &from) in positions.iter().zip(positions.iter().rev()) {
+                if at >= n {
+                    return Err(Error::PageOutOfBounds { page: at, count: n });
+                }
+                order[at] = from;
+            }
+        }
+        if order.iter().copied().eq(0..n) {
+            return Ok(());
+        }
+        self.reorder_pages(&order)
+    }
+
+    /// Copy selected pages as a block after the last selection, in document order.
+    #[tracing::instrument(level = "debug", skip_all, fields(count = selected.len()))]
+    pub fn duplicate_pages(&mut self, selected: &[usize]) -> Result<()> {
+        self.ensure_base_editable("duplicate pages")?;
+        let selected: BTreeSet<_> = selected.iter().copied().collect();
+        let Some(&last) = selected.last() else {
+            return Ok(());
+        };
+        let count = self.page_count();
+        if last >= count {
+            return Err(Error::PageOutOfBounds { page: last, count });
+        }
+        if count.saturating_add(selected.len()) > self.limits.max_pages {
+            return Err(Error::BudgetExceeded(
+                "duplicating pages exceeds max_pages".into(),
+            ));
+        }
+
+        // A separate copier per contributing document gives copies their own page and
+        // annotation objects even in incremental saves. Freeze pending comments on the copy.
+        let marked = (!self.current.marks.is_empty())
+            .then(|| self.materialize_marks())
+            .transpose()?;
+        let mut sources = HashMap::new();
+        let mut copies = Vec::with_capacity(selected.len());
+        let mut ids = HashMap::new();
+        self.push_undo_checkpoint();
+        for page in selected {
+            let mut copy = self.current.pages[page].clone();
+            let original = copy.slot_id;
+            copy.slot_id = self.alloc_slot_id();
+            copy.base_page_index = None;
+            ids.insert(original, copy.slot_id);
+            if let Some(links) = self.current.links.get(&original).cloned() {
+                Arc::make_mut(&mut self.current.links).insert(copy.slot_id, links);
+            }
+            let mut import = |index: &mut usize| {
+                *index = *sources.entry(*index).or_insert_with(|| {
+                    let source = marked.as_ref().unwrap_or(self).sources[*index].clone();
+                    self.sources.push(source);
+                    self.sources.len() - 1
+                });
+            };
+            match &mut copy.origin {
+                PageOrigin::SourcePage { source_idx, .. } => import(source_idx),
+                PageOrigin::Replaced {
+                    visual_source_idx,
+                    annot_source,
+                    ..
+                } => {
+                    import(visual_source_idx);
+                    if let Some((source, _)) = annot_source {
+                        import(source);
+                    }
+                }
+                PageOrigin::Blank { .. } | PageOrigin::Image { .. } => {}
+            }
+            copies.push(copy);
+        }
+        for targets in self.current.overlay_slot_targets.iter_mut().flatten() {
+            let extra: Vec<_> = targets
+                .iter()
+                .filter_map(|id| ids.get(id).copied())
+                .collect();
+            targets.extend(extra);
+        }
+        let at = last + 1;
+        self.current.pages.splice(at..at, copies);
+        self.current.sync_overlay_positions();
+        self.current.structural_edit = true;
+        Ok(())
+    }
+
     /// Move `selected` pages so they appear starting at `target_index` (preserving their relative order).
     pub fn move_pages(&mut self, selected: &[usize], target_index: usize) -> Result<()> {
         let n = self.current.pages.len();
@@ -2674,6 +2769,7 @@ impl EditSession {
     /// Replace visual content/resources/boxes of `target_pages` with `replacement_pages` from
     /// `replacement_doc` while **preserving** the original pages' `/Annots` (links/comments) and
     /// `/Outlines` bookmarks!
+    #[tracing::instrument(level = "debug", skip_all, fields(count = target_pages.len()))]
     pub fn replace_pages(
         &mut self,
         target_pages: &[usize],
@@ -6243,6 +6339,80 @@ mod tests {
             .map(|b| Document::open(b, Limits::standalone()).unwrap().page_count())
             .sum();
         assert_eq!(total_pages_back, 6);
+    }
+
+    #[test]
+    fn organizer_edits_keep_original_destinations_and_distinct_copies() {
+        let limits = Limits::standalone();
+        let mut base =
+            EditSession::open(make_labeled_multi_page_pdf(&["A", "B", "C"], true), limits).unwrap();
+        base.add_link(
+            0,
+            crate::Rect {
+                x: 10.,
+                y: 10.,
+                w: 40.,
+                h: 20.,
+            },
+            crate::LinkTarget::InternalPage(1),
+        )
+        .unwrap();
+        let mut edit =
+            EditSession::open(base.save_bytes(SaveMode::Compact).unwrap(), limits).unwrap();
+        let source = Arc::new(
+            Document::open(make_labeled_multi_page_pdf(&["X", "Y"], false), limits).unwrap(),
+        );
+        let id = edit.page_id(1);
+        assert!(edit.replace_pages(&[1], source.clone(), &[0, 1]).is_err());
+        assert!(edit.duplicate_pages(&[0, 3]).is_err());
+        assert!(edit.reverse_pages(&[3, 1]).is_err());
+        assert!(!edit.undo());
+        edit.replace_pages(&[1], source, &[1]).unwrap();
+        assert_eq!(edit.page_id(1), id);
+        assert!(edit.undo());
+        assert!(!edit.undo());
+        assert!(edit.redo());
+        edit.duplicate_pages(&[1, 2]).unwrap();
+        assert_eq!(edit.page_count(), 5);
+        assert_ne!(edit.page_id(3), id);
+        assert!(edit.undo());
+        assert_eq!(edit.page_count(), 3);
+        assert!(edit.redo());
+        edit.reverse_pages(&[0, 1, 2, 4]).unwrap();
+        assert!(edit.undo());
+        assert_eq!(edit.page_id(1), id);
+        assert!(edit.redo());
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let doc = Document::open(edit.save_bytes(mode).unwrap(), limits).unwrap();
+            assert_eq!(doc.page_count(), 5);
+            for (i, word) in ["C", "C", "Y", "Y", "A"].iter().enumerate() {
+                assert!(doc.page_text(i).unwrap().text.contains(*word));
+            }
+            assert_eq!(doc.outline()[1].page, Some(2));
+            assert_eq!(
+                doc.page_links(4).unwrap()[0].target,
+                crate::LinkTarget::InternalPage(2)
+            );
+            assert_ne!(
+                doc.raw_pdf().pages()[2].raw().obj_id(),
+                doc.raw_pdf().pages()[3].raw().obj_id()
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_budget_and_trivial_reversal_leave_history_clean() {
+        let mut limits = Limits::standalone();
+        limits.max_pages = 2;
+        let mut edit =
+            EditSession::open(make_labeled_multi_page_pdf(&["one", "two"], false), limits).unwrap();
+        assert!(matches!(
+            edit.duplicate_pages(&[0]),
+            Err(Error::BudgetExceeded(_))
+        ));
+        edit.duplicate_pages(&[]).unwrap();
+        edit.reverse_pages(&[1]).unwrap();
+        assert!(!edit.undo());
     }
 
     #[test]

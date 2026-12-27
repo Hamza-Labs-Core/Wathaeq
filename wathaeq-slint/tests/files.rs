@@ -717,6 +717,71 @@ fn pages_wait_for_the_text_of_a_comment_and_for_a_form_field() {
 }
 
 #[test]
+fn replace_duplicate_and_reverse_in_both_directions() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new("organize");
+            let source = folder.pdf("replacement.pdf", &["skip", "new"]);
+            let (ui, tabs) = grid(&folder, rtl, &["one", "two", "three"]);
+            ui.window().set_size(LogicalSize::new(1440., 2000.));
+            ui.set_inspector_open(true);
+            ui.set_dark(rtl);
+            settle(ui.window());
+            ui.invoke_run_command("reverse-pages".into());
+            settle(ui.window());
+            assert_eq!(words(&ui), ["three", "two", "one"]);
+            ui.invoke_organize_undo();
+            settle(ui.window());
+            ui.invoke_toggle_page_select(1, false, false);
+            let path = source.to_string_lossy();
+            ui.invoke_organize_replace(path.as_ref().into(), "".into());
+            wait_until("count mismatch", || !ui.get_error_text().is_empty());
+            assert_eq!(words(&ui), ["one", "two", "three"]);
+            assert!(!ui.get_can_undo());
+            let chosen = source.clone();
+            ui.global::<Tabs>().on_pick_pages(move |range, at| {
+                assert_eq!(at, -2);
+                tabs.replace_from_pdf(chosen.clone(), &range);
+            });
+            ui.set_insert_page_range("٢".into());
+            settle(ui.window());
+            let labels = if rtl {
+                [
+                    "استبدال الصفحات المحددة",
+                    "تكرار الصفحات المحددة",
+                    "عكس ترتيب الصفحات",
+                ]
+            } else {
+                [
+                    "Replace selected pages",
+                    "Duplicate selected pages",
+                    "Reverse page order",
+                ]
+            };
+            for label in labels {
+                assert!(find(ui.window(), label).is_some(), "{label}");
+            }
+            click(ui.window(), labels[0]);
+            wait_until("replacement", || ui.get_error_text().is_empty());
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "new", "three"]);
+            ui.invoke_run_command("duplicate-pages".into());
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "new", "new", "three"]);
+            ui.invoke_organize_undo();
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "new", "three"]);
+            ui.invoke_organize_undo();
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "two", "three"]);
+            ui.invoke_organize_redo();
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "new", "three"]);
+        }
+    });
+}
+
+#[test]
 fn a_selected_page_stays_selected_when_others_come() {
     on_ui_thread(|| {
         let folder = Folder::new("selected");

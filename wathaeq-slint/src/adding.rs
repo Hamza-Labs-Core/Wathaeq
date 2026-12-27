@@ -27,6 +27,8 @@ pub(crate) enum Target {
     MergeList,
     /// In front of this page.
     Page(usize),
+    /// Replace the selection captured when the read started.
+    Replace,
     /// The pages changed, so the place is not known any more.
     Lost,
     /// The document was closed, so nothing is missing.
@@ -35,6 +37,7 @@ pub(crate) enum Target {
 
 /// Files that were chosen for a document and are not there yet.
 pub(crate) struct Adding {
+    pub targets: Vec<usize>,
     pub paths: Vec<PathBuf>,
     pub range: SharedString,
     pub to: Cell<Target>,
@@ -75,16 +78,26 @@ impl Coming {
     }
 
     /// The same files that go to the same place count once.
-    fn add(&mut self, paths: Vec<PathBuf>, range: SharedString, to: Target) -> Option<Rc<Adding>> {
+    fn add(
+        &mut self,
+        paths: Vec<PathBuf>,
+        range: SharedString,
+        to: Target,
+        targets: Vec<usize>,
+    ) -> Option<Rc<Adding>> {
         self.all.retain(|adding| adding.strong_count() > 0);
-        if self
-            .iter()
-            .any(|a| !a.is_over() && a.paths == paths && a.range == range && a.to.get() == to)
-        {
+        if self.iter().any(|a| {
+            !a.is_over()
+                && a.paths == paths
+                && a.range == range
+                && a.to.get() == to
+                && a.targets == targets
+        }) {
             return None;
         }
         self.last += 1;
         let adding = Rc::new(Adding {
+            targets,
             paths,
             range,
             to: Cell::new(to),
@@ -104,6 +117,10 @@ impl Coming {
     /// they were chosen, whichever drive answers first.
     pub(crate) fn pages_changed(&self, added: Option<&Added>) {
         for adding in self.iter() {
+            if adding.to.get() == Target::Replace {
+                adding.to.set(Target::Lost);
+                continue;
+            }
             let Target::Page(at) = adding.to.get() else {
                 continue;
             };
@@ -195,7 +212,12 @@ pub(crate) fn start(
     let (limits, adding) = {
         let mut session = state.borrow_mut();
         let limits = session.edit.limits();
-        (limits, session.coming.add(paths, range, to))
+        let targets = if to == Target::Replace {
+            session.selected_organizer_pages()
+        } else {
+            Vec::new()
+        };
+        (limits, session.coming.add(paths, range, to, targets))
     };
     // They are waited for already, and the window says so.
     let Some(adding) = adding else { return };
@@ -280,7 +302,7 @@ fn now(
         Target::MergeList => return Now::Add(take_in),
         Target::Lost => return Now::Refuse(pages_changed(rtl)),
         Target::Closed => return Now::Drop,
-        Target::Page(_) => {}
+        Target::Page(_) | Target::Replace => {}
     }
     // What the pointer began on a page ends there, and can leave a mark.
     if win.global::<Waiting>().get_held() {
@@ -332,12 +354,13 @@ mod tests {
     #[test]
     fn places_move_with_their_pages_and_files_keep_their_order() {
         let mut coming = Coming::default();
-        let mut add = |name: &str, to| coming.add(vec![name.into()], "".into(), to);
+        let mut add = |name: &str, to| coming.add(vec![name.into()], "".into(), to, vec![]);
         let first = add("a.pdf", Target::Page(2)).unwrap();
         assert!(add("a.pdf", Target::Page(2)).is_none(), "the same again");
         let second = add("b.pdf", Target::Page(2)).unwrap();
         let before = add("c.pdf", Target::Page(1)).unwrap();
         let list = add("a.pdf", Target::MergeList).unwrap();
+        let replace = add("new.pdf", Target::Replace).unwrap();
         // The second one comes first, with three pages.
         let new = Added {
             revision: 0,
@@ -346,6 +369,7 @@ mod tests {
             number: second.number,
         };
         coming.pages_changed(Some(&new));
+        assert!(replace.to.get() == Target::Lost);
         assert!(first.to.get() == Target::Page(2) && before.to.get() == Target::Page(1));
         let new = Added {
             number: first.number,
@@ -358,7 +382,9 @@ mod tests {
         // Files that were cancelled can be chosen again at once.
         first.wait.replace(Some(Weak::new()));
         let to = first.to.get();
-        assert!(coming.add(vec!["a.pdf".into()], "".into(), to).is_some());
+        assert!(coming
+            .add(vec!["a.pdf".into()], "".into(), to, vec![])
+            .is_some());
         coming.pages_changed(None);
         assert!(first.to.get() == Target::Lost && list.to.get() == Target::MergeList);
     }
