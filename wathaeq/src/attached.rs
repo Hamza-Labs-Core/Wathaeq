@@ -14,7 +14,7 @@ use wathaeq_slint::{AttachedStore, Chosen, NotStored, ViewerWindow};
 
 pub(crate) struct ChosenPlace;
 
-fn dialog(win: &ViewerWindow, source: &Path, en: &str, ar: &str) -> AsyncFileDialog {
+pub(crate) fn dialog(win: &ViewerWindow, source: &Path, en: &str, ar: &str) -> AsyncFileDialog {
     let dialog = AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(if win.get_rtl() { ar } else { en });

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Security inspection, active-content neutralization reporting, and untrusted link classification.
 
+mod sanitize;
+pub use sanitize::HiddenInformation;
+
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::preflight::{

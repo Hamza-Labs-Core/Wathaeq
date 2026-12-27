@@ -15,7 +15,7 @@ type Rule = (Vec<u8>, Vec<Vec<u8>>);
 /// What a file says about one of its layers.
 #[derive(Debug, Clone)]
 pub(crate) struct Layer {
-    on: bool,
+    pub(crate) on: bool,
     /// Its name is in the list that apps show.
     listed: bool,
     rules: Vec<Rule>,

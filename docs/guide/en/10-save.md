@@ -112,3 +112,13 @@ A copy that can't be read, such as one from another version of Wathaeq, is offer
 Press <kbd>Ctrl+K</kbd> and choose **Flatten comments and forms**. Read the warning, then press Enter on **Make a Flattened Copy**. Wathaeq saves a new file such as **report-flattened.pdf** beside the original, adding a number if needed.
 
 Visible comments, signature pictures and field answers become part of the page. You lose pop-up text, replies, editable fields and digital signature validity in the copy. Keep the original for later edits and signature verification. Flattening does not redact information or prevent someone from editing the PDF with other tools. If a drawing is missing, Wathaeq may refuse to make the copy.
+
+## Remove Hidden Information
+
+Open **Organize** and choose **Remove Hidden Information…**. You can also find it in the command palette. Wathaeq inspects your current edits and lists only the categories it finds.
+
+Use <kbd>Tab</kbd> to move between choices and <kbd>Space</kbd> to toggle them. Clear a box to keep that category. Removing forms also removes their values. Removing comments can change what appears on the page. Removing hidden layers keeps the visible drawing and removes the layer controls. Removing reading structure can affect screen readers.
+
+Choose **Save New Copy…** and enter an unused filename. Even with every box cleared, the new file drops old revisions and unreachable objects. Digital signatures will no longer be valid. Your open file stays unchanged.
+
+Check the new file before sharing. To remove visible words or pictures, use **Black Out**.

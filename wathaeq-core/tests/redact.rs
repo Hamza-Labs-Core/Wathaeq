@@ -2777,3 +2777,120 @@ fn copies_of_a_drawing_have_a_limit_together() {
         other => panic!("{other}"),
     }
 }
+
+#[test]
+fn sanitize_rewrites_the_file_and_respects_independent_choices() {
+    use wathaeq_core::security::HiddenInformation;
+    let mut source = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /OpenAction 7 0 R /Names << /EmbeddedFiles << /Names [(report) 8 0 R] >> >> /AcroForm << /Fields [12 0 R] >> /Outlines 13 0 R /MarkInfo << /Marked true >> /StructTreeRoot 15 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [10 0 R 11 0 R 12 0 R 16 0 R] /PieceInfo << /App << /Private (PRIVATE_MARK) >> >> >>".into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (VISIBLE_MARK) Tj ET"),
+        FONT.into(),
+        stream("/Type /Metadata /Subtype /XML","<author>XMP_MARK</author>"),
+        "<< /S /JavaScript /JS (SCRIPT_MARK) >>".into(),
+        "<< /Type /Filespec /F (report.txt) /EF << /F 9 0 R >> >>".into(),
+        stream("/Type /EmbeddedFile","ATTACHED_MARK"),
+        "<< /Subtype /Text /Rect [5 5 25 25] /Contents (COMMENT_MARK) /Popup 11 0 R >>".into(),
+        "<< /Subtype /Popup /Rect [5 5 25 25] /Parent 10 0 R /Contents (POPUP_MARK) >>".into(),
+        "<< /Subtype /Widget /FT /Tx /T (Name) /V (FIELD_MARK) /Rect [30 30 90 60] /AA << /K 7 0 R >> >>".into(),
+        "<< /Type /Outlines /First 14 0 R /Last 14 0 R /Count 1 >>".into(),
+        "<< /Title (BOOKMARK_MARK) /Parent 13 0 R /Dest [3 0 R /Fit] >>".into(),
+        "<< /Type /StructTreeRoot /K [] /Alt (STRUCT_MARK) >>".into(),
+        "<< /Subtype /FileAttachment /FS 8 0 R /Rect [1 1 5 5] >>".into(),
+        "(ORPHAN_MARK)".into(),
+        "<< /Author (OLDER_MARK) >>".into(),
+    ]);
+    let prev = String::from_utf8_lossy(&source)
+        .split_once("startxref\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    append(
+        &mut source,
+        18,
+        &["<< /Author (AUTHOR_MARK) >>"],
+        &format!("/Info 18 0 R /Prev {prev}"),
+    );
+    let edit = EditSession::open(source.clone(), Limits::standalone()).unwrap();
+    let all = edit.hidden_information().unwrap();
+    assert_eq!(
+        all,
+        HiddenInformation {
+            metadata: true,
+            comments: true,
+            files: true,
+            forms: true,
+            layers: false,
+            bookmarks: true,
+            structure: true
+        }
+    );
+    let untouched = edit.sanitized(HiddenInformation::default(), false).unwrap();
+    let expanded = inside(&untouched);
+    assert!(find(&expanded, "AUTHOR_MARK") && find(&expanded, "COMMENT_MARK"));
+    assert!(!find(&expanded, "ORPHAN_MARK") && !find(&expanded, "OLDER_MARK"));
+    let only_comments = edit
+        .sanitized(
+            HiddenInformation {
+                comments: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let kept = inside(&only_comments);
+    assert!(!find(&kept, "COMMENT_MARK") && !find(&kept, "POPUP_MARK"));
+    for marker in ["AUTHOR_MARK", "ATTACHED_MARK", "FIELD_MARK", "SCRIPT_MARK"] {
+        assert!(find(&kept, marker), "{marker}");
+    }
+    let clean = edit.sanitized(all, false).unwrap();
+    let expanded = inside(&clean);
+    for marker in [
+        "AUTHOR_MARK",
+        "XMP_MARK",
+        "PRIVATE_MARK",
+        "SCRIPT_MARK",
+        "ATTACHED_MARK",
+        "COMMENT_MARK",
+        "POPUP_MARK",
+        "FIELD_MARK",
+        "BOOKMARK_MARK",
+        "STRUCT_MARK",
+        "OLDER_MARK",
+        "ORPHAN_MARK",
+    ] {
+        assert!(find(&source, marker));
+        assert!(
+            !find(&clean, marker) && !find(&expanded, marker),
+            "{marker}"
+        );
+    }
+    assert!(find(&expanded, "VISIBLE_MARK"));
+    assert_eq!(clean.windows(9).filter(|w| *w == b"startxref").count(), 1);
+    assert!(!find(&clean, "/Prev"));
+    assert!(!edit.is_dirty());
+}
+
+#[test]
+fn sanitize_hidden_layer_removes_the_drawing_from_decoded_streams() {
+    let content = "BT /F1 10 Tf 40 200 Td (VISIBLE) Tj ET /OC /L1 BDC BT /F1 10 Tf 40 50 Td (LAYER_MARK) Tj ET EMC";
+    let source = layered(
+        "/OFF [6 0 R]",
+        content,
+        "/Properties << /L1 6 0 R >>",
+        "",
+        &[],
+    );
+    let edit = EditSession::open(source, Limits::standalone()).unwrap();
+    let found = edit.hidden_information().unwrap();
+    assert!(found.layers);
+    let clean = edit.sanitized(found, false).unwrap();
+    assert!(!find(&clean, "LAYER_MARK") && !has(&clean, "LAYER_MARK"));
+    assert!(has(&clean, "VISIBLE"));
+    let plain = EditSession::open(one_page("", "", "", &[]), Limits::standalone()).unwrap();
+    assert_eq!(plain.hidden_information().unwrap(), Default::default());
+}
