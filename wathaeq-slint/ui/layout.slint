@@ -107,6 +107,8 @@ export component LayoutMenu inherits Rectangle {
     callback inspect(int);
     callback fit-width();
     callback fit-page();
+    in property <bool> reflow;
+    callback toggle-reflow();
     callback toggle-single();
     callback toggle-two();
     callback toggle-cover();
@@ -128,8 +130,9 @@ export component LayoutMenu inherits Rectangle {
         else if row == 4 && PageLayout.two { e.take(); }
         else if row == 5 && PageLayout.two { f.take(); }
         else if row == 5 { d.take(); }
-        else if row <= 6 { g.take(); }
-        else if row == 7 || !root.editable { h.take(); }
+        else if row <= 6 { column.take(); }
+        else if row == 7 { g.take(); }
+        else if row == 8 || !root.editable { h.take(); }
         else { j.take(); }
     }
 
@@ -188,24 +191,30 @@ export component LayoutMenu inherits Rectangle {
                 pick => { root.toggle-side(); }
                 go(by) => { root.focus-row(5 + by); }
             }
+            column := Choice {
+                label: Tokens.rtl ? "قراءة في عمود واحد" : "Read in one column";
+                chosen: root.reflow;
+                pick => { root.toggle-reflow(); }
+                go(by) => { root.focus-row(6 + by); }
+            }
             g := Choice {
                 label: Tokens.rtl ? "تكبير منطقة" : "Zoom to area";
                 chosen: root.tool == 1;
                 pick => { root.done(); root.inspect(1); }
-                go(by) => { root.focus-row(6 + by); }
+                go(by) => { root.focus-row(7 + by); }
             }
             h := Choice {
                 label: Tokens.rtl ? "عدسة مكبرة" : "Magnifier";
                 chosen: root.tool == 2;
                 pick => { root.done(); root.inspect(2); }
-                go(by) => { root.focus-row(7 + by); }
+                go(by) => { root.focus-row(8 + by); }
             }
             j := Choice {
                 enabled: root.editable;
                 label: Tokens.rtl ? "القياس على الصفحة" : "Measure on a page";
                 chosen: root.tool >= 3;
                 pick => { root.done(); root.inspect(3); }
-                go(by) => { root.focus-row(8 + by); }
+                go(by) => { root.focus-row(9 + by); }
             }
         }
     }

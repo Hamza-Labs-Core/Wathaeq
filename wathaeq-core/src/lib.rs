@@ -110,15 +110,16 @@ pub use overlay::{
 };
 pub use pages::{
     extract_pages, extract_pages_checked, format_page_label, invert_selection, merge_sources,
-    merge_sources_checked, page_boxes,
-    parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
-    select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n, to_arabic_indic,
-    AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
-    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PagePlace, PageSize, PdfBox,
+    merge_sources_checked, page_boxes, parse_page_list_ordered, parse_page_selection,
+    read_page_labels, select_all, select_even, select_odd, split_by_bookmarks, split_by_ranges,
+    split_by_size, split_every_n, to_arabic_indic, AtomicInsertSource, BookmarkSpec, CropSpec,
+    EditSession, EditablePageSummary, MergeInput, OverlayLayer, PageBoxes, PageLabelRange,
+    PageLabelStyle, PagePlace, PageSize, PdfBox, ResizeSpec,
 };
 pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use protect::{may_be_refused, Allowed, PasswordProblem, Protection};
+pub use reading::paragraph_from_right;
 pub use redact::{RedactArea, RedactError, RedactOptions, Redacted};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{

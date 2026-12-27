@@ -47,6 +47,7 @@ pub(crate) struct MarkState {
     looks: Vec<u64>,
     /// The live document has the base file's pages in their places.
     untouched: bool,
+    base: std::sync::Weak<wathaeq_core::Document>,
     /// Last picture of a page whose marks changed, shown until the new one is ready.
     pub(crate) stale: HashMap<(usize, bool), Pixels>,
 }
@@ -309,7 +310,15 @@ impl Session {
         }
         self.mix_form_looks(&mut looks);
         let untouched = self.edit.pages_untouched() && !self.edit.has_form_layout_changes();
-        let kept = untouched && self.markup.untouched && self.markup.looks.len() == pages;
+        let base = Arc::downgrade(self.edit.base_document());
+        let same_base = self.markup.base.ptr_eq(&base);
+        if !same_base {
+            self.markup.base = base;
+            self.markup.excerpts.clear();
+            self.markup.stale.clear();
+        }
+        let kept =
+            same_base && untouched && self.markup.untouched && self.markup.looks.len() == pages;
         if kept {
             for (page, _) in looks
                 .iter()

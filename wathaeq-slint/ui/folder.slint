@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MPL-2.0
+import { LineEdit, ListView, Button } from "std-widgets.slint";
+import { Tokens, AppIcons, IconButton } from "@maktab-kit/kit.slint";
+import { Across, TickLine } from "across.slint";
+
+export struct FolderRow {
+    file: string,
+    name: string,
+    page: int,
+    context: string,
+    // 0 match, 1 unreadable, 2 locked, 3 partial
+    problem: int,
+}
+
+export global FolderSearch {
+    in property <bool> available;
+    in-out property <bool> open;
+    in-out property <string> query;
+    in-out property <bool> recursive;
+    in-out property <bool> whole;
+    in-out property <bool> exact;
+    in property <string> folder;
+    in property <bool> busy;
+    in property <bool> stopped;
+    in property <bool> started;
+    in property <bool> failed;
+    in property <int> hits;
+    in property <int> problems;
+    in property <[FolderRow]> items;
+    in-out property <int> chosen;
+    callback pick();
+    callback start();
+    callback stop();
+    callback drain();
+    callback activate(int);
+    callback reveal(int, int, int);
+
+    public pure function describe(item: FolderRow) -> string {
+        return item.problem == 1 ? (Tokens.rtl ? "تعذّرت القراءة" : "Could not read")
+            : item.problem == 2 ? (Tokens.rtl ? "ملف مقفل" : "Locked PDF")
+            : item.problem == 3 ? (Tokens.rtl ? "نتائج غير مكتملة" : "Partial results")
+            : (Tokens.rtl ? "الصفحة " : "Page ") + item.page + " · " + item.context;
+    }
+    public pure function speak(item: FolderRow) -> string {
+        return "\u{2068}" + item.file + "\u{2069} · " + self.describe(item);
+    }
+}
+
+component Label inherits Text {
+    color: Tokens.ink;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: center;
+    overflow: elide;
+    font-size: 12px;
+}
+
+export component FolderPanel inherits Rectangle {
+    callback done();
+    private property <bool> ready: !FolderSearch.busy && FolderSearch.query != "" && FolderSearch.folder != "";
+    private property <int> chosen: FolderSearch.chosen;
+    private property <string> current: root.chosen >= 0 && root.chosen < FolderSearch.items.length
+        ? FolderSearch.speak(FolderSearch.items[root.chosen]) : "";
+    changed chosen => {
+        let top = root.chosen * 46px;
+        if top + list.content-y < 0px { list.content-y = -top; }
+        else if top + list.content-y + 46px > list.height { list.content-y = list.height - top - 46px; }
+    }
+    function leave() {
+        FolderSearch.stop();
+        FolderSearch.open = false;
+        root.done();
+    }
+    function choose(index: int) {
+        FolderSearch.chosen = index;
+        FolderSearch.activate(index);
+    }
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "البحث في عدة ملفات" : "Search in many files";
+    background: Tokens.surface;
+    clip: true;
+    Timer {
+        running: FolderSearch.busy;
+        interval: 32ms;
+        triggered => { FolderSearch.drain(); }
+    }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.leave(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 8px;
+            spacing: 5px;
+            Across {
+                height: 32px;
+                spacing: 8px;
+                terms := LineEdit {
+                    init => { self.focus(); }
+                    text <=> FolderSearch.query;
+                    horizontal-stretch: 1;
+                    placeholder-text: Tokens.rtl ? "البحث في عدة ملفات" : "Search in many files";
+                    accessible-label: self.placeholder-text;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    enabled: !FolderSearch.busy;
+                    accepted => { if root.ready { FolderSearch.start(); } }
+                }
+                Button {
+                    text: FolderSearch.busy ? (Tokens.rtl ? "إيقاف" : "Stop") : (Tokens.rtl ? "بحث" : "Search");
+                    enabled: FolderSearch.busy || root.ready;
+                    clicked => { if FolderSearch.busy { FolderSearch.stop(); } else { FolderSearch.start(); } }
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: Tokens.rtl ? "إغلاق بحث المجلد" : "Close folder search";
+                    clicked => { root.leave(); }
+                }
+            }
+            Across {
+                height: 30px;
+                spacing: 8px;
+                Button {
+                    text: Tokens.rtl ? "اختيار مجلد" : "Choose folder";
+                    enabled: !FolderSearch.busy;
+                    clicked => { FolderSearch.pick(); }
+                }
+                Label {
+                    horizontal-stretch: 1;
+                    text: FolderSearch.folder;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
+            Across {
+                height: 24px;
+                spacing: 12px;
+                TickLine {
+                    text: Tokens.rtl ? "المجلدات الفرعية" : "Subfolders";
+                    checked <=> FolderSearch.recursive;
+                    enabled: !FolderSearch.busy;
+                }
+                TickLine {
+                    text: Tokens.rtl ? "كلمات كاملة" : "Whole words";
+                    checked <=> FolderSearch.whole;
+                    enabled: !FolderSearch.busy;
+                }
+                TickLine {
+                    text: Tokens.rtl ? "مطابقة الحروف والتشكيل" : "Exact letters";
+                    checked <=> FolderSearch.exact;
+                    enabled: !FolderSearch.busy;
+                }
+            }
+            Label {
+                height: 20px;
+                text: !FolderSearch.started ? (Tokens.rtl ? "البحث في ملفات PDF المحفوظة" : "Search saved PDF files")
+                    : (FolderSearch.failed ? (Tokens.rtl ? "تعذّر إكمال البحث" : "Search failed")
+                    : FolderSearch.busy ? (Tokens.rtl ? "جارٍ البحث…" : "Searching…")
+                    : FolderSearch.stopped ? (Tokens.rtl ? "توقّف البحث" : "Stopped")
+                    : (Tokens.rtl ? "اكتمل البحث" : "Finished"))
+                    + (Tokens.rtl ? " · النتائج " : " · Matches ") + FolderSearch.hits
+                    + (Tokens.rtl ? " · مشكلات " : " · Problems ") + FolderSearch.problems;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+            results := FocusScope {
+                vertical-stretch: 1;
+                enabled: FolderSearch.items.length > 0;
+                accessible-role: AccessibleRole.list;
+                accessible-label: (Tokens.rtl ? "نتائج المجلد " : "Folder results ") + root.current;
+                accessible-value: root.current;
+                key-pressed(e) => {
+                    if e.text == Key.DownArrow { FolderSearch.chosen = min(root.chosen + 1, FolderSearch.items.length - 1); return accept; }
+                    if e.text == Key.UpArrow { FolderSearch.chosen = max(root.chosen - 1, 0); return accept; }
+                    if e.text == Key.Return || e.text == Key.Space { root.choose(root.chosen); return accept; }
+                    return reject;
+                }
+                list := ListView {
+                    for item[i] in FolderSearch.items: Rectangle {
+                        width: max(1px, list.width - 18px);
+                        height: 46px;
+                        background: i == root.chosen ? Tokens.accent-soft : (pick.has-hover ? Tokens.control : transparent);
+                        border-width: i == root.chosen && results.has-focus ? 2px : 0px;
+                        border-color: Tokens.focus;
+                        accessible-role: list-item;
+                        accessible-label: FolderSearch.speak(item);
+                        accessible-action-default => { results.focus(); root.choose(i); }
+                        VerticalLayout {
+                            padding: 4px;
+                            Label { text: item.name + " · " + item.file; font-weight: 600; }
+                            Label {
+                                text: FolderSearch.describe(item);
+                                color: item.problem == 0 ? Tokens.ink-body : Tokens.warn-ink;
+                            }
+                        }
+                        pick := TouchArea {
+                            clicked => { results.focus(); root.choose(i); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

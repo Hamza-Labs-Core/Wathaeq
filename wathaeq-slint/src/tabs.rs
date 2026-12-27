@@ -26,6 +26,7 @@ use wathaeq_core::{Error, Limits};
 
 mod create;
 mod disk;
+mod folder;
 mod many;
 pub(crate) mod reading;
 mod recover;
@@ -188,6 +189,7 @@ pub struct TabSet {
     choosing: RefCell<Option<Rc<Wait>>>,
     pictures: RefCell<Vec<PathBuf>>,
     serial: Cell<u64>,
+    search_folder: RefCell<Option<PathBuf>>,
 }
 
 /// Whether a file shows once its drive has answered.
@@ -231,12 +233,14 @@ impl TabSet {
             choosing: RefCell::default(),
             pictures: RefCell::default(),
             serial: Cell::new(0),
+            search_folder: RefCell::default(),
         });
         *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
         waiting::bind(win);
         let ui = win.global::<Tabs>();
         ui.set_available(true);
         set.bind_creation(win);
+        set.bind_folder_search(win);
         ui.set_items(Rc::clone(&set.items).into());
         let s = Rc::clone(&set);
         ui.on_select(move |i| {
@@ -1494,7 +1498,9 @@ fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
 fn clear(win: &ViewerWindow, view: Option<View>) {
     // While the window still belongs to the last file: a drag there must not end in the next.
     win.invoke_drag_stop();
-    win.global::<super::PageTools>().invoke_reset();
+    win.global::<crate::ReadAloud>().set_reflow(false);
+    win.global::<crate::PaperResize>().set_open(false);
+    win.global::<crate::PageTools>().invoke_reset();
     win.invoke_forget_place();
     win.global::<Waiting>().set_held(false);
     win.global::<Comparing>().invoke_close();
