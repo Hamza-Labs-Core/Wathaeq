@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MPL-2.0
-"""A small window to drag files from, through the drag and drop of X11 (XDND).
+"""A small window to drag files from, through X11 (XDND) or Wayland.
 
   source_gtk.py <x> <y> <file>...
 """
+import os
 import sys
 from pathlib import Path
 
@@ -25,6 +26,20 @@ box.connect("drag-begin", lambda *_: print("started", flush=True))
 box.connect("drag-end", lambda *_: print("done", flush=True))
 window.add(box)
 window.show_all()
-window.move(int(sys.argv[1]), int(sys.argv[2]))
-GLib.timeout_add(1000, lambda: print("ready", flush=True))
+x, y = map(int, sys.argv[1:3])
+if os.environ.get("WAYLAND_DISPLAY"):
+    from wayland import place
+
+    def ready():
+        if not place(os.getpid(), x, y, 100, 100):
+            print("Sway could not place the file source", flush=True)
+            Gtk.main_quit()
+        else:
+            print("ready", flush=True)
+        return False
+
+    GLib.timeout_add(1000, ready)
+else:
+    window.move(x, y)
+    GLib.timeout_add(1000, lambda: print("ready", flush=True))
 Gtk.main()
