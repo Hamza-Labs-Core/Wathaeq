@@ -68,7 +68,7 @@ pub(super) fn companion(
         .ok()
         .and_then(|area| {
             let text = doc.page_text(index).ok()?;
-            let glyph = text.glyphs.iter().rev().find(|g| {
+            let glyph = text.glyphs.iter().rfind(|g| {
                 let r = g.rect;
                 area.contains(r.x + r.w * 0.5, r.y + r.h * 0.5)
             })?;
@@ -80,13 +80,13 @@ pub(super) fn companion(
     let (x, y) = if rtl { (q[4], q[5]) } else { (q[6], q[7]) };
     let corner = |along: f64, down: f64| [x + dx * along + dy * down, y + dy * along - dx * down];
     let mut quad = [0.; 8];
-    for (dest, src) in quad.chunks_exact_mut(2).zip([
+    for (dest, src) in quad.as_chunks_mut::<2>().0.iter_mut().zip([
         corner(-half, -1.),
         corner(half, -1.),
         corner(-half, half),
         corner(half, half),
     ]) {
-        dest.copy_from_slice(&src);
+        *dest = src;
     }
     let secondary = NewMark {
         kind: MarkKind::Caret,

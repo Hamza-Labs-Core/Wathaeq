@@ -124,3 +124,41 @@ fn a_field_takes_letters_of_its_own_font_only() {
     let form = saved.form();
     assert_eq!(form.fields[0].text, "Sara");
 }
+
+#[test]
+fn dimensions_and_proofreading_keep_their_contents_without_a_font() {
+    use wathaeq_core::{
+        create,
+        marks::{Measurement, Unit},
+        MarkKind, NewMark, PageSize,
+    };
+
+    let mut edit = open(&create::blank(1, PageSize::Letter, Limits::standalone()).unwrap());
+    let mark = |kind| NewMark {
+        kind,
+        quads: vec![[60., 700., 132., 700., 60., 680., 132., 680.]],
+        color: [0; 3],
+        text: "بديل".into(),
+        author: String::new(),
+        date: DATE.into(),
+    };
+    let line = Measurement {
+        points: vec![[60., 640.], [132., 640.]],
+        unit: Unit::Millimetres,
+        scale: 1.,
+        points_per_unit: 1.,
+    };
+    edit.add_measurement(0, mark(MarkKind::Distance), line, true)
+        .unwrap();
+    edit.add_mark(0, mark(MarkKind::ReplaceText)).unwrap();
+
+    for mode in MODES {
+        let saved = open(&edit.save_bytes(mode).unwrap());
+        let marks = saved.marks().0;
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].kind, MarkKind::Distance);
+        assert_eq!(marks[0].text, "٢٥٫٤ مم");
+        assert_eq!(marks[1].kind, MarkKind::ReplaceText);
+        assert_eq!(marks[1].text, "بديل");
+    }
+}

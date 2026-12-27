@@ -491,8 +491,7 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, copying: &R
                 } else {
                     text.glyphs
                         .iter()
-                        .rev()
-                        .find(|g| g.byte_start < end.1)
+                        .rfind(|g| g.byte_start < end.1)
                         .map(|g| g.byte_start)
                 };
                 if let Some(byte) = next {
