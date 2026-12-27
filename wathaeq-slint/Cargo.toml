@@ -26,6 +26,7 @@ arboard = { workspace = true, optional = true }
 # embedding the viewer never forces a desktop backend; the standalone app turns it on.
 maktab-kit = { workspace = true, features = ["slint", "update", "settings", "help", "print"] }
 tracing.workspace = true
+unicode-script = "0.5"
 chrono.workspace = true
 # What has the keyboard. Slint has no public way to ask.
 i-slint-core = { version = "=1.19.1", default-features = false }
@@ -40,6 +41,7 @@ slint-build.workspace = true
 guide-build.workspace = true
 
 [dev-dependencies]
+accesskit = "=0.25.2"
 harfrust.workspace = true
 miniz_oxide.workspace = true
 pdf-writer.workspace = true

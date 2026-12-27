@@ -114,8 +114,6 @@ dependencies = [
 [[package]]
 name = "accesskit_winit"
 version = "0.34.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f40e0334712f85951a788509caa660b37a55fe92fd497efc5ce246174d74964"
 dependencies = [
  "accesskit",
  "accesskit_ios",
@@ -5856,6 +5854,7 @@ dependencies = [
 name = "wathaeq-slint"
 version = "0.1.64"
 dependencies = [
+ "accesskit",
  "arboard",
  "chrono",
  "guide-build",
@@ -5868,6 +5867,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tracing",
+ "unicode-script",
  "wathaeq-core",
  "wathaeq-render",
  "winapi-util",

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [workspace]
 members = ["wathaeq-core", "wathaeq-render", "wathaeq-slint", "wathaeq", "guide-build"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor/accesskit_winit"]
 resolver = "2"
 
 [workspace.package]
@@ -48,3 +48,7 @@ wathaeq-core = { version = "0.1.2", path = "wathaeq-core", default-features = fa
 wathaeq-render = { version = "0.1.2", path = "wathaeq-render" }
 wathaeq-slint = { version = "0.1.2", path = "wathaeq-slint" }
 guide-build = { version = "0.1.2", path = "guide-build" }
+
+# Slint 1.19 has no accessible-language. See vendor/accesskit_winit/WATHAEQ.md.
+[patch.crates-io]
+accesskit_winit = { path = "vendor/accesskit_winit" }

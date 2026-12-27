@@ -86,6 +86,7 @@ A screen reader finds each page by its number, and after it the text of the page
 - The page says when its text is still being read, when it has no text, and when some of its text could not be read. A scanned page has no text.
 - The text you type in form fields and the text comments are not repeated in the lines of the page. The fields have names of their own, and the comments are in the side pane.
 - Some files do not say which letters they show, and Wathaeq then guesses some of them. The page says that some of its text may be wrong, but in rare files letters can be wrong without a message.
+- Wathaeq estimates the language of each line from its letters. A line with both Arabic and English gets one language. Voice switching depends on your screen reader and installed voices.
 - Headings are read as ordinary lines.
 
 This was checked on Windows with NVDA. Other screen readers have not been tried.

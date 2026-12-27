@@ -222,6 +222,33 @@ fn words_in(text: &PageText, info: PageInfo, area: Rect) -> String {
     words.join(" ").chars().take(LONGEST_NAME).collect()
 }
 
+/// Estimate a voice for Arabic and English documents independently of the UI.
+/// Ignore punctuation and digits. Leave other scripts and neutral lines to the reader.
+fn line_language(text: &str) -> &'static str {
+    use unicode_script::{Script, UnicodeScript};
+
+    let mut counts = [0usize; 3];
+    let mut first = None;
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        let index = match c.script() {
+            Script::Arabic => 0,
+            Script::Latin => 1,
+            Script::Common | Script::Inherited => continue,
+            _ => 2,
+        };
+        first.get_or_insert(index);
+        counts[index] += 1;
+    }
+    let [arabic, latin, other] = counts;
+    if other >= arabic.max(latin) {
+        ""
+    } else if arabic > latin || (arabic == latin && first == Some(0)) {
+        "ar"
+    } else {
+        "en"
+    }
+}
+
 /// The parts of a page's text to read one after another, with their places on the page. What a
 /// cropped page hides is left out, as it is when copying.
 fn parts(text: &PageText, info: PageInfo, most: usize) -> Vec<(String, Rect)> {
@@ -593,6 +620,7 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
                     let line = |(text, r): (String, Rect)| {
                         let r = page_rect_to_view(info, turned, r);
                         ReadLine {
+                            language: line_language(&text).into(),
                             text: text.into(),
                             x: r.x,
                             y: r.y,
@@ -600,7 +628,12 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
                             h: r.h,
                         }
                     };
-                    parts(text, info, MOST_ELEMENTS).into_iter().map(line).collect()
+                    let rows: Vec<_> = parts(text, info, MOST_ELEMENTS)
+                        .into_iter()
+                        .map(line)
+                        .collect();
+                    tracing::trace!(lines = rows.len(), "Prepared accessible page text");
+                    rows
                 })
             })
             .unwrap_or_default()
@@ -612,6 +645,22 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
 mod tests {
     use super::*;
     use wathaeq_core::GlyphBox;
+
+    #[test]
+    fn dominant_script_and_first_letter_on_ties() {
+        for (line, language) in [
+            ("١٢٣ — Report", "en"),
+            ("2026: مُلخّص PDF", "ar"),
+            ("Total ريال", "en"),
+            ("A ب", "en"),
+            ("ب A", "ar"),
+            ("١٢٣ 456 !", ""),
+            ("東京 A", ""),
+            ("", ""),
+        ] {
+            assert_eq!(line_language(line), language, "{line}");
+        }
+    }
 
     fn page(lines: &[&str]) -> PageText {
         let mut page = PageText::default();
