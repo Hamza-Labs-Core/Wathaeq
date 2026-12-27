@@ -9,9 +9,18 @@
 
 Wathaeq jumps to the page of each match and marks every match on it. The current match has a brighter mark.
 
+## Search results and options
+
+The **Search results** panel opens under the toolbar. Choose either or both options. Changing an option searches again.
+
+- **Whole words only** finds `cat` but skips `cats` and `bobcat`.
+- **Exact letters** distinguishes `Cat` from `cat`, أ from ا, ة from ه, ى from ي, and عِلْم from علم. Include the vowel marks you want to match.
+
+Rows appear as pages are searched. Each shows the page number and nearby text. Click a row, or press <kbd>Tab</kbd> until the list has focus. Use <kbd>↑</kbd> and <kbd>↓</kbd> to jump between matches and <kbd>Enter</kbd> to return to the selected match. Press <kbd>Esc</kbd> in the list to close it. A plus sign after 10,000 means there are more matches. Narrow the search to see them.
+
 ## Writing the search
 
-You do not need to write the text exactly as it appears:
+By default, you do not need to write the text exactly as it appears:
 
 - Capital letters and small letters are the same.
 - Arabic diacritics and tatweel are ignored. The forms of alef are the same letter. So are ى and ي, and so are ة and ه.

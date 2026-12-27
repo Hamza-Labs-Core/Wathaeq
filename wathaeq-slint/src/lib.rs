@@ -32,6 +32,7 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod picture;
 mod places;
 mod protect;
 mod read;
@@ -433,11 +434,13 @@ pub struct MergeQueueItem {
     pub source_path: Option<PathBuf>,
 }
 
+use wathaeq_core::search::{snippet, SearchOptions};
+
 struct SearchOutcome {
     gen: u64,
-    query: String,
+    snippets: Vec<String>,
     matches: Vec<SearchMatch>,
-    capped: bool,
+    finished: Option<std::result::Result<bool, ()>>,
     backward: bool,
 }
 
@@ -1544,22 +1547,6 @@ impl Session {
         self.step_match(backward, rtl)
     }
 
-    /// Apply search results produced on a background worker and step to the requested match.
-    fn apply_search_results(
-        &mut self,
-        query: String,
-        matches: Vec<SearchMatch>,
-        capped: bool,
-        backward: bool,
-        rtl: bool,
-    ) -> (i32, f32, String) {
-        self.last_query = query;
-        self.matches = matches;
-        self.matches_capped = capped;
-        self.active_match = None;
-        self.step_match(backward, rtl)
-    }
-
     fn step_match(&mut self, backward: bool, rtl: bool) -> (i32, f32, String) {
         if self.matches.is_empty() {
             return (-1, 0.0, self.format_search_status(rtl));
@@ -1586,6 +1573,10 @@ impl Session {
                 }
             }
         };
+        self.select_match(next, rtl)
+    }
+
+    fn select_match(&mut self, next: usize, rtl: bool) -> (i32, f32, String) {
         self.active_match = Some(next);
         let m = self.matches[next];
         let y = self
@@ -2266,6 +2257,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Check for updates",
         "التحقق من وجود تحديثات",
         "",
+        false,
+    ),
+    (
+        "present",
+        "Full screen presentation",
+        "عرض بملء الشاشة",
+        "F5",
         false,
     ),
     ("about", "About Wathaeq", "حول وثائق", "", false),
@@ -3182,11 +3180,13 @@ fn bind_session(
     state.borrow_mut().set_invert_paper(win.get_invert_paper());
     let done_rx = Rc::new(RefCell::new(done_rx));
 
+    let results = Rc::new(VecModel::<SearchRow>::default());
+    win.set_search_rows(results.clone().into());
+    win.set_selected_result(-1);
     // Background search coordination (cancels superseded queries cleanly).
     let search_gen = Rc::new(RefCell::new(0u64));
     let search_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
     let (search_done_tx, search_done_rx) = mpsc::channel::<SearchOutcome>();
-    let search_done_rx = Rc::new(RefCell::new(search_done_rx));
 
     // Background streaming image export coordination with generation tracking and serialized
     // sink delivery so superseded/cancelled workers never overwrite newer status or output files.
@@ -3360,40 +3360,90 @@ fn bind_session(
         });
     }
 
-    // Drain completed background searches using current UI language
+    // Append in document order. A user choice during scanning survives completion.
     {
         let state = Rc::clone(&state);
         let search_gen = Rc::clone(&search_gen);
-        let search_done_rx = Rc::clone(&search_done_rx);
+        let results = Rc::clone(&results);
         let marks = Rc::clone(&marks);
         let weak = win.as_weak();
         win.on_drain_search(move || {
-            let cur_gen = *search_gen.borrow();
-            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
-            while let Ok(outcome) = search_done_rx.borrow().try_recv() {
-                if outcome.gen != cur_gen {
+            let Some(w) = weak.upgrade() else { return };
+            let rtl = w.get_rtl();
+            while let Ok(outcome) = search_done_rx.try_recv() {
+                if outcome.gen != *search_gen.borrow() {
                     continue;
                 }
-                let (page_idx, y, status) = state.borrow_mut().apply_search_results(
-                    outcome.query,
-                    outcome.matches,
-                    outcome.capped,
-                    outcome.backward,
-                    rtl_now,
-                );
-                for i in 0..marks.row_count() {
+                for (hit, context) in outcome.matches.iter().zip(outcome.snippets) {
+                    results.push(SearchRow {
+                        page: hit.page as i32 + 1,
+                        context: context.into(),
+                    });
+                }
+                let page = outcome.matches.first().map(|m| m.page);
+                let mut s = state.borrow_mut();
+                s.matches.extend(outcome.matches);
+                let done = outcome.finished.is_some();
+                s.matches_capped = outcome.finished == Some(Ok(true));
+                let jump = if s.active_match.is_none()
+                    && !s.matches.is_empty()
+                    && (done || !outcome.backward)
+                {
+                    Some(s.step_match(outcome.backward, rtl))
+                } else {
+                    None
+                };
+                let status = if outcome.finished == Some(Err(())) {
+                    s.last_query.clear();
+                    if rtl {
+                        "تعذّر إكمال البحث"
+                    } else {
+                        "Search incomplete"
+                    }
+                    .to_string()
+                } else if done {
+                    s.format_search_status(rtl)
+                } else {
+                    format!("{} · {}", SEARCHING[usize::from(rtl)], s.matches.len())
+                };
+                let selected = s.active_match.map_or(-1, |i| i as i32);
+                drop(s);
+                w.set_search_busy(!done);
+                w.set_selected_result(selected);
+                w.set_status(status.into());
+                if let Some(i) = page {
                     if let Some(v) = marks.row_data(i) {
                         marks.set_row_data(i, v.wrapping_add(1));
                     }
                 }
-                if let Some(w) = weak.upgrade() {
+                if let Some((idx, y, _)) = jump {
                     w.set_match_y(y);
-                    w.set_status(status.into());
-                    if page_idx >= 0 {
-                        w.invoke_travel(page_idx, y, true);
-                    }
+                    w.invoke_travel(idx, y, true);
                 }
             }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let marks = Rc::clone(&marks);
+        win.on_choose_result(move |index| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut s = state.borrow_mut();
+            if index as usize >= s.matches.len() {
+                return;
+            }
+            let (page, y, status) = s.select_match(index as usize, w.get_rtl());
+            drop(s);
+            w.set_selected_result(index);
+            w.set_match_y(y);
+            w.set_status(status.into());
+            for i in 0..marks.row_count() {
+                if let Some(v) = marks.row_data(i) {
+                    marks.set_row_data(i, v.wrapping_add(1));
+                }
+            }
+            w.invoke_travel(page, y, true);
         });
     }
 
@@ -3469,7 +3519,9 @@ fn bind_session(
                 .map(|w| (w.get_single_page_mode(), w.get_current_page()))
                 .unwrap_or((false, 1));
 
-            let visible = if single_mode {
+            let visible = if weak.upgrade().is_some_and(|w| w.get_presenting()) {
+                vec![(cur_page_1based.max(1) as usize - 1).min(total - 1)]
+            } else if single_mode {
                 let idx = (cur_page_1based.max(1) as usize - 1).min(total - 1);
                 s.row_mates(idx)
             } else {
@@ -3513,6 +3565,7 @@ fn bind_session(
         });
     }
 
+    picture::bind(win, &state, export_sink.clone(), &active_exports);
     selection::bind(win, &state, &updater_binding.copying);
 
     // What an update brings back of the selection.
@@ -3557,100 +3610,116 @@ fn bind_session(
         });
     }
 
-    // Wire `find`: ALWAYS invalidate outstanding background search before ANY query transition!
+    // Stepping through a partial list must keep its worker alive.
     {
         let state = Rc::clone(&state);
         let marks = Rc::clone(&marks);
         let search_gen = Rc::clone(&search_gen);
         let search_cancel = Rc::clone(&search_cancel);
-        let search_done_tx = search_done_tx.clone();
+        let results = Rc::clone(&results);
         let weak = win.as_weak();
+        let last_options = std::cell::Cell::new(SearchOptions::default());
         win.on_find(move |query, back| {
-            // Always cancel in-flight worker and advance generation so stale results can never resurrect.
+            let Some(w) = weak.upgrade() else { return -1 };
+            let options = SearchOptions {
+                exact: w.get_exact_letters(),
+                whole_words: w.get_whole_words(),
+            };
+            let q = query.to_string();
+            if state.borrow().last_query == q
+                && !q.trim().is_empty()
+                && options == last_options.get()
+            {
+                let s = state.borrow();
+                let len = s.matches.len();
+                if len > 0 {
+                    let index = match (s.active_match, back) {
+                        (Some(i), false) => (i + 1) % len,
+                        (Some(i), true) => (i + len - 1) % len,
+                        (None, true) => len - 1,
+                        (None, false) => 0,
+                    };
+                    drop(s);
+                    w.invoke_choose_result(index as i32);
+                }
+                return -1;
+            }
+            last_options.set(options);
             if let Some(prev) = search_cancel.borrow_mut().take() {
                 prev.store(true, Ordering::Relaxed);
             }
-            let gen = {
-                let mut g = search_gen.borrow_mut();
-                *g = g.wrapping_add(1);
-                *g
+            let gen = search_gen.borrow().wrapping_add(1);
+            *search_gen.borrow_mut() = gen;
+            let doc = {
+                let mut s = state.borrow_mut();
+                s.last_query.clone_from(&q);
+                s.matches.clear();
+                s.active_match = None;
+                s.matches_capped = false;
+                Arc::clone(&s.doc)
             };
-
-            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
-            let q_str = query.to_string();
-            let same_query = state.borrow().last_query == q_str;
-            if same_query || q_str.trim().is_empty() {
-                let (page_idx, y, status) = state.borrow_mut().find(&q_str, back, rtl_now);
-                if let Some(w) = weak.upgrade() {
-                    w.set_match_y(y);
-                    w.set_status(status.into());
+            results.set_vec(Vec::new());
+            w.set_selected_result(-1);
+            for i in 0..marks.row_count() {
+                if let Some(v) = marks.row_data(i) {
+                    marks.set_row_data(i, v.wrapping_add(1));
                 }
-                for i in 0..marks.row_count() {
-                    if let Some(v) = marks.row_data(i) {
-                        marks.set_row_data(i, v.wrapping_add(1));
-                    }
-                }
-                return page_idx;
             }
-
+            w.set_search_busy(!q.trim().is_empty());
+            if q.trim().is_empty() {
+                w.set_status("".into());
+                return -1;
+            }
+            w.set_status(SEARCHING[usize::from(w.get_rtl())].into());
             let cancel = Arc::new(AtomicBool::new(false));
             *search_cancel.borrow_mut() = Some(Arc::clone(&cancel));
-
-            let (doc, page_order) = {
-                let s = state.borrow();
-                let total = s.doc.page_count();
-                let mut seen = vec![false; total];
-                let mut order = Vec::with_capacity(total);
-                for &vp in &s.visible_pages {
-                    if vp < total && !seen[vp] {
-                        seen[vp] = true;
-                        order.push(vp);
-                    }
-                }
-                for (p, was_seen) in seen.iter().enumerate() {
-                    if !*was_seen {
-                        order.push(p);
-                    }
-                }
-                (Arc::clone(&s.doc), order)
-            };
-
-            if let Some(w) = weak.upgrade() {
-                w.set_status(SEARCHING[usize::from(rtl_now)].into());
-            }
-
             let tx = search_done_tx.clone();
             let weak_cb = weak.clone();
             if std::thread::Builder::new()
                 .name("wathaeq-search".to_string())
                 .spawn(move || {
-                    if let Ok((matches, capped)) =
-                        doc.search_cancellable_with_cap(&q_str, &page_order, &cancel)
-                    {
-                        let _ = tx.send(SearchOutcome {
-                            gen,
-                            query: q_str,
-                            matches,
-                            capped,
-                            backward: back,
+                    let send = |matches, snippets, finished| {
+                        if tx
+                            .send(SearchOutcome {
+                                gen,
+                                matches,
+                                snippets,
+                                finished,
+                                backward: back,
+                            })
+                            .is_ok()
+                        {
+                            let weak = weak_cb.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak.upgrade() {
+                                    w.invoke_drain_search();
+                                }
+                            });
+                        }
+                    };
+                    let order: Vec<_> = (0..doc.page_count()).collect();
+                    let result =
+                        doc.search_progressive(&q, &order, &cancel, options, |text, hits| {
+                            let snippets = hits.iter().map(|hit| snippet(text, *hit)).collect();
+                            send(hits, snippets, None);
                         });
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_cb.upgrade() {
-                                w.invoke_drain_search();
-                            }
-                        });
+                    if !cancel.load(Ordering::Relaxed) {
+                        send(Vec::new(), Vec::new(), Some(result.map_err(|_| ())));
                     }
                 })
                 .is_err()
             {
-                let (page_idx, y, status) = state.borrow_mut().find(query.as_str(), back, rtl_now);
-                if let Some(w) = weak.upgrade() {
-                    w.set_match_y(y);
-                    w.set_status(status.into());
-                }
-                return page_idx;
+                state.borrow_mut().last_query.clear();
+                w.set_search_busy(false);
+                w.set_status(
+                    if w.get_rtl() {
+                        "تعذّر بدء البحث"
+                    } else {
+                        "Could not start search"
+                    }
+                    .into(),
+                );
             }
-
             -1
         });
     }
@@ -3799,13 +3868,21 @@ fn bind_session(
                     if let Some(prev) = search_cancel.borrow_mut().take() {
                         prev.store(true, Ordering::Relaxed);
                         // The search that stops here has nothing more to say.
-                        if SEARCHING.contains(&w.get_status().as_str()) {
+                        if w.get_search_busy() {
+                            w.set_search_busy(false);
+                            s.last_query.clear();
+                            s.matches.clear();
+                            s.active_match = None;
                             w.set_status("".into());
                         }
                     }
                     {
                         let mut g = search_gen.borrow_mut();
                         *g = g.wrapping_add(1);
+                    }
+                    if s.last_query.is_empty() {
+                        results.set_vec(Vec::new());
+                        w.set_selected_result(-1);
                     }
                     // Atomically bump epoch, replace Document snapshot, and clear/cancel render queue!
                     let ver_base = if let Ok(mut q) = queue.lock() {

@@ -43,6 +43,11 @@ impl PartsWriter for Shelf {
     fn smaller(&self, source: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
         Ok(source.into())
     }
+    fn text(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.part(source, "book-text.txt", bytes)?;
+        Ok(source.with_file_name("book-text.txt"))
+    }
+
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf> {
         Ok(source.with_file_name("new files"))
     }
@@ -386,13 +391,18 @@ fn page_numbers_are_added_replaced_and_undone() {
         };
         // The choice of a look answers to the keyboard.
         assert_eq!(numbers.get_look(), 0);
-        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::UpArrow.into(),
+        });
         assert_eq!(numbers.get_place(), 4, "the first choice has the keyboard");
-        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::DownArrow.into(),
+        });
         click(ui.window(), "شكل رقم الصفحة");
         settle(ui.window());
         for key in [Key::End, Key::Return] {
-            ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
             settle(ui.window());
         }
         assert_eq!(numbers.get_look(), 2);
@@ -488,5 +498,70 @@ fn screenshots() {
             }
             let _ = ui.hide();
         }
+    });
+}
+
+#[test]
+fn text_from_keyboard_all_selected_and_typed_pages() {
+    on_ui_thread(|| {
+        let bytes = common::pages(&["First", "Second", "Third"]);
+        let (ui, _tabs, shelf, _folder) = window("text", false, &bytes, None);
+        let panel = ui.global::<Splitting>();
+        // The split command focuses the range. Tab past PDF extraction to Save text.
+        assert!(common::find(ui.window(), "Save text…").is_some());
+        for key in [Key::Tab, Key::Tab, Key::Return] {
+            common::key(ui.window(), key);
+        }
+        finish(&ui);
+        let read = || String::from_utf8(shelf.files.lock().unwrap().remove(0).1).unwrap();
+        assert_eq!(read(), "First\n\nSecond\n\nThird");
+        assert!(ui.get_status().contains("Pages: 3"));
+        assert_eq!(panel.get_result_text(), ui.get_status());
+        assert!(common::find(ui.window(), &ui.get_status()).is_some());
+        ui.invoke_select_range("2".into());
+        panel.invoke_save_content(false);
+        finish(&ui);
+        assert_eq!(read(), "Second");
+        panel.set_pages("2-3".into());
+        panel.invoke_save_content(false);
+        finish(&ui);
+        assert_eq!(read(), "Second\n\nThird");
+        panel.invoke_save_content(true);
+        finish(&ui);
+        assert_eq!(ui.get_status(), "No embedded pictures found.");
+        panel.set_pages("4".into());
+        panel.invoke_save_content(false);
+        assert!(!ui.get_error_text().is_empty());
+        assert_eq!(panel.get_result_text(), ui.get_error_text());
+        assert!(shelf.files.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn pictures_follow_range_and_roll_back_on_error() {
+    on_ui_thread(|| {
+        let bytes = common::page_fixture(&["", "", ""], "", "/Photo Do", true);
+        let (ui, _tabs, shelf, _folder) = window("pictures", true, &bytes, None);
+        let panel = ui.global::<Splitting>();
+        common::press_button(ui.window(), "حفظ الصور…");
+        finish(&ui);
+        let files = std::mem::take(&mut *shelf.files.lock().unwrap());
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().all(|(_, bytes)| bytes.starts_with(b"\x89PNG")));
+        assert!(ui.get_status().contains("عدد الصور: 3"));
+        panel.set_pages("٢-٣".into());
+        panel.invoke_save_content(true);
+        finish(&ui);
+        let files = shelf.files.lock().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].0, "page-0002-0001.png");
+        assert_eq!(files[1].0, "page-0003-0002.png");
+        drop(files);
+        let (other, _tabs2, full, _folder2) = window("full-pictures", false, &bytes, Some(1));
+        other.global::<Splitting>().invoke_save_content(true);
+        finish(&other);
+        assert!(*full.abandoned.lock().unwrap());
+        assert!(full.files.lock().unwrap().is_empty());
+        assert!(!other.get_error_text().is_empty());
     });
 }

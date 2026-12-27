@@ -46,6 +46,9 @@ export global Splitting {
     // From 0 to 1.
     in property <float> done;
     callback extract();
+    callback save-content(pictures: bool);
+    in property <bool> saving-content;
+    in property <string> result-text;
     callback split();
     callback cancel();
     // This job is over, and its files are there or not.
@@ -337,6 +340,37 @@ export component SplittingPanel inherits VerticalLayout {
         enabled: root.ready;
         label: Tokens.rtl ? "استخراج إلى ملف جديد" : "Extract to a New File";
         clicked => { Splitting.extract(); }
+    }
+    Heading {
+        wrap: word-wrap;
+        text: Splitting.pages != "" ? (Tokens.rtl ? "حفظ النطاق المكتوب" : "Save the typed range")
+            : root.selected > 0 ? (Tokens.rtl ? "حفظ الصفحات المحددة" : "Save selected pages")
+            : (Tokens.rtl ? "حفظ كل الصفحات" : "Save all pages");
+    }
+    IconLabelButton {
+        icon: AppIcons.export;
+        enabled: root.ready;
+        label: Tokens.rtl ? "حفظ النص…" : "Save text…";
+        clicked => { Splitting.save-content(false); }
+    }
+    IconLabelButton {
+        icon: AppIcons.export;
+        enabled: root.ready;
+        label: Tokens.rtl ? "حفظ الصور…" : "Save pictures…";
+        clicked => { Splitting.save-content(true); }
+    }
+    if Splitting.result-text != "": FocusScope {
+        accessible-role: text;
+        accessible-label: Splitting.result-text;
+        init => { self.focus(); }
+        height: result.preferred-height;
+        result := Text {
+            width: parent.width;
+            text: Splitting.result-text;
+            color: Tokens.ink-body;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            wrap: word-wrap;
+        }
     }
     Choices {
         enabled: root.ready;
