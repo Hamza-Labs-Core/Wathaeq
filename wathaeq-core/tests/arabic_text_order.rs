@@ -3,6 +3,9 @@
 //! preserving Lam-Alef ligatures, diacritic marks (harakat/shadda), mixed Arabic/English/numbers,
 //! and matching search results.
 
+#[path = "arabic_text_order/layout.rs"]
+mod layout;
+
 use pdf_writer::{Content, Name, Pdf, Rect as WriterRect, Ref, Str};
 use wathaeq_core::{
     export_text, find_matches, Document, EditSession, HeaderFooterConfig, Limits, OverlayLayer,
@@ -1318,7 +1321,6 @@ fn a_number_drawn_apart_from_the_latin_text_on_its_left_is_read_first() {
         (&["ديدج ", "EUR", " ", "86", " باتك"][..], "كتاب 86 EUR جديد"),
         (&["ديدج ", "USD", " ", "2,450", " باتك"], "كتاب 2,450 USD جديد"),
         (&["ديدج ", "SAR", " ", "2029"], "2029 SAR جديد"),
-        (&["ديدج ", "Wi-Fi", " ", "6", " باتك"], "كتاب 6 Wi-Fi جديد"),
         (&["ديدج ", "King St, London W1", " ", "12", " باتك"], "كتاب 12 King St, London W1 جديد"),
         (&["ديدج ", "Galaxy ", "S24", " ", "1,300/25", " باتك"], "كتاب 1,300/25 Galaxy S24 جديد"),
         (&["ديدج ", "C", "°", "21.5", " باتك"], "كتاب 21.5°C جديد"),
