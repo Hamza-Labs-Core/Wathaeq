@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 #![cfg(not(target_arch = "wasm32"))]
-use p12_keystore::{rand, KeyStore, KeyStoreEntry, PrivateKeyChain};
-use pkcs8::{EncodePrivateKey, LineEnding};
+use cms::{
+    content_info::{CmsVersion, ContentInfo},
+    encrypted_data::EncryptedData,
+    enveloped_data::EncryptedContentInfo,
+};
+use pkcs12::{
+    kdf::{derive_key_utf8, Pkcs12KeyType},
+    pbe_params::EncryptedPrivateKeyInfo,
+    pfx::Version,
+    BagType, CertBag, DigestInfo, MacData, Pfx, SafeBag, PKCS_12_X509_CERT_OID,
+};
+use pkcs8::{pkcs5::pbes2, EncodePrivateKey, LineEnding};
+use ring::hmac;
 use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs1v15::SigningKey, sha2::Sha256, PrivateKey};
 use std::{
     io::{Cursor, Read},
@@ -16,7 +27,11 @@ use wathaeq_core::{
 };
 use x509_cert::{
     builder::{self, profile::BuilderProfile, Builder, CertificateBuilder},
-    der::{Encode, EncodePem},
+    der::{
+        asn1::OctetString,
+        oid::db::{rfc5911, rfc5912},
+        Any, Encode, EncodePem,
+    },
     ext::{
         pkix::{KeyUsage, KeyUsages},
         Extension,
@@ -25,7 +40,7 @@ use x509_cert::{
     serial_number::SerialNumber,
     spki::SubjectPublicKeyInfoRef,
     time::Validity,
-    Certificate, SubjectPublicKeyInfo, TbsCertificate,
+    AlgorithmIdentifier, Certificate, SubjectPublicKeyInfo, TbsCertificate,
 };
 use zip::ZipArchive;
 
@@ -68,17 +83,99 @@ fn pair(name: &str, serial: u32) -> (PrivateKey, Certificate) {
     (key, cert)
 }
 
-fn pfx_bytes(key: &PrivateKey, cert: &Certificate, passphrase: &str) -> Vec<u8> {
-    let mut store = KeyStore::new();
-    let private = key.to_pkcs8_der().unwrap();
-    let identity = PrivateKeyChain::new(
-        rand::random::<[u8; 16]>().to_vec(),
-        p12_keystore::PrivateKey::from_der(private.as_bytes()).unwrap(),
-        [p12_keystore::Certificate::from_der(&cert.to_der().unwrap()).unwrap()],
-    );
-    let alias = cert.tbs_certificate().subject().to_string();
-    store.add_entry(&alias, KeyStoreEntry::PrivateKeyChain(identity));
-    store.writer(passphrase).write().unwrap()
+// The test PFX contains an encrypted certificate safe and a separately
+// encrypted PKCS#8 key bag. Each encryption gets a fresh salt and IV.
+fn encrypt_pfx(data: &[u8], passphrase: &str) -> (AlgorithmIdentifier, OctetString) {
+    let params = pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(
+        2048,
+        &rand::random::<[u8; 16]>(),
+        rand::random(),
+    )
+    .unwrap();
+    let encrypted = params.encrypt(passphrase.as_bytes(), data).unwrap();
+    (
+        AlgorithmIdentifier {
+            oid: pbes2::PBES2_OID,
+            parameters: Some(Any::encode_from(&params).unwrap()),
+        },
+        OctetString::new(encrypted).unwrap(),
+    )
+}
+
+fn data_safe(bytes: Vec<u8>) -> ContentInfo {
+    ContentInfo {
+        content_type: rfc5911::ID_DATA,
+        content: Any::encode_from(&OctetString::new(bytes).unwrap()).unwrap(),
+    }
+}
+
+fn pfx_identity(
+    key: &PrivateKey,
+    certs: &[&Certificate],
+    passphrase: &str,
+    key_count: usize,
+) -> Pfx {
+    let cert_bags: Vec<_> = certs
+        .iter()
+        .map(|cert| SafeBag {
+            bag_id: BagType::Cert.into(),
+            bag_value: CertBag {
+                cert_id: PKCS_12_X509_CERT_OID,
+                cert_value: OctetString::new(cert.to_der().unwrap()).unwrap(),
+            }
+            .to_der()
+            .unwrap(),
+            bag_attributes: None,
+        })
+        .collect();
+    let (content_enc_alg, encrypted) = encrypt_pfx(&cert_bags.to_der().unwrap(), passphrase);
+    let cert_safe = ContentInfo {
+        content_type: rfc5911::ID_ENCRYPTED_DATA,
+        content: Any::encode_from(&EncryptedData {
+            version: CmsVersion::V0,
+            enc_content_info: EncryptedContentInfo {
+                content_type: rfc5911::ID_DATA,
+                content_enc_alg,
+                encrypted_content: Some(encrypted),
+            },
+            unprotected_attrs: None,
+        })
+        .unwrap(),
+    };
+    let (encryption_algorithm, encrypted_data) =
+        encrypt_pfx(key.to_pkcs8_der().unwrap().as_bytes(), passphrase);
+    let shrouded = SafeBag {
+        bag_id: BagType::Pkcs8.into(),
+        bag_value: EncryptedPrivateKeyInfo {
+            encryption_algorithm,
+            encrypted_data,
+        }
+        .to_der()
+        .unwrap(),
+        bag_attributes: None,
+    };
+    let key_safe = data_safe(vec![shrouded; key_count].to_der().unwrap());
+    let bytes = [cert_safe, key_safe].to_der().unwrap();
+    let salt = rand::random::<[u8; 16]>();
+    let iterations = 2048;
+    let mac_key =
+        derive_key_utf8::<Sha256>(passphrase, &salt, Pkcs12KeyType::Mac, iterations, 32).unwrap();
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &mac_key), &bytes);
+    Pfx {
+        version: Version::V3,
+        auth_safe: data_safe(bytes),
+        mac_data: Some(MacData {
+            mac: DigestInfo {
+                algorithm: AlgorithmIdentifier {
+                    oid: rfc5912::ID_SHA_256,
+                    parameters: Some(Any::null()),
+                },
+                digest: OctetString::new(tag.as_ref()).unwrap(),
+            },
+            mac_salt: OctetString::new(salt).unwrap(),
+            iterations,
+        }),
+    }
 }
 
 fn sample() -> Vec<u8> {
@@ -171,9 +268,23 @@ fn two_independent_identities_and_a_stranger() {
     let restricted = EditSession::from_document(doc.into(), bytes.clone());
     assert!(restricted.recovery_bytes(None).is_err());
     assert!(restricted.save_for_recipients(&people, true).is_err());
-    let pfx = pfx_bytes(&key_b, &b, &passphrase);
-    assert!(Identity::read(&pfx, None, &empty).is_err());
-    let identity = Identity::read(&pfx, None, &passphrase).unwrap();
+    let mut pfx = pfx_identity(&key_b, &[&a, &b], &passphrase, 1);
+    let encoded = pfx.to_der().unwrap();
+    assert!(Identity::read(&encoded, None, &empty).is_err());
+    let identity = Identity::read(&encoded, None, &passphrase).unwrap();
+    let reject = |pfx: &Pfx| {
+        assert!(Identity::read(&pfx.to_der().unwrap(), None, &passphrase).is_err());
+    };
+    reject(&pfx_identity(&key_b, &[&a], &passphrase, 1));
+    reject(&pfx_identity(&key_b, &[&b], &passphrase, 2));
+    pfx.mac_data.as_mut().unwrap().iterations = i32::MAX;
+    reject(&pfx);
+    pfx.mac_data.as_mut().unwrap().iterations = 2048;
+    pfx.mac_data.as_mut().unwrap().mac.digest =
+        OctetString::new(rand::random::<[u8; 32]>()).unwrap();
+    reject(&pfx);
+    pfx.mac_data = None;
+    reject(&pfx);
     let doc = Document::open_with_identity(bytes, &identity, limits).unwrap();
     assert!(doc.security_report().encryption.binding().is_none());
     assert_eq!(doc.page_count(), edit.page_count());

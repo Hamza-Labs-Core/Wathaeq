@@ -52,6 +52,6 @@ Only someone with a matching private key can open the copy. Print, copy and edit
 
 ## Open a certificate-protected PDF
 
-Wathaeq shows how many recipients there are and the issuer and serial numbers it can read. Enter the private key passphrase if needed and choose **Choose key and open**. Select a P12 or PFX identity containing one private key, or a PEM private key. For an encrypted PEM key, use PKCS#8 with PBES2. If the PEM file has no certificate, select the matching certificate when asked.
+Wathaeq shows how many recipients there are and the issuer and serial numbers it can read. Enter the private key passphrase if needed and choose **Choose key and open**. Select a P12 or PFX identity containing one private key and a password integrity check (MAC), or a PEM private key. For an encrypted PEM key, use PKCS#8 with PBES2. If the PEM file has no certificate, select the matching certificate when asked.
 
 The reader supports Adobe public-key files using AES-256 and the adbe.pkcs7.s5 filter. A different certificate, a missing key or an unsupported encryption method will leave the file locked. Automatic recovery of unsaved changes is unavailable for these files. Save your changes in a new protected copy.

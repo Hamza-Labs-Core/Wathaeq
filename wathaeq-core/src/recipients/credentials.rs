@@ -12,7 +12,6 @@ use cms::{
     content_info::ContentInfo,
     enveloped_data::{EnvelopedData, RecipientIdentifier, RecipientInfo},
 };
-use p12_keystore::{rand, Pkcs12Archive, Pkcs12Limits};
 use pkcs8::{DecodePrivateKey, DecodePublicKey, EncryptedPrivateKeyInfoRef, SecretDocument};
 use rsa::{
     pkcs1::DecodeRsaPrivateKey, traits::PublicKeyParts, Pkcs1v15Encrypt, PrivateKey, PublicKey,
@@ -29,6 +28,8 @@ use x509_cert::{
     Certificate,
 };
 use zeroize::Zeroizing;
+
+mod pfx;
 
 // Select exactly one block so a PEM identity can contain a key and a certificate
 // in either order. The decoded private DER stays in a SecretDocument.
@@ -246,26 +247,7 @@ impl Identity {
             return Ok(Self { cert, key });
         }
 
-        let limits = Pkcs12Limits::default()
-            .max_kdf_cost(4_000_000)
-            .allow_scrypt(false);
-        let archive = Pkcs12Archive::from_pkcs12_with_limits(data, passphrase, &limits)
-            .map_err(|_| invalid())?;
-        // A chain can include unrelated certificates. Neither bag order, local
-        // IDs nor friendly names prove which certificate goes with the key.
-        if archive.keys.len() != 1 || archive.certs.len() > 64 {
-            return Err(invalid());
-        }
-        let key =
-            PrivateKey::from_pkcs8_der(archive.keys[0].key.as_der()).map_err(|_| invalid())?;
-        let public = key.to_public_key();
-        let cert = archive
-            .certs
-            .iter()
-            .filter_map(|bag| certificate(bag.cert.as_der()).ok())
-            .find(|cert| public_key(cert).is_ok_and(|key| key == public))
-            .ok_or_else(invalid)?;
-        Ok(Self { cert, key })
+        pfx::read(data, passphrase).ok_or_else(invalid)
     }
 
     pub(super) fn open_envelope(&self, bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
