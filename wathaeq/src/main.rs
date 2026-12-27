@@ -2104,7 +2104,6 @@ fn save_sink(
             bytes = pdf_bytes.len(),
             mode = mode_tag,
             redirected,
-            output = %chosen_display,
             "saved edited PDF atomically"
         );
         Ok(if redirected {
@@ -2148,7 +2147,6 @@ fn export_sink(
         tracing::info!(
             page = img.page,
             redirected,
-            output = %chosen_display,
             "exported page image atomically"
         );
         Ok(chosen_display)

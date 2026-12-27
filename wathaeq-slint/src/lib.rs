@@ -4829,6 +4829,13 @@ fn bind_session(
                                 s.renamed(tabs::name(&file));
                                 w.set_doc_title(s.title().into());
                             }
+                            protect::after_save(
+                                w,
+                                &file,
+                                s.edit
+                                    .protection()
+                                    .is_some_and(wathaeq_core::Protection::asks_to_open),
+                            );
                             updater_binding.document_is(file);
                         }
                         sync_organizer_ui(w, &s);
@@ -4975,6 +4982,11 @@ fn bind_session(
 
                         let flight_guard = ExportFlightGuard::enter(active_exports, &cancel);
 
+                        flight_guard.track(Some(
+                            pages
+                                .as_ref()
+                                .map_or_else(|| doc_arc.page_count(), Vec::len),
+                        ));
                         let weak_bg = weak.clone();
                         let opts = ImageExportOptions {
                             format,
@@ -4986,7 +4998,7 @@ fn bind_session(
                         let spawn_res = std::thread::Builder::new()
                             .name("wathaeq-export".to_string())
                             .spawn(move || {
-                                let _guard_flight = flight_guard;
+                                let flight = flight_guard;
                                 let mut saved_paths: Vec<String> = Vec::new();
                                 let res = export_pages_to_images_with(
                                     &doc_arc,
@@ -5001,6 +5013,7 @@ fn bind_session(
                                             return Err(Error::Cancelled);
                                         }
                                         let dest = sink(img, &target).map_err(Error::InvalidPdf)?;
+                                        flight.written();
                                         if !dest.is_empty() {
                                             saved_paths.push(dest);
                                         }
@@ -5009,6 +5022,9 @@ fn bind_session(
                                 )
                                 .map(|summary| (summary, saved_paths))
                                 .map_err(|e| format!("{e}"));
+                                if res.is_err() {
+                                    flight.failed();
+                                }
                                 let _ = tx.send(ExportOutcome {
                                     gen: my_gen,
                                     result: res,

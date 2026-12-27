@@ -122,3 +122,5 @@ Use <kbd>Tab</kbd> to move between choices and <kbd>Space</kbd> to toggle them. 
 Choose **Save New Copy…** and enter an unused filename. Even with every box cleared, the new file drops old revisions and unreachable objects. Digital signatures will no longer be valid. Your open file stays unchanged.
 
 Check the new file before sharing. To remove visible words or pictures, use **Black Out**.
+
+When **Save As** points to a symbolic link, Wathaeq updates its target and keeps the link. Choose another name if the target is missing or in use.

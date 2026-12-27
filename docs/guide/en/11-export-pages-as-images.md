@@ -58,3 +58,5 @@ Press <kbd>Tab</kbd> to reach **Save text…** or **Save pictures…**, then pre
 **Save pictures…** saves embedded JPEG or PNG pictures in a new folder such as `report-pictures`. A shared picture is saved once. For a picture of each complete page, use **Export Images** above.
 
 Both commands keep existing files and folders. A second export gets a name such as `report-text-2.txt` or `report-pictures-2`.
+
+If you close during a split or image export, check the number written. For size-based splits the total is unknown. Choose **Finish and close** to wait or **Stop and close** to cancel the remaining work. Press <kbd>Esc</kbd> to stay.

@@ -441,7 +441,7 @@ impl Cutter {
         &self,
         source: PathBuf,
         doc: Arc<Document>,
-        work: impl FnOnce(&Job, &mut dyn FnMut(f32)) -> Said + Send + 'static,
+        work: impl FnOnce(&Job, &ExportFlightGuard, &mut dyn FnMut(f32)) -> Said + Send + 'static,
         typed: [String; 2],
     ) {
         let (Some(win), Some(tabs)) = (self.weak.upgrade(), self.tabs.upgrade()) else {
@@ -476,7 +476,7 @@ impl Cutter {
             .spawn(move || {
                 let mut shown = 0.0;
                 let told = weak.clone();
-                let said = work(&job, &mut |so_far| {
+                let said = work(&job, &flight, &mut |so_far| {
                     if so_far - shown >= 0.01 {
                         shown = so_far;
                         let _ = told.upgrade_in_event_loop(move |win| {
@@ -484,6 +484,9 @@ impl Cutter {
                         });
                     }
                 });
+                if !said.made {
+                    flight.failed();
+                }
                 drop(flight);
                 let _ = weak.upgrade_in_event_loop(move |win| {
                     let ui = win.global::<Splitting>();
@@ -525,7 +528,7 @@ impl Cutter {
             self.start(
                 path,
                 doc,
-                move |job, _| {
+                move |job, _, _| {
                     job.content((!pages.is_empty()).then_some(pages.as_slice()), pictures)
                 },
                 [typed, String::new()],
@@ -541,7 +544,7 @@ impl Cutter {
         self.start(
             path,
             doc,
-            move |job, _| job.extract(&pages),
+            move |job, _, _| job.extract(&pages),
             [typed, String::new()],
         );
         Ok(())
@@ -570,7 +573,7 @@ impl Cutter {
                     return Err(Some(failed(
                         "Write the largest size as a number of megabytes, such as 10.",
                         "اكتب أكبر حجم بالميغابايت، مثل 10.",
-                    )))
+                    )));
                 }
             },
             3 => {
@@ -594,14 +597,14 @@ impl Cutter {
                     return Err(Some(failed(
                         "Write how many pages each file gets, such as 10.",
                         "اكتب عدد صفحات كل ملف، مثل 10.",
-                    )))
+                    )));
                 }
             },
         };
         let parts = match plan_parts(&doc, &by) {
             Ok(parts) => parts.map(|p| p.len()),
             Err(Error::BudgetExceeded(why)) => {
-                return Err(Some(not_made(&Error::BudgetExceeded(why))))
+                return Err(Some(not_made(&Error::BudgetExceeded(why))));
             }
             Err(_) => return Err(Some(no_such(&doc))),
         };
@@ -625,7 +628,13 @@ impl Cutter {
         self.start(
             path,
             doc,
-            move |job, show| job.split(&by, parts, show),
+            move |job, flight, show| {
+                flight.track(parts);
+                job.split(&by, parts, |fraction| {
+                    flight.written();
+                    show(fraction)
+                })
+            },
             [String::new(), lists],
         );
         Ok(())

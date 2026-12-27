@@ -57,6 +57,8 @@ export global CloseQuestion {
     // Show the question about the file that is showing.
     callback ask();
     // The question about what closing would cut off, which comes before the one about changes.
+    in-out property <string> progress;
+    in-out property <bool> finishing;
     in-out property <CloseWaits> waits: CloseWaits.none;
     // True: cut it off and close. False: the window stays.
     callback cut-off(bool);
@@ -72,6 +74,7 @@ export global CloseQuestion {
     // Counts up each time the question is asked, also when it was open already.
     out property <int> asked;
     public function show() {
+        root.finishing = false;
         root.waits = CloseWaits.none;
         root.open = true;
         root.asked += 1;
@@ -112,8 +115,8 @@ export component WaitQuestion inherits FocusScope {
             : Tokens.rtl ? "لم يُطبع شيء بعد" : "Nothing was printed yet";
     private property <string> text: root.files
         ? (Tokens.rtl
-            ? "إذا أغلقت النافذة الآن، فلن تُكتب الملفات المتبقية."
-            : "If you close the window now, the remaining files are not written.")
+            ? "إذا أغلقت النافذة الآن، فلن تُكتب الملفات المتبقية." + CloseQuestion.progress
+            : "If you close the window now, the remaining files are not written." + CloseQuestion.progress)
         : root.pdf
             ? (Tokens.rtl
                 ? "ينتظر ملف PDF أن تقرأ الملاحظة في نافذة الطباعة. هل تريد الإغلاق دون حفظه؟"
@@ -156,7 +159,9 @@ export component WaitQuestion inherits FocusScope {
     capture-key-released(e) => {
         if root.pressed == "" || e.text != root.pressed { return reject; }
         root.pressed = "";
-        CloseQuestion.cut-off(e.text != Key.Escape && stop.has-focus);
+        if e.text != Key.Escape && keep.has-focus && root.files && CloseQuestion.progress != "" {
+            CloseQuestion.finishing = true;
+        } else { CloseQuestion.cut-off(e.text != Key.Escape && stop.has-focus); }
         return accept;
     }
     Rectangle {
@@ -210,10 +215,15 @@ export component WaitQuestion inherits FocusScope {
                 primary: true;
                 icon: root.files ? AppIcons.check : EditIcons.undo;
                 label: root.files
-                    ? (Tokens.rtl ? "متابعة الانتظار" : "Keep waiting")
+                    ? (CloseQuestion.finishing ? (Tokens.rtl ? "جارٍ الإكمال…" : "Finishing…")
+                        : CloseQuestion.progress != "" ? (Tokens.rtl ? "إكمال وإغلاق" : "Finish and close")
+                        : (Tokens.rtl ? "متابعة الانتظار" : "Keep waiting"))
                     : Tokens.rtl ? "العودة" : "Go back";
                 description: root.text;
-                clicked => { CloseQuestion.cut-off(false); }
+                clicked => {
+                    if root.files && CloseQuestion.progress != "" { CloseQuestion.finishing = true; }
+                    else { CloseQuestion.cut-off(false); }
+                }
             }
             stop := IconLabelButton {
                 x: Tokens.rtl ? keep.x - self.width - 10px : keep.width + 10px;

@@ -84,6 +84,33 @@ impl EditedCopy {
     ) -> Result<(), String> {
         let SaveTarget { path: target, new } = target;
         check_drive(target, Chosen::ByHand, rtl)?;
+        // Resolve before all identity and installation checks, and remember the
+        // destination for subsequent atomic saves. Preserve create-new semantics.
+        let resolved;
+        let target = if !*new
+            && match target.symlink_metadata() {
+                Ok(meta) => meta.is_symlink(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(failure(target, &e, Chosen::ByHand, rtl)),
+            } {
+            resolved = target
+                .canonicalize()
+                .ok()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    tracing::warn!("Save As link target unavailable");
+                    if rtl {
+                        "تعذر الوصول إلى الملف الذي يشير إليه الرابط. اختر ملفًا آخر."
+                    } else {
+                        "The link target is missing or unavailable. Choose another file."
+                    }
+                    .to_owned()
+                })?;
+            tracing::debug!("resolved Save As link");
+            &resolved
+        } else {
+            target
+        };
         if InUse::of([&self.original]).has(target) {
             return Err(if rtl {
                 "هذا هو الملف الذي فتحته، ويبقى كما هو. اختر اسمًا آخر."
@@ -499,13 +526,47 @@ mod tests {
             // The plain save says the same, and the next choice works.
             let beside = EditedCopy::new(closed.join("a.pdf"));
             let said = beside.save(&[], None, None, false, b"x").unwrap_err();
-            assert_eq!(said, "You can't write in this folder. Use Save As to save it under another name or in another folder.");
+            assert_eq!(
+                said,
+                "You can't write in this folder. Use Save As to save it under another name or in another folder."
+            );
             let open = replacing(&dir.join("c.pdf"));
             beside.save_as(&open, &[], None, false, b"x").unwrap();
             assert_eq!(save(&beside, &[], b"y"), open.path);
         }
         mode(0o755).unwrap();
         assert_eq!(std::fs::read(closed.join("there.pdf")).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_through_link_preserves_link_and_rejects_missing_target() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let dir = folder("save-through");
+        let link = dir.join("alias.pdf");
+        let real = dir.join("real.pdf");
+        if let Err(e) = symlink("real.pdf", &link) {
+            if cfg!(windows) && e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("{e}");
+        }
+        let copy = EditedCopy::new(dir.join("source.pdf"));
+        for rtl in [false, true] {
+            assert!(copy
+                .save_as(&replacing(&link), &[], None, rtl, b"x")
+                .is_err());
+        }
+        assert!(!real.exists());
+        std::fs::write(&real, b"old").unwrap();
+        copy.save_as(&replacing(&link), &[], None, false, b"new")
+            .unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(real).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -572,7 +633,10 @@ mod tests {
         let start = Instant::now();
         let rescue = EditedCopy::new(lost.clone());
         let said = |rtl| rescue.save(&open[1..], None, None, rtl, b"x").unwrap_err();
-        assert_eq!(said(false), "The drive does not answer. Use Save As to save it under another name or in another folder.");
+        assert_eq!(
+            said(false),
+            "The drive does not answer. Use Save As to save it under another name or in another folder."
+        );
         assert!(said(true).starts_with("القرص لا يستجيب."));
         let there = replacing(&far.join("d.pdf"));
         let there = rescue.save_as(&there, &open[1..], None, false, b"x");

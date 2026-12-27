@@ -6,6 +6,10 @@ import { Across, TickLine } from "across.slint";
 import { Secret } from "secret.slint";
 
 export global Protecting {
+    in-out property <bool> verifying;
+    in-out property <int> scan;
+    in-out property <string> copies;
+    callback reveal-copies();
     // Files can be saved from here.
     in property <bool> available: false;
     in-out property <bool> open: false;
@@ -136,117 +140,140 @@ export component ProtectPanel inherits Rectangle {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 8px;
-                    if Protecting.on: Across {
-                        spacing: 8px;
-                        Heading {
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                            text: root.rtl ? "للملفات المحفوظة من هنا كلمة مرور." : "Files saved from here have a password.";
-                        }
-                        IconLabelButton {
-                            icon: AppIcons.unlock;
-                            label: root.rtl ? "إزالة كلمة المرور" : "Remove the password";
-                            enabled: root.enabled;
-                            clicked => {
-                                Protecting.remove();
-                                root.done();
-                            }
-                        }
-                    }
-                    Heading { text: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file"; }
-                    Rectangle {
-                        height: 30px;
-                        Across {
-                            spacing: 8px;
-                            Secret {
-                                place: 40;
-                                enabled: root.enabled;
-                                text <=> Protecting.password;
-                                placeholder-text: root.rtl ? "كلمة المرور" : "Password";
-                                label: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file";
-                                init => { self.focus(); }
-                                accepted => { Protecting.apply(); }
-                                edited => { Protecting.problem = ""; }
-                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                            }
-                            Secret {
-                                place: 41;
-                                enabled: root.enabled;
-                                text <=> Protecting.password-again;
-                                placeholder-text: root.rtl ? "مرة أخرى" : "Again";
-                                label: root.rtl ? "كلمة المرور لفتح الملف مرة أخرى" : "Password to open the file, again";
-                                accepted => { Protecting.apply(); }
-                                edited => { Protecting.problem = ""; }
-                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                            }
-                        }
-                    }
-                    if Protecting.may-be-refused(Protecting.password): RefusedNote { }
-                    Heading { text: root.rtl ? "يُسمح لمن يفتحه بما يلي" : "People who open it may"; }
-                    TickLine {
-                        text: root.rtl ? "الطباعة" : "Print";
-                        enabled: root.enabled;
-                        checked <=> Protecting.print;
-                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                    }
-                    TickLine {
-                        text: root.rtl ? "نسخ النص والصور" : "Copy text and pictures";
-                        enabled: root.enabled;
-                        checked <=> Protecting.copy;
-                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                    }
-                    TickLine {
-                        text: root.rtl ? "تغيير الصفحات ومحتواها" : "Change the pages and what is on them";
-                        enabled: root.enabled;
-                        checked <=> Protecting.change;
-                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                    }
-                    TickLine {
-                        text: root.rtl ? "إضافة التعليقات وتعبئة النماذج" : "Add comments and fill in forms";
-                        enabled: root.enabled;
-                        checked <=> Protecting.comment;
-                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                    }
-                    if Protecting.limits: Heading {
-                        text: root.rtl
-                            ? "كلمة مرور أخرى لرفع هذه القيود. قد لا تلتزم بعض التطبيقات بالقيود."
-                            : "Another password, to lift these limits. Some apps don't follow the limits.";
-                    }
-                    if Protecting.limits: Rectangle {
-                        height: 30px;
-                        Across {
-                            spacing: 8px;
-                            Secret {
-                                place: 42;
-                                enabled: root.enabled;
-                                text <=> Protecting.owner;
-                                placeholder-text: root.rtl ? "كلمة المرور" : "Password";
-                                label: root.rtl ? "كلمة المرور لرفع القيود" : "Password to lift the limits";
-                                accepted => { Protecting.apply(); }
-                                edited => { Protecting.problem = ""; }
-                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                            }
-                            Secret {
-                                place: 43;
-                                enabled: root.enabled;
-                                text <=> Protecting.owner-again;
-                                placeholder-text: root.rtl ? "مرة أخرى" : "Again";
-                                label: root.rtl ? "كلمة المرور لرفع القيود مرة أخرى" : "Password to lift the limits, again";
-                                accepted => { Protecting.apply(); }
-                                edited => { Protecting.problem = ""; }
-                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                            }
-                        }
-                    }
-                    if Protecting.limits && Protecting.may-be-refused(Protecting.owner): RefusedNote { }
-                    Text {
-                        horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                        text: root.rtl
-                            ? "وثائق لا يحتفظ بكلمة المرور. إن نسيتها فلا سبيل إلى فتح الملف."
-                            : "Wathaeq doesn't keep the password. If you forget it, the file can't be opened.";
-                        font-size: 11px;
-                        color: Tokens.ink-body;
+                    if Protecting.copies != "": Text {
+                        text: Protecting.copies;
                         wrap: word-wrap;
+                        color: Tokens.ink;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    if Protecting.verifying: VerticalLayout {
+                        Heading { text: root.rtl ? "أدخل كلمة مرور المالك" : "Enter the owner password"; }
+                        Secret {
+                            place: 42;
+                            enabled: root.enabled;
+                            text <=> Protecting.owner;
+                            label: root.rtl ? "كلمة المرور لرفع القيود" : "Password to lift the limits";
+                            placeholder-text: self.label;
+                            init => { self.focus(); }
+                            accepted => { Protecting.apply(); }
+                            edited => { Protecting.problem = ""; }
+                        }
+                    }
+                    if !Protecting.verifying && Protecting.copies == "": VerticalLayout {
+                        spacing: 8px;
+                        if Protecting.on: Across {
+                            spacing: 8px;
+                            Heading {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                text: root.rtl ? "للملفات المحفوظة من هنا كلمة مرور." : "Files saved from here have a password.";
+                            }
+                            IconLabelButton {
+                                icon: AppIcons.unlock;
+                                label: root.rtl ? "إزالة كلمة المرور" : "Remove the password";
+                                enabled: root.enabled;
+                                clicked => {
+                                    Protecting.remove();
+                                    root.done();
+                                }
+                            }
+                        }
+                        Heading { text: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file"; }
+                        Rectangle {
+                            height: 30px;
+                            Across {
+                                spacing: 8px;
+                                Secret {
+                                    place: 40;
+                                    enabled: root.enabled;
+                                    text <=> Protecting.password;
+                                    placeholder-text: root.rtl ? "كلمة المرور" : "Password";
+                                    label: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file";
+                                    init => { self.focus(); }
+                                    accepted => { Protecting.apply(); }
+                                    edited => { Protecting.problem = ""; }
+                                    reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                                }
+                                Secret {
+                                    place: 41;
+                                    enabled: root.enabled;
+                                    text <=> Protecting.password-again;
+                                    placeholder-text: root.rtl ? "مرة أخرى" : "Again";
+                                    label: root.rtl ? "كلمة المرور لفتح الملف مرة أخرى" : "Password to open the file, again";
+                                    accepted => { Protecting.apply(); }
+                                    edited => { Protecting.problem = ""; }
+                                    reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                                }
+                            }
+                        }
+                        if Protecting.may-be-refused(Protecting.password): RefusedNote { }
+                        Heading { text: root.rtl ? "يُسمح لمن يفتحه بما يلي" : "People who open it may"; }
+                        TickLine {
+                            text: root.rtl ? "الطباعة" : "Print";
+                            enabled: root.enabled;
+                            checked <=> Protecting.print;
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                        TickLine {
+                            text: root.rtl ? "نسخ النص والصور" : "Copy text and pictures";
+                            enabled: root.enabled;
+                            checked <=> Protecting.copy;
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                        TickLine {
+                            text: root.rtl ? "تغيير الصفحات ومحتواها" : "Change the pages and what is on them";
+                            enabled: root.enabled;
+                            checked <=> Protecting.change;
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                        TickLine {
+                            text: root.rtl ? "إضافة التعليقات وتعبئة النماذج" : "Add comments and fill in forms";
+                            enabled: root.enabled;
+                            checked <=> Protecting.comment;
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                        if Protecting.limits: Heading {
+                            text: root.rtl
+                                ? "كلمة مرور أخرى لرفع هذه القيود. قد لا تلتزم بعض التطبيقات بالقيود."
+                                : "Another password, to lift these limits. Some apps don't follow the limits.";
+                        }
+                        if Protecting.limits: Rectangle {
+                            height: 30px;
+                            Across {
+                                spacing: 8px;
+                                Secret {
+                                    place: 42;
+                                    enabled: root.enabled;
+                                    text <=> Protecting.owner;
+                                    placeholder-text: root.rtl ? "كلمة المرور" : "Password";
+                                    label: root.rtl ? "كلمة المرور لرفع القيود" : "Password to lift the limits";
+                                    accepted => { Protecting.apply(); }
+                                    edited => { Protecting.problem = ""; }
+                                    reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                                }
+                                Secret {
+                                    place: 43;
+                                    enabled: root.enabled;
+                                    text <=> Protecting.owner-again;
+                                    placeholder-text: root.rtl ? "مرة أخرى" : "Again";
+                                    label: root.rtl ? "كلمة المرور لرفع القيود مرة أخرى" : "Password to lift the limits, again";
+                                    accepted => { Protecting.apply(); }
+                                    edited => { Protecting.problem = ""; }
+                                    reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                                }
+                            }
+                        }
+                        if Protecting.limits && Protecting.may-be-refused(Protecting.owner): RefusedNote { }
+                        Text {
+                            horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                            text: root.rtl
+                                ? "وثائق لا يحتفظ بكلمة المرور. إن نسيتها فلا سبيل إلى فتح الملف."
+                                : "Wathaeq doesn't keep the password. If you forget it, the file can't be opened.";
+                            font-size: 11px;
+                            color: Tokens.ink-body;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }
@@ -266,10 +293,17 @@ export component ProtectPanel inherits Rectangle {
                     alignment: end;
                     IconLabelButton {
                         icon: AppIcons.lock;
-                        label: root.rtl ? "حفظ بكلمة مرور" : "Save with a password";
+                        init => { if Protecting.copies != "" { self.focus-button(); } }
+                        description: Protecting.copies != "" ? Protecting.copies : Protecting.problem;
+                        label: Protecting.copies != "" ? (root.rtl ? "عرض في المجلد" : "Show in folder")
+                            : Protecting.verifying ? (root.rtl ? "رفع القيود" : "Lift limits")
+                            : root.rtl ? "حفظ بكلمة مرور" : "Save with a password";
                         primary: true;
                         enabled: root.enabled;
-                        clicked => { Protecting.apply(); }
+                        clicked => {
+                            if Protecting.copies != "" { Protecting.reveal-copies(); }
+                            else { Protecting.apply(); }
+                        }
                     }
                 }
             }
