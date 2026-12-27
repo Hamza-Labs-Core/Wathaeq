@@ -667,7 +667,13 @@ fn what_is_ready_waits_for_the_question_about_closing() {
         assert_eq!(own.shelf.names(), ["chosen"]);
         // The question about closing comes over the one about the file, which then has the
         // keyboard again.
-        let shows = || common::text_starting(window, "\u{2068}setup.exe\u{2069}. ").is_some();
+        // The attachment row also starts with the filename. Match the whole warning.
+        let warning = format!(
+            "{}. {}",
+            own.title(),
+            own.ui.global::<Attached>().get_text()
+        );
+        let shows = || own.sees(&warning);
         assert!(shows());
         close(&own);
         assert!(question.get_open() && !shows());
