@@ -63,6 +63,7 @@ fn not_made(err: &Error) -> Said {
 
 /// Everything a copy is made from.
 struct Job {
+    flatten: bool,
     edit: EditSession,
     consent: bool,
     source: PathBuf,
@@ -72,6 +73,34 @@ struct Job {
 
 impl Job {
     fn run(&self, show: &mut dyn FnMut(f32)) -> Said {
+        if self.flatten {
+            tracing::debug!("Starting flattened PDF export");
+            let bytes = match self.edit.flattened(self.consent, &self.stop, show) {
+                Ok(bytes) => bytes,
+                Err(Error::Cancelled) => return not_made(&Error::Cancelled),
+                Err(_) => {
+                    tracing::warn!("Flattened PDF export failed before writing");
+                    return failed(
+                        "Couldn’t safely flatten all comments and fields. No file was made.",
+                        "تعذّر تثبيت كل التعليقات والحقول بأمان. لم يُنشأ أي ملف.",
+                    );
+                }
+            };
+            if self.stop.load(Ordering::Relaxed) {
+                return not_made(&Error::Cancelled);
+            }
+            return match self.writer.flattened(&self.source, &bytes) {
+                Ok(path) => {
+                    tracing::debug!("Saved flattened PDF copy");
+                    let name = name_of(&path);
+                    done(
+                        format!("Saved flattened copy {name}."),
+                        format!("حُفظت النسخة الثابتة في {name}."),
+                    )
+                }
+                Err(err) => not_written(&err),
+            };
+        }
         let new = match self.edit.smaller(self.consent, &self.stop, show) {
             Ok(new) => new,
             Err(err) => return not_made(&err),
@@ -102,7 +131,7 @@ struct Shrinker {
 }
 
 impl Shrinker {
-    fn start(&self) -> Result<(), Option<Said>> {
+    fn start(&self, flatten: bool) -> Result<(), Option<Said>> {
         let win = self.weak.upgrade().ok_or(None)?;
         let tabs = self.tabs.upgrade().ok_or(None)?;
         let ui = win.global::<Shrinking>();
@@ -125,6 +154,7 @@ impl Shrinker {
             s.edit.snapshot()
         };
         let job = Job {
+            flatten,
             consent,
             edit,
             source,
@@ -132,6 +162,7 @@ impl Shrinker {
             stop: Arc::default(),
         };
         self.stop.replace(Arc::clone(&job.stop));
+        ui.set_flattening(flatten);
         ui.set_done(0.0);
         ui.set_busy(true);
         win.set_error_text("".into());
@@ -188,7 +219,13 @@ pub(crate) fn set_writer(tabs: &Rc<TabSet>, win: &ViewerWindow, writer: Arc<dyn 
     ui.set_available(true);
     let s = Rc::clone(&shrinker);
     ui.on_start(move || {
-        if let (Err(Some(said)), Some(win)) = (s.start(), s.weak.upgrade()) {
+        if let (Err(Some(said)), Some(win)) = (s.start(false), s.weak.upgrade()) {
+            say(&win, said);
+        }
+    });
+    let s = Rc::clone(&shrinker);
+    ui.on_flatten(move || {
+        if let (Err(Some(said)), Some(win)) = (s.start(true), s.weak.upgrade()) {
             say(&win, said);
         }
     });

@@ -58,6 +58,7 @@ pub mod search;
 pub mod sign_picture;
 pub mod security;
 mod shaping;
+mod flatten;
 mod shrink;
 pub mod signature;
 mod stand_in;

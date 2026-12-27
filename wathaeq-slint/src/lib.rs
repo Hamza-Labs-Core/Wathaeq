@@ -2181,6 +2181,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "flatten",
+        "Flatten comments and forms",
+        "تثبيت التعليقات وحقول النماذج",
+        "",
+        false,
+    ),
     ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
@@ -2320,7 +2327,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 12] = [
+const TAB_COMMANDS: [&str; 13] = [
     "external-tabs",
     "external-windows",
     "open",
@@ -2331,6 +2338,7 @@ const TAB_COMMANDS: [&str; 12] = [
     "save-as",
     "split",
     "smaller",
+    "flatten",
     "redact",
     "compare",
 ];

@@ -546,3 +546,35 @@ fn author_preserves_other_annotations_and_orders_widgets_for_browser_readers() {
         assert_eq!(a.count(), 1);
     }
 }
+
+#[test]
+fn flatten_keeps_arabic_drawing_and_leaves_history_alone() {
+    let mut edit = open(&form(
+        "",
+        "",
+        1,
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /Rect [20 20 200 60] >>"],
+    ));
+    let empty = edit.flattened(false, &false.into(), &mut |_| {}).unwrap();
+    assert!(open(&empty).form().fields.is_empty());
+    fill(&mut edit, "Name", text("سلام")).unwrap();
+    let bytes = edit.flattened(false, &false.into(), &mut |_| {}).unwrap();
+    assert!(open(&bytes).form().fields.is_empty());
+    assert!(!contains(&bytes, "/AcroForm"));
+    assert!(contains(&bytes, "/XObject"));
+    assert!(edit.undo());
+    assert!(edit.redo());
+    assert_eq!(edit.form().fields[0].text, "سلام");
+    assert!(edit.flattened(false, &true.into(), &mut |_| {}).is_err());
+}
+
+#[test]
+fn flatten_refuses_to_drop_a_visible_value_without_a_drawing() {
+    let edit = open(&form(
+        "",
+        "",
+        1,
+        &["<< /Subtype /Widget /FT /Tx /T (Name) /V (Alice) /Rect [20 20 200 60] >>"],
+    ));
+    assert!(edit.flattened(false, &false.into(), &mut |_| {}).is_err());
+}
