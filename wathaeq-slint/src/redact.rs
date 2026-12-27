@@ -721,6 +721,8 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
     });
     let p = Rc::clone(&pen);
     ui.on_mark_found(move || {
+        // Mark all must never silently use just the first pages of a live search.
+        if p.window().is_some_and(|w| w.get_search_busy()) { return; }
         if p.state.borrow().last_query.trim().is_empty() {
             if let Some(win) = p.window() {
                 win.set_status(
