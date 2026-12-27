@@ -11,6 +11,7 @@ import {
 import { Across, Answers } from "across.slint";
 import { RedactIcons, Redacting } from "redact.slint";
 import { KeptEdit, Typing } from "typing.slint";
+import { PageTools } from "page-tools.slint";
 import { Writing } from "writing.slint";
 
 export struct MarkCard {
@@ -56,7 +57,7 @@ export global Markup {
     in-out property <int> tool: 0;
     in-out property <int> last-tool: 1;
     // Colour position chosen for each tool.
-    in-out property <[int]> chosen: [0, 0, 4, 4, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4];
+    in-out property <[int]> chosen: [0, 0, 4, 4, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4];
     // 7 pen, 8 line, 9 arrow, 10 rectangle, 11 oval, 12 callout, 13 stamp.
     in-out property <int> thickness: 1;
     in-out property <int> alpha;
@@ -100,6 +101,7 @@ export global Markup {
     pure callback boxes(int, int) -> [MarkBox];
     // Mark the selected text, or the current search result, with a tool.
     callback apply(int);
+    callback extend-text(int, bool);
     // Mark the text a drag with a tool selected, if any.
     callback mark-dragged(int);
     // Whether the point is on text, which a drag then selects.
@@ -141,8 +143,14 @@ export global Markup {
             : kind == 11 ? (rtl ? "مستطيل" : "Rectangle")
             : kind == 12 ? (rtl ? "شكل بيضاوي" : "Oval")
             : kind == 13 ? (rtl ? "تعليق بسهم" : "Callout")
-            : kind == 15 ? (rtl ? "ملف مرفق" : "Attached file")
+            : kind == 21 ? (rtl ? "ملف مرفق" : "Attached file")
             : kind == 14 ? (rtl ? "ختم" : "Stamp")
+            : kind == 15 ? (rtl ? "إدراج نص" : "Insert text")
+            : kind == 16 ? (rtl ? "استبدال نص" : "Replace text")
+            : kind == 17 ? (rtl ? "تسطير متموج" : "Wavy underline")
+            : kind == 18 ? (rtl ? "المسافة" : "Distance")
+            : kind == 19 ? (rtl ? "المحيط" : "Perimeter")
+            : kind == 20 ? (rtl ? "المساحة" : "Area")
             : (rtl ? "رسم أو ختم" : "Drawing or stamp");
     }
     public pure function state-name(state: int, rtl: bool) -> string {
@@ -154,6 +162,7 @@ export global Markup {
     }
     // Press a tool: mark what is selected at once, or pick the tool up and put it down.
     public function press(which: int) {
+        if PageTools.mode != 0 { PageTools.reset(); }
         self.last-tool = which;
         self.apply(which);
     }
@@ -162,6 +171,9 @@ export global Markup {
 // Drawn on the kit's 20 unit grid with its line weight, until the kit has one.
 global MarkIcons {
     out property <IconShape> highlight: { path: "M12.5 3.5 L16.5 7.5 L10 14 H6 V10 Z M9.5 6.5 L13.5 10.5 M3.5 17 H16.5" };
+    out property <IconShape> insert: { path: "M3 4 H17 M10 4 V10 M5 17 L10 11 L15 17" };
+    out property <IconShape> replace: { path: "M2 7 H18 M4 4 H16 M5 17 L10 11 L15 17" };
+    out property <IconShape> wave: { path: "M5 3 V8 A5 5 0 0 0 15 8 V3 M2 17 L5 15 L8 17 L11 15 L14 17 L17 15" };
     out property <IconShape> accepted: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M6.5 10.25 L9 12.75 L13.5 7.75" };
     out property <IconShape> rejected: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M7.25 7.25 L12.75 12.75 M12.75 7.25 L7.25 12.75" };
     out property <IconShape> completed: { path: "M2.5 10.5 L6 14 L12.5 6.5 M9.5 13 L10.5 14 L17.5 6.5" };
@@ -175,6 +187,9 @@ global MarkIcons {
         return kind == 1 ? self.highlight
             : kind == 2 ? FormatIcons.underline
             : kind == 3 ? FormatIcons.strikethrough
+            : kind == 15 ? self.insert
+            : kind == 16 ? self.replace
+            : kind == 17 ? self.wave
             : kind == 4 ? InsertIcons.comment
             : kind == 5 ? InsertIcons.text-box
             : kind == 7 ? AppIcons.sign
@@ -286,7 +301,7 @@ export component MarkupBar inherits Rectangle {
 
         Across {
             spacing: 4px;
-            for kind in [1, 2, 3, 4]: IconButton {
+            for kind in [1, 2, 3, 4, 15, 16, 17]: IconButton {
                 icon: MarkIcons.of(kind);
                 text: Markup.kind-name(kind, root.rtl);
                 enabled: root.enabled;
@@ -589,7 +604,7 @@ export component CommentsPanel inherits Rectangle {
                 enabled: root.enabled;
                 accessible-label: root.rtl ? "أدوات الرسم والختم" : "Drawing and stamp tools";
                 model: [root.rtl ? "رسم وختم" : "Draw and stamp", Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl)];
-                private property <int> picked: Markup.tool >= 7 ? Markup.tool - 6 : 0;
+                private property <int> picked: Markup.tool >= 7 && Markup.tool <= 13 ? Markup.tool - 6 : 0;
                 current-index: self.picked;
                 changed picked => { self.current-index = self.picked; }
                 selected(value) => {
@@ -597,7 +612,7 @@ export component CommentsPanel inherits Rectangle {
                     else if Markup.tool != self.current-index + 6 { Markup.press(self.current-index + 6); }
                 }
             }
-            if Markup.tool >= 7: IconLabelButton {
+            if Markup.tool >= 7 && Markup.tool <= 13: IconLabelButton {
                 icon: AppIcons.check;
                 label: Markup.tool == 7 ? (root.rtl ? "رسم بالمفاتيح" : "Draw with keys") : (root.rtl ? "وضع في الوسط" : "Place at center");
                 enabled: root.enabled && (Markup.tool < 12 || Markup.caption != "");
@@ -655,7 +670,7 @@ export component CommentsPanel inherits Rectangle {
                     enabled: root.enabled;
                     width: (root.width - 14px) / 2;
                     accessible-label: root.rtl ? "نوع التعليق" : "Comment kind";
-                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl), Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl)];
+                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl), Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl), Markup.kind-name(15, root.rtl), Markup.kind-name(16, root.rtl), Markup.kind-name(17, root.rtl), Markup.kind-name(18, root.rtl), Markup.kind-name(19, root.rtl), Markup.kind-name(20, root.rtl), Markup.kind-name(21, root.rtl)];
                     current-index <=> Markup.filter-kind;
                     selected(value) => { Markup.refilter(); }
                 }
@@ -793,9 +808,12 @@ export component CommentsPanel inherits Rectangle {
                 enabled: root.enabled;
                 text <=> Markup.draft;
                 accessible-label: Markup.replying
-                    ? (root.rtl ? "نص الرد" : "Reply text") : (root.rtl ? "نص التعليق" : "Comment text");
+                    ? (root.rtl ? "نص الرد" : "Reply text")
+                    : root.card.kind == 15 ? (root.rtl ? "النص المراد إدراجه" : "Text to insert")
+                    : root.card.kind == 16 ? (root.rtl ? "النص البديل" : "Replacement text") : (root.rtl ? "نص التعليق" : "Comment text");
                 placeholder-text: Markup.replying
-                    ? (root.rtl ? "اكتب ردًّا" : "Write a reply") : (root.rtl ? "اكتب تعليقًا" : "Write a comment");
+                    ? (root.rtl ? "اكتب ردًّا" : "Write a reply")
+                    : root.card.kind == 15 || root.card.kind == 16 ? self.accessible-label : (root.rtl ? "اكتب تعليقًا" : "Write a comment");
                 private property <int> asked: Markup.focus-editor;
                 init => {
                     if Markup.focus-editor > 0 {
@@ -857,6 +875,7 @@ export component CommentsPanel inherits Rectangle {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: !root.card.can-delete
                     ? (root.rtl ? "هذا التعليق مقفل." : "This comment is locked.")
+                    : root.card.kind >= 18 && root.card.kind <= 20 ? root.card.text
                     : (root.rtl ? "يُعدَّل هذا النص في التطبيق الذي أنشأه." : "Edit this text in the app that made it.");
                 font-size: 11px;
                 color: Tokens.ink-body;

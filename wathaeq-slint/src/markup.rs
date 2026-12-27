@@ -106,6 +106,9 @@ fn tool_kind(tool: i32) -> Option<MarkKind> {
         2 => MarkKind::Underline,
         3 => MarkKind::StrikeOut,
         4 => MarkKind::Note,
+        15 => MarkKind::Caret,
+        16 => MarkKind::ReplaceText,
+        17 => MarkKind::Squiggly,
         _ => return None,
     })
 }
@@ -126,7 +129,13 @@ pub(crate) fn kind_id(kind: MarkKind) -> i32 {
         MarkKind::Oval => 12,
         MarkKind::Callout => 13,
         MarkKind::Stamp => 14,
-        MarkKind::FileAttachment => 15,
+        MarkKind::Caret => 15,
+        MarkKind::ReplaceText => 16,
+        MarkKind::Squiggly => 17,
+        MarkKind::Distance => 18,
+        MarkKind::Perimeter => 19,
+        MarkKind::Area => 20,
+        MarkKind::FileAttachment => 21,
     }
 }
 
@@ -143,6 +152,24 @@ fn new_mark(kind: MarkKind, quads: Vec<Quad>, color: [u8; 3], author: &str) -> N
         author: author.trim().to_string(),
         date: pdf_date(),
     }
+}
+
+fn caret_rect(info: wathaeq_core::PageInfo, x: f32, y: f32) -> Rect {
+    let w = info.width.min(10.);
+    let h = info.height.min(8.);
+    Rect {
+        x: (x - w * 0.5).clamp(0., info.width - w),
+        y: (y - 1.).clamp(0., info.height - h),
+        w,
+        h,
+    }
+}
+
+fn focus_proof_editor(win: &ViewerWindow) {
+    let ui = win.global::<Markup>();
+    ui.set_open(true);
+    ui.set_tool(0);
+    ui.set_focus_editor(ui.get_focus_editor().wrapping_add(1).max(1));
 }
 
 struct Prepared {
@@ -413,6 +440,30 @@ impl Session {
         for page in span.pages() {
             let text = doc.page_text_without(page, &[])?;
             let parts = span.shown(doc, page, &text);
+            if kind == MarkKind::Caret {
+                // Insert once, at the logical start even when the selection runs right to left.
+                if let Some(g) = text
+                    .glyphs
+                    .iter()
+                    .find(|g| parts.iter().any(|p| p.contains(&g.byte_start)))
+                {
+                    let r = g.rect;
+                    let rtl =
+                        super::read::line_language(text.slice(g.byte_start..g.byte_end)) == "ar";
+                    let rect = caret_rect(
+                        doc.page_info(page)?,
+                        if rtl { r.x + r.w } else { r.x },
+                        r.y + r.h,
+                    );
+                    marks.push((
+                        page,
+                        new_mark(kind, vec![doc.display_quad(page, rect)?], color, author),
+                    ));
+                    excerpts.push(String::new());
+                    break;
+                }
+                continue;
+            }
             let quads = parts
                 .iter()
                 .flat_map(|part| text.selection_rects(part.clone()))
@@ -442,6 +493,32 @@ impl Session {
             self.selection_anchor = None;
         }
         Ok(first)
+    }
+
+    /// Put the tip at the baseline. Keep the entire caret inside the page.
+    fn insert_at(
+        &mut self,
+        page: usize,
+        vx: f32,
+        vy: f32,
+        color: [u8; 3],
+        author: &str,
+    ) -> Result<MarkId> {
+        let info = self.doc.page_info(page)?;
+        let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
+        let (x, y) = self
+            .selection_text(page)
+            .ok()
+            .and_then(|text| text.hit(x, y))
+            .filter(|p| (p.x - x).abs() <= 12. && (p.y - y).abs() <= p.height + 4.)
+            .map_or((x, y), |p| (p.x, p.y + p.height));
+        self.add_comment(
+            page,
+            MarkKind::Caret,
+            &[caret_rect(info, x, y)],
+            color,
+            author,
+        )
     }
 
     /// Mark the area between two points of the turned view.
@@ -585,7 +662,11 @@ impl Session {
         for m in &self.markup.list {
             let covers = matches!(
                 m.kind,
-                MarkKind::Highlight | MarkKind::Underline | MarkKind::StrikeOut
+                MarkKind::Highlight
+                    | MarkKind::Underline
+                    | MarkKind::StrikeOut
+                    | MarkKind::Squiggly
+                    | MarkKind::ReplaceText
             );
             if !covers || self.markup.excerpts.contains_key(&m.id) {
                 continue;
@@ -672,6 +753,13 @@ fn summary(rows: &[Mark], rtl: bool) -> Vec<u8> {
                 "شكل بيضاوي",
                 "تعليق بسهم",
                 "ختم",
+                "إدراج نص",
+                "استبدال نص",
+                "تسطير متموج",
+                "المسافة",
+                "المحيط",
+                "المساحة",
+                "ملف مرفق",
             ],
         )
     } else {
@@ -695,6 +783,13 @@ fn summary(rows: &[Mark], rtl: bool) -> Vec<u8> {
                 "Oval",
                 "Callout",
                 "Stamp",
+                "Insert text",
+                "Replace text",
+                "Wavy underline",
+                "Distance",
+                "Perimeter",
+                "Area",
+                "Attached file",
             ],
         )
     };
@@ -864,6 +959,8 @@ pub(crate) enum Action {
     Attach(String, Arc<[u8]>, Option<usize>),
     Detach(usize),
     Review(usize, NewMark, Option<Drawing>),
+    Measure(usize, NewMark, wathaeq_core::marks::Measurement),
+    Insert(usize, f32, f32),
     Selection(i32),
     Area(usize, i32, (f32, f32), (f32, f32)),
     Note(usize, Option<(f32, f32)>),
@@ -1312,6 +1409,10 @@ impl Desk {
                         Ok(Some(_)) => {
                             win.set_error_text("".into());
                             refresh(&win, &mut s);
+                            drop(s);
+                            if matches!(kind, MarkKind::Caret | MarkKind::ReplaceText) {
+                                focus_proof_editor(&win);
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => win.set_error_text(failure(&err, win.get_rtl()).into()),
@@ -1350,6 +1451,17 @@ impl Desk {
                 .edit
                 .design_field(*page, name, tool.clone(), *rect, rtl)
                 .map(|()| true),
+            Action::Insert(page, x, y) => {
+                s.insert_at(*page, *x, *y, ink(15), &author).map(|_| true)
+            }
+            Action::Measure(page, mark, path) => s
+                .edit
+                .add_measurement(*page, mark.clone(), path.clone(), rtl)
+                .map(|id| {
+                    s.select_comment(Some(id));
+                    win.set_status(mark.text.clone().into());
+                    true
+                }),
             Action::Review(page, mark, drawing) => {
                 let added = match drawing {
                     Some(path) => s.edit.add_drawing(*page, mark.clone(), path.clone()),
@@ -1464,10 +1576,16 @@ impl Desk {
                     );
                 }
                 drop(s);
-                if placed {
-                    ui.set_open(true);
-                    ui.set_tool(0);
-                    ui.set_focus_editor(ui.get_focus_editor().wrapping_add(1).max(1));
+                if placed
+                    || (changed
+                        && matches!(
+                            action,
+                            Action::Insert(..)
+                                | Action::Selection(15 | 16)
+                                | Action::Area(_, 16, ..)
+                        ))
+                {
+                    focus_proof_editor(win);
                 }
             }
             Err(err) => {
@@ -1677,6 +1795,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         typing: Cell::default(),
     });
 
+    super::page_tools::bind(win, &desk);
     let attached = win.global::<super::Attached>();
     attached.set_editable(can_save);
     let d = Rc::clone(&desk);
@@ -1788,7 +1907,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         if notice.is_refusal() {
             ui.set_tool(0);
             win.set_error_text(refusal(notice, win.get_rtl()).into());
-        } else if tool < 4 && has_text {
+        } else if (tool < 4 || (15..=17).contains(&tool)) && has_text {
             d.request(Action::Selection(tool));
         } else {
             ui.set_tool(if ui.get_tool() == tool { 0 } else { tool });
@@ -1845,7 +1964,11 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
     let d = Rc::clone(&desk);
     ui.on_free(move |page, tool, x0, y0, x1, y1| {
-        if tool >= 7 {
+        if tool == 15 {
+            d.request(Action::Insert(page.max(0) as usize, x0, y0));
+            return;
+        }
+        if (7..=13).contains(&tool) {
             let mut points = if tool == 7 {
                 std::mem::take(&mut *stroke.borrow_mut())
             } else {
@@ -2146,6 +2269,22 @@ mod tests {
         assert_eq!(day("yesterday"), "");
         assert_eq!(day(""), "");
         assert_eq!(day("D:٢٠٢٦"), "");
+    }
+
+    #[test]
+    fn a_printed_list_names_an_attached_file() {
+        let limits = wathaeq_core::Limits::standalone();
+        let blank = wathaeq_core::create::blank(1, wathaeq_core::PageSize::A4, limits).unwrap();
+        let mut edit = EditSession::open(blank, limits).unwrap();
+        let at = (0, [20., 40., 40., 40., 20., 20., 40., 20.]);
+        edit.attach_file("data.txt", b"rows".as_slice().into(), Some(at))
+            .unwrap();
+        let rows = edit.marks().0;
+        assert_eq!(rows.len(), 1);
+        for (rtl, name) in [(false, "Attached file"), (true, "ملف مرفق")] {
+            let page = String::from_utf8(summary(&rows, rtl)).unwrap();
+            assert!(page.contains(name), "{page}");
+        }
     }
 
     #[test]

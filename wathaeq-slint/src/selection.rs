@@ -461,6 +461,50 @@ fn copied(
 /// Wire selecting and copying text in `win` to its session.
 pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, copying: &Rc<Copying>) {
     let (weak, s) = (win.as_weak(), Rc::clone(state));
+    win.global::<super::Markup>()
+        .on_extend_text(move |page, forward| {
+            let page = page.max(0) as usize;
+            change(&weak, &s, |s| {
+                let Ok(text) = s.selection_text(page) else {
+                    return;
+                };
+                let anchor = s
+                    .selection_anchor
+                    .filter(|a| a.0 == page)
+                    .unwrap_or((page, if forward { 0 } else { text.text.len() }));
+                let end = s
+                    .selection
+                    .map(|span| {
+                        if anchor == span.from {
+                            span.to
+                        } else {
+                            span.from
+                        }
+                    })
+                    .filter(|e| e.0 == page)
+                    .unwrap_or(anchor);
+                let next = if forward {
+                    text.glyphs
+                        .iter()
+                        .find(|g| g.byte_end > end.1)
+                        .map(|g| g.byte_end)
+                } else {
+                    text.glyphs
+                        .iter()
+                        .rfind(|g| g.byte_start < end.1)
+                        .map(|g| g.byte_start)
+                };
+                if let Some(byte) = next {
+                    let to = (page, byte);
+                    s.selection_anchor = Some(anchor);
+                    s.selection = (to != anchor).then(|| Span {
+                        from: to.min(anchor),
+                        to: to.max(anchor),
+                    });
+                }
+            });
+        });
+    let (weak, s) = (win.as_weak(), Rc::clone(state));
     win.on_select(move |page, x, y, extend| {
         change(&weak, &s, |s| {
             s.select(page.max(0) as usize, x, y, extend);

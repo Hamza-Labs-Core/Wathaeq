@@ -27,9 +27,12 @@ use std::sync::Arc;
 mod attachments;
 mod drawing;
 pub mod exchange;
+mod measure;
+mod proof;
 mod threads;
 mod typed;
 pub use drawing::Drawing;
+pub use measure::{number as measurement_number, Measurement, Unit};
 pub use threads::ReviewState;
 use threads::{taken_along, Decision, Link, Threads};
 pub use typed::{fonts_read, measure_text, typed_text, untypable_letters, TEXT_SIZES};
@@ -54,6 +57,18 @@ pub enum MarkKind {
     Underline,
     /// Line through text.
     StrikeOut,
+    /// Wavy underline on one or more lines.
+    Squiggly,
+    /// Insert the supplied text at this caret.
+    Caret,
+    /// A strike and its grouped insertion caret, edited as one comment.
+    ReplaceText,
+    /// Length of a single line.
+    Distance,
+    /// Length of a connected path.
+    Perimeter,
+    /// Enclosed area of a polygon.
+    Area,
     /// A note pinned to a place on the page.
     Note,
     /// Text typed straight onto the page.
@@ -85,14 +100,18 @@ impl MarkKind {
         match self {
             Self::Highlight => b"Highlight",
             Self::Underline => b"Underline",
-            Self::StrikeOut => b"StrikeOut",
+            Self::StrikeOut | Self::ReplaceText => b"StrikeOut",
+            Self::Squiggly => b"Squiggly",
+            Self::Caret => b"Caret",
+            Self::Perimeter => b"PolyLine",
+            Self::Area => b"Polygon",
             Self::Note => b"Text",
             Self::FileAttachment => b"FileAttachment",
             Self::TextBox => b"FreeText",
             Self::Signature | Self::Stamp => b"Stamp",
             Self::Callout => b"FreeText",
             Self::Ink => b"Ink",
-            Self::Line | Self::Arrow => b"Line",
+            Self::Distance | Self::Line | Self::Arrow => b"Line",
             Self::Rectangle => b"Square",
             Self::Oval => b"Circle",
             Self::Other => b"",
@@ -107,8 +126,11 @@ impl MarkKind {
             b"Text" => Self::Note,
             b"FileAttachment" => Self::FileAttachment,
             b"FreeText" => Self::TextBox,
-            b"Squiggly" | b"Ink" | b"Square" | b"Circle" | b"Line" | b"Polygon" | b"PolyLine"
-            | b"Stamp" | b"Caret" => Self::Other,
+            b"Squiggly" => Self::Squiggly,
+            b"Caret" => Self::Caret,
+            b"Ink" | b"Square" | b"Circle" | b"Line" | b"Polygon" | b"PolyLine" | b"Stamp" => {
+                Self::Other
+            }
             _ => return None,
         })
     }
@@ -117,8 +139,18 @@ impl MarkKind {
     fn drawn_here(self) -> bool {
         matches!(
             self,
-            Self::Highlight | Self::Underline | Self::StrikeOut | Self::Note
+            Self::Highlight
+                | Self::Underline
+                | Self::StrikeOut
+                | Self::Squiggly
+                | Self::Caret
+                | Self::ReplaceText
+                | Self::Note
         )
+    }
+
+    fn dimension(self) -> bool {
+        matches!(self, Self::Distance | Self::Perimeter | Self::Area)
     }
 
     fn drawing(self) -> bool {
@@ -239,6 +271,7 @@ struct Added {
     /// Height of the letters of typed text.
     typed: Option<f32>,
     drawing: Option<Drawing>,
+    measurement: Option<Measurement>,
     /// The comment this is a reply to, or a decision about.
     answers: Option<MarkRef>,
     state: Option<ReviewState>,
@@ -322,13 +355,17 @@ impl Marks {
 packed!(enum MarkKind {
     0: Highlight {}, 1: Underline {}, 2: StrikeOut {}, 3: Note {}, 4: TextBox {}, 5: Signature {},
     6: Other {}, 7: Ink {}, 8: Line {}, 9: Arrow {}, 10: Rectangle {}, 11: Oval {}, 12: Callout {}, 13: Stamp {}, 14: FileAttachment {},
+    15: Squiggly {}, 16: Caret {}, 17: ReplaceText {},
+    18: Distance {}, 19: Perimeter {}, 20: Area {},
 });
 packed!(enum MarkRef { 0: Existing { 0: index }, 1: New { 0: id } });
 packed!(struct NewMark { kind, quads, color, text, author, date });
 packed!(enum ReviewState {
     0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
 });
-packed!(struct Added { id, source, page, mark, art, typed since 3, drawing since 6, answers, state, file since 7 });
+packed!(struct Added {
+    id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state, file since 7
+});
 packed!(struct Change { quad, typed since 3, color, text, date, deleted });
 packed!(struct Marks { added, changed, entries, files since 7 });
 
@@ -592,6 +629,7 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
         return (out, decisions);
     };
     let xref = doc.raw_pdf().xref();
+    let mut strikes = HashMap::new();
     for (index, item) in annots
         .raw_iter()
         .take(limits.max_page_annotations)
@@ -627,7 +665,8 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
         } else {
             kind
         };
-        let kind = drawing::recognize(&dict, kind, limits);
+        let kind =
+            measure::recognize(&dict).unwrap_or_else(|| drawing::recognize(&dict, kind, limits));
         let mut quads = read_quads(&dict, kind);
         if quads.is_empty() {
             continue;
@@ -641,6 +680,9 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
             if let Some((size, ink, quad)) = typed::read(&dict, limits) {
                 (typed, color, quads) = (Some(size), Some(ink), vec![quad]);
             }
+        }
+        if let (MarkKind::StrikeOut, Some(id)) = (kind, object) {
+            strikes.insert(id, out.len());
         }
         out.push(Existing {
             index,
@@ -658,6 +700,25 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
             typed,
         });
     }
+    // The primary strike owns the group text. Leave unrelated grouped marks alone.
+    let mut companions = BTreeSet::new();
+    let mut pairs = Vec::new();
+    for e in out
+        .iter()
+        .filter(|e| e.grouped && e.kind == MarkKind::Caret)
+    {
+        if let Some(&strike) = e.answers.as_ref().and_then(|id| strikes.get(id)) {
+            companions.insert(e.index);
+            pairs.push((strike, e.text.clone()));
+        }
+    }
+    for (strike, proposal) in pairs {
+        out[strike].kind = MarkKind::ReplaceText;
+        if out[strike].text.is_empty() {
+            out[strike].text = proposal;
+        }
+    }
+    out.retain(|e| !companions.contains(&e.index));
     (out, decisions)
 }
 
@@ -735,7 +796,8 @@ fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
         let line = (h * 0.07).clamp(0.6, 3.0).min(h) / h;
         match kind {
             MarkKind::Underline => patch(&mut out, q, [0.0, 1.0 - line, 1.0, 1.0]),
-            MarkKind::StrikeOut => {
+            MarkKind::Squiggly | MarkKind::Caret => proof::paint(&mut out, q, kind, color),
+            MarkKind::StrikeOut | MarkKind::ReplaceText => {
                 patch(
                     &mut out,
                     q,
@@ -773,6 +835,7 @@ fn appearance_stream(
     let mut state = vec![
         (b"Type".to_vec(), PdfVal::name(b"ExtGState")),
         (b"ca".to_vec(), PdfVal::Real(opacity)),
+        (b"CA".to_vec(), PdfVal::Real(opacity)),
     ];
     if kind == MarkKind::Highlight {
         // Without a /Group entry, so the blend reaches the page's text.
@@ -825,7 +888,13 @@ fn new_annotation(
     } else if mark.kind == MarkKind::Note {
         d.dict_set(b"Name", PdfVal::name(b"Comment"));
         d.dict_set(b"Open", PdfVal::Bool(false));
+    } else if mark.kind == MarkKind::Caret {
+        d.dict_set(b"Sy", PdfVal::name(b"None"));
+        d.dict_set(b"Subj", PdfVal::text_str("Insert Text"));
     } else {
+        if mark.kind == MarkKind::ReplaceText {
+            d.dict_set(b"Subj", PdfVal::text_str("Replace Text"));
+        }
         d.dict_set(
             b"QuadPoints",
             PdfVal::Array(
@@ -1111,34 +1180,38 @@ pub(crate) fn apply_to_source(
                 continue;
             }
             let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
-            let mut dict = match (&added.drawing, added.typed, &added.art) {
-                (Some(drawing), _, _) => {
-                    let mut d = PdfVal::Dict(Vec::new());
-                    d.dict_set(b"Type", PdfVal::name(b"Annot"));
-                    d.dict_set(b"F", PdfVal::Int(4));
-                    d.dict_set(b"P", PdfVal::Ref(page_ref.0, page_ref.1));
-                    d.dict_set(b"NM", PdfVal::text_str(&format!("wathaeq-draw-{name}")));
-                    d.dict_set(b"T", PdfVal::text_str(&added.mark.author));
-                    d.dict_set(b"M", PdfVal::text_str(&added.mark.date));
-                    d.dict_set(b"CreationDate", PdfVal::text_str(&added.mark.date));
-                    d.dict_set(b"Contents", PdfVal::text_str(&added.mark.text));
-                    drawing.show(
-                        &mut d,
-                        added.mark.kind,
-                        added.mark.color,
-                        quads_bounds(&added.mark.quads),
-                        &mut builder,
-                    )?;
-                    d
+            let mut dict = if let Some(measurement) = &added.measurement {
+                measurement.annotation(&added.mark, &name, page_ref, &mut builder, &mut writer)?
+            } else {
+                match (&added.drawing, added.typed, &added.art) {
+                    (Some(drawing), _, _) => {
+                        let mut d = PdfVal::Dict(Vec::new());
+                        d.dict_set(b"Type", PdfVal::name(b"Annot"));
+                        d.dict_set(b"F", PdfVal::Int(4));
+                        d.dict_set(b"P", PdfVal::Ref(page_ref.0, page_ref.1));
+                        d.dict_set(b"NM", PdfVal::text_str(&format!("wathaeq-draw-{name}")));
+                        d.dict_set(b"T", PdfVal::text_str(&added.mark.author));
+                        d.dict_set(b"M", PdfVal::text_str(&added.mark.date));
+                        d.dict_set(b"CreationDate", PdfVal::text_str(&added.mark.date));
+                        d.dict_set(b"Contents", PdfVal::text_str(&added.mark.text));
+                        drawing.show(
+                            &mut d,
+                            added.mark.kind,
+                            added.mark.color,
+                            quads_bounds(&added.mark.quads),
+                            &mut builder,
+                        )?;
+                        d
+                    }
+                    (_, Some(size), _) => {
+                        writer.annotation(&added.mark, size, added.id, page_ref, &mut builder)?
+                    }
+                    (_, _, Some(art)) => {
+                        let name = format!("{SIGNATURE_NAME}{}-{}", added.mark.date, added.id);
+                        signature_annotation(&added.mark, art, &name, page_ref, &mut builder)?
+                    }
+                    _ => new_annotation(&added.mark, name.clone(), page_ref, &mut builder)?,
                 }
-                (_, Some(size), _) => {
-                    writer.annotation(&added.mark, size, added.id, page_ref, &mut builder)?
-                }
-                (_, _, Some(art)) => {
-                    let name = format!("{SIGNATURE_NAME}{}-{}", added.mark.date, added.id);
-                    signature_annotation(&added.mark, art, &name, page_ref, &mut builder)?
-                }
-                _ => new_annotation(&added.mark, name, page_ref, &mut builder)?,
             };
             if let Some(file) = &added.file {
                 dict.dict_set(b"FS", file.write(&mut builder)?);
@@ -1146,6 +1219,11 @@ pub(crate) fn apply_to_source(
             let id = builder.try_add_object(dict)?;
             written.insert(added.id, id);
             items.push(Some(PdfVal::obj_ref(id)));
+            if added.mark.kind == MarkKind::ReplaceText {
+                let caret =
+                    proof::companion(&added.mark, id, (doc, page), &name, page_ref, &mut builder)?;
+                items.push(Some(PdfVal::obj_ref(builder.try_add_object(caret)?)));
+            }
         }
 
         let mut dict = convert_dict_preserving_refs(raw, limits.max_depth, &[b"Annots"])?;
@@ -1297,9 +1375,11 @@ impl EditSession {
                 author: e.author.clone(),
                 date: change.map_or_else(|| e.date.clone(), |c| c.date.clone()),
                 can_recolor: !locked
+                    && e.kind != MarkKind::ReplaceText
                     && (e.kind.drawn_here() || e.kind.drawing() || e.typed.is_some()),
                 // The words of a text box are drawn on the page by the app that made it.
                 can_edit_text: !locked
+                    && !e.kind.dimension()
                     && e.flags & 512 == 0
                     && (!matches!(
                         e.kind,
@@ -1337,7 +1417,7 @@ impl EditSession {
                     can_recolor: a.mark.kind.drawn_here()
                         || a.drawing.is_some()
                         || a.typed.is_some(),
-                    can_edit_text: true,
+                    can_edit_text: !a.mark.kind.dimension(),
                     can_delete: true,
                     can_move: a.file.is_some()
                         || a.drawing.is_some()
@@ -1441,7 +1521,8 @@ impl EditSession {
         if !mark.kind.drawn_here() {
             return Err(Error::InvalidPdf("nothing to mark".into()));
         }
-        self.add_any(index, mark, None, None, None)
+        tracing::debug!(page = index, kind = ?mark.kind, parts = mark.quads.len(), "adding markup");
+        self.add_any(index, mark, None, None, None, None)
     }
 
     /// Add marks to several pages as one undoable edit. When one of them is refused, none is added.
@@ -1483,7 +1564,7 @@ impl EditSession {
             author: author.into(),
             date: date.into(),
         };
-        self.add_any(index, mark, Some(art), None, None)
+        self.add_any(index, mark, Some(art), None, None, None)
     }
 
     /// Move or resize a signature or typed text. It keeps its direction, also when the page was turned
@@ -1528,6 +1609,7 @@ impl EditSession {
         art: Option<Arc<SignPicture>>,
         typed: Option<f32>,
         drawing: Option<Drawing>,
+        measurement: Option<Measurement>,
     ) -> Result<MarkId> {
         if mark.quads.is_empty() || mark.quads.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::InvalidPdf("nothing to mark".into()));
@@ -1568,6 +1650,7 @@ impl EditSession {
             art,
             typed,
             drawing,
+            measurement,
             answers: None,
             state: None,
             file: None,

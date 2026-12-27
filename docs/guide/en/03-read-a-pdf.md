@@ -54,6 +54,12 @@ When you delete a page, the titles that lead to it go too. If the author of a fi
 - Click the percentage to fit the page to the width of the window. The same is **Fit width** with <kbd>Ctrl+0</kbd>.
 - When the page is wider than the window, a slider under the page moves it left and right.
 
+### Zoom to a detail
+
+Open **Page layout** and choose **Zoom to area**. Drag a box around the detail in either direction. The viewer fits the box to the window, up to 800%. To use the keyboard, press <kbd>Ctrl+K</kbd>, run **Zoom to area**, move the box with the arrow keys and resize it with <kbd>Shift</kbd> and the arrow keys. Press <kbd>Enter</kbd> to zoom or <kbd>Esc</kbd> to cancel.
+
+Choose **Magnifier** from the same menu or command field. Move the pointer over small print or use the arrow keys. Hold <kbd>Shift</kbd> for finer steps. The lens doubles the size of the detail and keeps the page colors, including the dark page setting. Press <kbd>Esc</kbd> to put it away. The page zoom stays as it was.
+
 ## Rotate and page view
 
 - Click **Rotate view** to turn all pages 90° clockwise. Press <kbd>Ctrl+Shift+R</kbd> to turn them the other way. The file does not change.

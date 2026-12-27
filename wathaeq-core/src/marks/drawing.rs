@@ -42,7 +42,7 @@ impl EditSession {
         drawing.normalize(mark.kind, rect);
         let [x, y, r, t] = rect;
         mark.quads = vec![[x, t, r, t, x, y, r, y]];
-        self.add_any(index, mark, None, None, Some(drawing))
+        self.add_any(index, mark, None, None, Some(drawing), None)
     }
 }
 

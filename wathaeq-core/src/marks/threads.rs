@@ -536,6 +536,7 @@ impl EditSession {
             art: None,
             typed: None,
             drawing: None,
+            measurement: None,
             answers: Some(to.mark),
             file: None,
             state,

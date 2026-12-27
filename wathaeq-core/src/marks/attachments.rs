@@ -220,7 +220,7 @@ impl EditSession {
                 author: String::new(),
                 date: String::new(),
             };
-            self.add_any(index, mark, None, None, None)?;
+            self.add_any(index, mark, None, None, None, None)?;
             Arc::make_mut(&mut self.current.marks)
                 .added
                 .last_mut()
