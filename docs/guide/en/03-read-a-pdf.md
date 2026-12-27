@@ -98,6 +98,14 @@ A link to another page of the PDF jumps to that page. Other links, such as ones 
 
 To edit a link, open **Edit links** on its page. Click the link or use <kbd>Tab</kbd> to reach **Next link** and press <kbd>Space</kbd> to go through the links. Replace the address or page number and choose **Change link**, or choose **Remove link** to keep just the words or picture. <kbd>Esc</kbd> closes the panel without applying the draft. <kbd>Ctrl+Z</kbd> undoes a change.
 
+## Read aloud
+
+Press <kbd>F8</kbd> or choose **Read aloud** from the command field (<kbd>Ctrl+K</kbd>). Wathaeq reads the selected text, or the current page if nothing is selected. Scans need a text layer.
+
+Press <kbd>F8</kbd> again to pause or continue, and <kbd>Shift+F8</kbd> to stop. **Previous** and **Next** move between short passages. **Slower** and **Faster** change the speed. Continuing or changing speed starts the current passage again.
+
+Speech stays on this computer. Wathaeq uses installed Windows desktop speech voices, **say** on macOS, or **espeak-ng** on Linux. It chooses Arabic or English by the letters on each line. If an Arabic voice is missing, install one for that speech engine and start again.
+
 ## Read with a screen reader
 
 A screen reader finds each page by its number, and after it the text of the page line by line. Links have a name with their words and the site they lead to.
