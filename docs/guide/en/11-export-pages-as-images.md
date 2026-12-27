@@ -34,6 +34,18 @@ The file you opened and the files you inserted are never replaced.
 
 A very complex page can be drawn only in part, or at a lower resolution. The status bar then ends with a warning. Your PDF is not changed.
 
-## Text
+## Save text or embedded pictures
 
-The window has no export to text. See [What is not supported yet](22-not-supported-yet.md).
+Press <kbd>Ctrl+K</kbd> and run **Extract pages or split the file**. In **Extract and Split**, choose the pages before saving.
+
+- For all pages, clear the first field and the thumbnail selection.
+- For selected pages, leave the field empty and select thumbnails.
+- To use a range instead, type it in the first field, for example `1-3, 5`.
+
+Press <kbd>Tab</kbd> to reach **Save text…** or **Save pictures…**, then press <kbd>Enter</kbd>. The result gives the count and destination or explains a problem.
+
+**Save text…** writes a UTF-8 file such as `report-text.txt` beside the PDF. Arabic lines keep their reading order. Scans need a text layer.
+
+**Save pictures…** saves embedded JPEG or PNG pictures in a new folder such as `report-pictures`. A shared picture is saved once. For a picture of each complete page, use **Export Images** above.
+
+Both commands keep existing files and folders. A second export gets a name such as `report-text-2.txt` or `report-pictures-2`.
