@@ -1597,6 +1597,7 @@ pub enum AtomicInsertSource {
 /// Complete undoable snapshot of document mutations (cheap to clone: only page slots & metadata).
 #[derive(Debug, Clone)]
 pub(crate) struct DocumentPatch {
+    pub(crate) properties: Option<Arc<crate::properties::Fields>>,
     pub(crate) pages: Vec<PageSlot>,
     pub(crate) page_labels: PageLabelsPatch,
     pub(crate) overlays: Vec<OverlayLayer>,
@@ -1743,6 +1744,7 @@ impl EditSession {
             images: Vec::new(),
             limits,
             current: DocumentPatch {
+                properties: None,
                 pages,
                 page_labels: PageLabelsPatch::Unchanged(existing_labels),
                 overlays: Vec::new(),
@@ -3503,6 +3505,14 @@ impl EditSession {
             }
         }
 
+        if let Some(fields) = &self.current.properties {
+            let info = builder
+                .info_id()
+                .and_then(|id| builder.get_object(id))
+                .cloned();
+            let id = self.write_properties(&mut builder, catalog_id, info, fields)?;
+            builder.set_info_id(Some(id));
+        }
         Ok(builder)
     }
 
@@ -3529,7 +3539,7 @@ impl EditSession {
             None => checked_pdf_gen(root_oid.gen_number)?,
         };
         let root_ref = (root_oid.obj_number, root_gen);
-        let info_ref = match base_info.info_ref {
+        let mut info_ref = match base_info.info_ref {
             Some(r) => Some((r.obj_number, checked_pdf_gen(r.gen_number)?)),
             None => None,
         };
@@ -3948,7 +3958,7 @@ impl EditSession {
             catalog_dirty = true;
         }
 
-        catalog_dirty |= !builder.layers().is_empty();
+        catalog_dirty |= !builder.layers().is_empty() || self.current.properties.is_some();
         if catalog_dirty {
             let mut catalog = if let Some(base_cat) = base_xref.get::<HDict<'_>>(root_oid) {
                 convert_dict_preserving_refs(&base_cat, self.limits.max_depth, &[])?
@@ -4080,6 +4090,17 @@ impl EditSession {
             builder.set_object_with_gen(root_ref.0, root_ref.1, catalog);
         }
 
+        if let Some(fields) = &self.current.properties {
+            let info = base_info
+                .info_ref
+                .and_then(|r| base_xref.get::<HDict<'_>>(r))
+                .map(|dict| convert_dict_preserving_refs(&dict, self.limits.max_depth, &[]))
+                .transpose()?;
+            info_ref = Some((
+                self.write_properties(&mut builder, root_ref.0, info, fields)?,
+                0,
+            ));
+        }
         change(&mut builder)?;
         for (&id, val) in builder.objects() {
             updates.insert(id, val.clone());

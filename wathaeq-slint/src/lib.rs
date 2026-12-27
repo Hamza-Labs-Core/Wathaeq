@@ -33,6 +33,7 @@ mod numbering;
 mod paper;
 mod parts;
 mod places;
+mod properties;
 mod protect;
 mod read;
 #[cfg(feature = "recent-files")]
@@ -2129,6 +2130,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Document protection details",
         "تفاصيل حماية المستند",
         "",
+        false,
+    ),
+    (
+        "properties",
+        "Document Properties",
+        "خصائص المستند",
+        "Ctrl+D",
         false,
     ),
     ("password", "File password", "كلمة مرور للملف", "", false),
@@ -4624,6 +4632,7 @@ fn bind_session(
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);
+    properties::bind(win, &state, can_save);
     protect::bind(win, &state, &installing_flag, can_save);
     redact::bind(win, &state, &installing_flag);
     markup::bind(

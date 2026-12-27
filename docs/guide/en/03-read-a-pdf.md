@@ -166,3 +166,11 @@ Limits of printing:
 If you close the window while a print job is held back, Wathaeq asks first, because nothing was printed. **Go back** returns to the print window, and **Close without printing** leaves without it. If another question follows and you keep the window open, the print window comes back. If saving failed, a line above it says why.
 
 A document that does not allow printing is not printed, unless you opened it with its [owner password](19-file-password.md#good-to-know).
+
+## Document Properties
+
+Press <kbd>Ctrl+D</kbd> or choose **Document Properties** from the toolbar or command field. Scroll or use <kbd>Page Down</kbd> to review the current page size, file details, permissions, signatures and fonts. A subset contains only some of a font’s glyphs. A signature listed here has not been verified.
+
+When editing is allowed, change **Title**, **Author**, **Subject** or **Keywords**. Separate keywords with commas. Choose **Apply**, then save the file. This updates the PDF information and any existing XMP metadata together. Press <kbd>Esc</kbd> to discard changes before applying them.
+
+Changing properties invalidates existing digital signatures. Review the warning before enabling editing and save a separate copy to keep the signed original.

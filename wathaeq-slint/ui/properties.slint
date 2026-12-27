@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+import { ScrollView, LineEdit } from "std-widgets.slint";
+import { Tokens, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+
+export global DocumentProperties {
+    in-out property <bool> open;
+    in property <bool> editable;
+    in property <bool> signed;
+    in-out property <bool> confirmed;
+    in-out property <string> title;
+    in-out property <string> author;
+    in-out property <string> subject;
+    in-out property <string> keywords;
+    in property <string> summary;
+    in property <[string]> fonts;
+    in property <string> problem;
+    callback show();
+    callback apply();
+}
+
+component Detail inherits Text {
+    color: Tokens.ink-body;
+    font-size: 13px;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    wrap: word-wrap;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+component Field inherits VerticalLayout {
+    in property <string> caption;
+    in-out property <string> value;
+    spacing: 3px;
+    Detail { text: root.caption; }
+    LineEdit {
+        text <=> root.value;
+        accessible-label: root.caption;
+        enabled: DocumentProperties.editable && (!DocumentProperties.signed || DocumentProperties.confirmed);
+    }
+}
+
+export component PropertySheet inherits Rectangle {
+    callback done();
+    function leave() {
+        DocumentProperties.open = false;
+        root.done();
+    }
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "خصائص المستند" : "Document Properties";
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    clip: true;
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.leave(); return accept; }
+            if e.text == Key.PageDown || e.text == Key.PageUp {
+                area.content-y = clamp(area.content-y + (e.text == Key.PageUp ? area.height : -area.height) * 0.85,
+                    min(0px, area.height - area.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Across {
+                Detail {
+                    horizontal-stretch: 1;
+                    text: Tokens.rtl ? "خصائص المستند" : "Document Properties";
+                    font-weight: 600;
+                    font-size: 16px;
+                    vertical-alignment: center;
+                }
+                IconLabelButton {
+                    icon: AppIcons.close;
+                    label: Tokens.rtl ? "إغلاق" : "Close";
+                    init => { self.focus-button(); }
+                    clicked => { root.leave(); }
+                }
+            }
+            if DocumentProperties.signed && DocumentProperties.editable && !DocumentProperties.confirmed: VerticalLayout {
+                spacing: 6px;
+                Detail {
+                    text: Tokens.rtl ? "سيؤدي تغيير الخصائص إلى إبطال التوقيعات الرقمية الحالية." : "Changing properties will invalidate existing digital signatures.";
+                }
+                Across {
+                    IconLabelButton {
+                        icon: AppIcons.warning;
+                        label: Tokens.rtl ? "أفهم وأريد التعديل" : "I understand, enable editing";
+                        clicked => { DocumentProperties.confirmed = true; }
+                    }
+                }
+            }
+            area := ScrollView {
+                vertical-stretch: 1;
+                min-height: 60px;
+                content-width: self.width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    spacing: 8px;
+                    padding-right: 12px;
+                    padding-left: 4px;
+                    Field { caption: Tokens.rtl ? "العنوان" : "Title"; value <=> DocumentProperties.title; }
+                    Field { caption: Tokens.rtl ? "المؤلف" : "Author"; value <=> DocumentProperties.author; }
+                    Field { caption: Tokens.rtl ? "الموضوع" : "Subject"; value <=> DocumentProperties.subject; }
+                    Field { caption: Tokens.rtl ? "الكلمات المفتاحية" : "Keywords"; value <=> DocumentProperties.keywords; }
+                    Detail { text: DocumentProperties.summary; }
+                    Detail { font-weight: 600; text: Tokens.rtl ? "الخطوط" : "Fonts"; }
+                    for item in DocumentProperties.fonts: Detail { text: item; }
+                }
+            }
+            if DocumentProperties.problem != "": Detail { text: DocumentProperties.problem; }
+            Across {
+                alignment: end;
+                if !DocumentProperties.editable: Detail { text: Tokens.rtl ? "للقراءة فقط" : "Read only"; }
+                if DocumentProperties.editable: IconLabelButton {
+                    icon: AppIcons.check;
+                    label: Tokens.rtl ? "تطبيق" : "Apply";
+                    enabled: !DocumentProperties.signed || DocumentProperties.confirmed;
+                    clicked => {
+                        DocumentProperties.apply();
+                        if !DocumentProperties.open { root.done(); }
+                    }
+                }
+            }
+        }
+    }
+}
