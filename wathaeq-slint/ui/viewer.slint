@@ -26,7 +26,7 @@ import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
-import { Linking, LinkPanel } from "links.slint";
+import { ContentEditor, ContentPanel, Linking, LinkPanel } from "links.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
 import { Waiting, WaitingBar } from "waiting.slint";
@@ -623,6 +623,7 @@ export component WathaeqViewer inherits Rectangle {
     }
     // The comment editor and the name of a title close, and their words are kept.
     changed organize-mode => {
+        if root.organize-mode { ContentEditor.open = false; }
         if root.organize-mode && Linking.open { Linking.close(); }
         Markup.commit();
         Bookmarks.settle(true);
@@ -798,7 +799,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "sidebar" { root.sidebar-open = !root.sidebar-open; }
         else if id == "thumbnails" { root.sidebar-open = true; root.sidebar-tab = 0; }
         else if id == "outline" { root.sidebar-open = true; root.sidebar-tab = 1; }
-        else if id == "edit-links" {
+        else if id == "edit-links" || id == "edit-content" {
             if Bookmarks.available && !root.update-installing && root.pages > 0 {
                 Writing.finish(false);
                 if Writing.open { return; }
@@ -807,7 +808,10 @@ export component WathaeqViewer inherits Rectangle {
                 Markup.commit();
                 Markup.tool = 0;
                 root.security-popover-open = false;
-                Linking.choose(root.current-page - 1, -1);
+                ContentEditor.open = false;
+                Linking.close();
+                if id == "edit-content" { ContentEditor.choose(root.current-page - 1, 0); }
+                else { Linking.choose(root.current-page - 1, -1); }
             }
         }
         else if id == "add-title" {
@@ -3966,6 +3970,13 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
+            if ContentEditor.open && root.pages > 0 && !root.organize-mode: ContentPanel {
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                width: min(408px, parent.width - 24px);
+                height: min(self.preferred-height, parent.height - 16px);
+                done => { keys.focus(); }
+            }
             if Linking.open && root.pages > 0 && !root.organize-mode: LinkPanel {
                 x: root.rtl ? 12px : parent.width - self.width - 12px;
                 y: 8px;

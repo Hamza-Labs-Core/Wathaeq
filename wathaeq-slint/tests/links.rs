@@ -7,8 +7,44 @@ use wathaeq_core::{Document, Limits, LinkTarget};
 use wathaeq_slint::{palette_commands, Linking};
 
 #[test]
+fn keyboard_changes_content_in_both_directions() {
+    use wathaeq_core::{content::Item, EditSession};
+    use wathaeq_slint::ContentEditor;
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, saved) = window(pages(&["First", "Last"]), "Content.pdf", rtl);
+            ui.set_dark(rtl);
+            ui.invoke_run_command("edit-content".into());
+            settle(ui.window());
+            let panel = ui.global::<ContentEditor>();
+            assert!(panel.get_open());
+            assert_eq!(panel.get_value(), "First");
+            panel.set_value("Edited".into());
+            key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(ui.get_dirty());
+            assert!(!panel.get_notice().is_empty());
+            key(ui.window(), Key::Escape);
+            settle(ui.window());
+            assert!(!panel.get_open());
+            ui.invoke_organize_save(false, false);
+            settle(ui.window());
+            let edit = EditSession::open(saved.borrow()[0].clone(), Limits::attachment()).unwrap();
+            assert_eq!(edit.page_items(0).unwrap(), [Item::Text("Edited".into())]);
+            assert_eq!(edit.page_items(1).unwrap(), [Item::Text("Last".into())]);
+        }
+    });
+}
+
+#[test]
 fn only_editable_windows_offer_links() {
     for save in [false, true] {
+        assert_eq!(
+            palette_commands("Edit page content", false, save)
+                .iter()
+                .any(|r| r.en == "Edit page content"),
+            save
+        );
         assert_eq!(
             palette_commands("Edit links", false, save)
                 .iter()

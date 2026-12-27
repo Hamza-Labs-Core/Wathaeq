@@ -141,3 +141,105 @@ export component LinkPanel inherits Rectangle {
         }
     }
 }
+
+export global ContentEditor {
+    in-out property <bool> open;
+    in property <int> page;
+    in property <int> count;
+    in property <int> index;
+    in property <int> request;
+    in property <bool> picture;
+    in property <string> notice;
+    in-out property <string> value;
+    callback choose(int, int);
+    callback apply(bool, string);
+    callback pick();
+}
+
+export component ContentPanel inherits Rectangle {
+    callback done();
+    function leave() { ContentEditor.open = false; root.done(); }
+    background: Tokens.popover;
+    border-color: Tokens.border-control;
+    border-width: 1px;
+    border-radius: 8px;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "تحرير محتوى الصفحة" : "Edit page content";
+    TouchArea {}
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.leave(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Across {
+                spacing: 4px;
+                Caption {
+                    horizontal-stretch: 1;
+                    text: (Tokens.rtl ? "صفحة " : "Page ") + (ContentEditor.page + 1)
+                        + (ContentEditor.count > 0 ? " · " + (ContentEditor.index + 1) + " / " + ContentEditor.count : "");
+                }
+                IconButton {
+                    icon: NavIcons.next;
+                    enabled: ContentEditor.count > 1;
+                    text: Tokens.rtl ? "العنصر التالي" : "Next item";
+                    clicked => { ContentEditor.choose(ContentEditor.page, ContentEditor.index + 1); }
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: Tokens.rtl ? "إغلاق" : "Close";
+                    clicked => { root.leave(); }
+                }
+            }
+            if ContentEditor.count > 0: VerticalLayout {
+                spacing: 8px;
+                prompt := Caption {
+                    text: ContentEditor.picture
+                        ? (Tokens.rtl ? "صورة. أدخل الإزاحة نحو اليمين ثم الأعلى كنسبتين مئويتين من العرض والارتفاع." : "Picture. Enter right and up offsets as percentages of width and height.")
+                        : (Tokens.rtl ? "النص البديل" : "Replacement text");
+                }
+                LinkInput {
+                    private property <int> request: ContentEditor.request;
+                    changed request => { self.take(); }
+                    init => { self.take(); }
+                    label: prompt.text + " " + (ContentEditor.index + 1) + " / " + ContentEditor.count + " " + ContentEditor.notice;
+                    text <=> ContentEditor.value;
+                    submit => { ContentEditor.apply(false, ""); }
+                }
+                if ContentEditor.picture: IconLabelButton {
+                    icon: EditIcons.new;
+                    label: Tokens.rtl ? "استبدال الصورة" : "Replace picture";
+                    clicked => { ContentEditor.pick(); }
+                }
+                Across {
+                    spacing: 8px;
+                    IconLabelButton {
+                        icon: EditIcons.delete;
+                        label: Tokens.rtl ? "إزالة" : "Remove";
+                        clicked => { ContentEditor.apply(true, ""); }
+                    }
+                    IconLabelButton {
+                        icon: AppIcons.check;
+                        label: ContentEditor.picture ? (Tokens.rtl ? "نقل" : "Move") : (Tokens.rtl ? "تغيير النص" : "Change text");
+                        primary: true;
+                        clicked => { ContentEditor.apply(false, ""); }
+                    }
+                }
+            }
+            if ContentEditor.notice != "" || ContentEditor.count == 0: Caption {
+                text: ContentEditor.notice != "" ? ContentEditor.notice
+                    : (Tokens.rtl ? "لا توجد عناصر قابلة للتحرير هنا." : "No editable items here.");
+            }
+            if ContentEditor.count == 0: IconLabelButton {
+                icon: AppIcons.check;
+                label: Tokens.rtl ? "تم" : "Done";
+                accessible-label: (Tokens.rtl ? "تم" : "Done") + " " + ContentEditor.notice;
+                init => { self.focus-button(); }
+                clicked => { root.leave(); }
+            }
+        }
+    }
+}

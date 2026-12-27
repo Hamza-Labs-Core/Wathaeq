@@ -5,16 +5,22 @@
 use crate::asking;
 use slint::{ComponentHandle, Weak};
 use std::path::PathBuf;
-use wathaeq_slint::{Signing, ViewerWindow};
+use wathaeq_slint::{ContentEditor, Signing, ViewerWindow};
 
 /// A file of this app's own on this computer.
 pub(crate) fn own_file(name: &str) -> Option<PathBuf> {
     Some(wathaeq_slint::data_folder()?.join(name))
 }
 
-fn pick(weak: &Weak<ViewerWindow>) {
+fn pick(weak: &Weak<ViewerWindow>, content: bool) {
     let Some(win) = weak.upgrade() else { return };
-    let title = if win.get_rtl() {
+    let title = if content {
+        if win.get_rtl() {
+            "استبدال الصورة"
+        } else {
+            "Replace picture"
+        }
+    } else if win.get_rtl() {
         "اختيار صورة التوقيع"
     } else {
         "Choose a picture of your signature"
@@ -34,7 +40,12 @@ fn pick(weak: &Weak<ViewerWindow>) {
         drop(asking);
         if let (Some(file), Some(win)) = (file, weak.upgrade()) {
             if let Some(path) = file.path().to_str() {
-                win.global::<Signing>().invoke_picture_chosen(path.into());
+                if content {
+                    win.global::<ContentEditor>()
+                        .invoke_apply(false, path.into());
+                } else {
+                    win.global::<Signing>().invoke_picture_chosen(path.into());
+                }
             }
         }
     });
@@ -49,5 +60,8 @@ pub(crate) fn wire(win: &ViewerWindow) {
         ui.set_keep_file(path.into());
     }
     let weak = win.as_weak();
-    ui.on_pick_picture(move || pick(&weak));
+    ui.on_pick_picture(move || pick(&weak, false));
+    let weak = win.as_weak();
+    win.global::<ContentEditor>()
+        .on_pick(move || pick(&weak, true));
 }

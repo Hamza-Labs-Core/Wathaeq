@@ -1893,7 +1893,7 @@ impl EditSession {
             .all(|idx| !self.is_restricted(idx))
     }
 
-    fn is_restricted(&self, source: usize) -> bool {
+    pub(crate) fn is_restricted(&self, source: usize) -> bool {
         let encryption = &self.sources[source].security_report().encryption;
         !allows_everything(encryption.binding())
     }
@@ -5482,6 +5482,14 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
 /// [`extract_pages`], and whether something on these pages could not be read to its end, so that
 /// the new file may hold content of other pages.
 pub fn extract_pages_checked(doc: &Document, selected: &[usize]) -> Result<Written> {
+    extract_with(doc, selected, |_, _| Ok(()))
+}
+
+pub(crate) fn extract_with(
+    doc: &Document,
+    selected: &[usize],
+    change: impl FnOnce(&mut PdfBuilder, u32) -> Result<()>,
+) -> Result<Written> {
     ensure_not_truncated(doc, "extract pages")?;
     if selected.is_empty() {
         return Err(Error::InvalidPdf("extract_pages requires at least one page".to_string()));
@@ -5545,6 +5553,7 @@ pub fn extract_pages_checked(doc: &Document, selected: &[usize]) -> Result<Writt
             &mut builder,
         )?;
     }
+    change(&mut builder, page_ids[0])?;
 
     let kids: Vec<PdfVal> = page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
     builder.set_object(
@@ -5990,6 +5999,104 @@ mod tests {
     use super::*;
     use crate::image_io::encode_png;
     use pdf_writer::{Content, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str, TextStr};
+
+    #[test]
+    fn change_one_run_and_keep_history_and_other_pages() {
+        use crate::content::{Change, Item};
+        let bytes = make_labeled_multi_page_pdf(&["Before", "Before"], false);
+        let mut edit = EditSession::open(bytes.clone(), Limits::default()).unwrap();
+        assert!(edit.change_item(0, 1, Change::Remove).is_err());
+        assert!(!edit.is_dirty());
+        assert!(!edit.change_item(0, 0, Change::Text("After (1)")).unwrap());
+        assert!(edit.undo());
+        assert_eq!(edit.page_items(0).unwrap(), [Item::Text("Before".into())]);
+        assert!(edit.redo());
+        for mode in [SaveMode::Incremental, SaveMode::Compact] {
+            let out = edit.save_bytes(mode).unwrap();
+            if mode == SaveMode::Incremental {
+                assert!(out.starts_with(&bytes));
+            }
+            let mut again = EditSession::open(out, Limits::default()).unwrap();
+            assert_eq!(
+                again.page_items(0).unwrap(),
+                [Item::Text("After (1)".into())]
+            );
+            assert_eq!(again.page_items(1).unwrap(), [Item::Text("Before".into())]);
+            again.change_item(0, 0, Change::Remove).unwrap();
+            assert!(again.page_items(0).unwrap().is_empty());
+        }
+    }
+
+    #[cfg(feature = "write-text")]
+    #[test]
+    fn arabic_change_reports_font_and_writes_logical_text() {
+        let bytes = make_labeled_multi_page_pdf(&["Before"], false);
+        let mut edit = EditSession::open(bytes, Limits::default()).unwrap();
+        assert!(edit
+            .change_item(
+                0,
+                0,
+                crate::content::Change::Text("\u{633}\u{644}\u{627}\u{645}")
+            )
+            .unwrap());
+        let out = edit.save_bytes(SaveMode::Compact).unwrap();
+        let doc = Document::open(out, Limits::default()).unwrap();
+        let stream = doc.raw_pdf().pages()[0].page_stream().unwrap();
+        assert!(String::from_utf8_lossy(stream).contains("FEFF0633064406270645"));
+        assert_eq!(edit.page_items(0).unwrap(), [crate::content::Item::Text("سلام".into())]);
+        edit.change_item(0, 0, crate::content::Change::Remove).unwrap();
+        assert!(edit.page_items(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_picture_edits_are_local_and_atomic() {
+        use crate::content::{Change, Item};
+        let limits = Limits::standalone();
+        let png = encode_png(4, 4, &[255; 64]).unwrap();
+        let bytes = merge_sources(
+            &[MergeInput::Image {
+                bytes: &png,
+                page_size: PageSize::A4,
+                margin_pt: 24.,
+                bookmark_title: "Photo".into(),
+            }],
+            limits,
+        )
+        .unwrap();
+        let doc = Document::open(bytes, limits).unwrap();
+        let pair = extract_with(&doc, &[0], |b, p| {
+            let id = b.try_add_object(PdfVal::Stream {
+                dict: vec![],
+                data: b"q 40 0 0 40 10 10 cm /Im0 Do Q\nq 40 0 0 40 100 100 cm /Im0 Do Q".to_vec(),
+            })?;
+            b.get_object_mut(p)
+                .unwrap()
+                .dict_set(b"Contents", PdfVal::obj_ref(id));
+            Ok(())
+        })
+        .unwrap();
+        let mut edit = EditSession::open(pair.bytes, limits).unwrap();
+        assert_eq!(edit.page_items(0).unwrap(), [Item::Picture, Item::Picture]);
+        assert!(edit.change_item(0, 1, Change::Picture(b"bad")).is_err());
+        assert!(edit.change_item(0, 1, Change::Move(f64::NAN, 0.)).is_err());
+        assert!(!edit.is_dirty());
+        let new = encode_png(2, 2, &[255; 16]).unwrap();
+        edit.change_item(0, 1, Change::Picture(&new)).unwrap();
+        edit.change_item(0, 1, Change::Move(-0.25, 0.5)).unwrap();
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let saved = edit.save_bytes(mode).unwrap();
+            let doc = Document::open(saved, limits).unwrap();
+            let stream = doc.raw_pdf().pages()[0].page_stream().unwrap();
+            let ops = String::from_utf8_lossy(stream);
+            assert!(ops.starts_with("q 40 0 0 40 10 10 cm /Im0 Do Q"));
+            assert!(ops.contains("-0.250000 0.500000 cm"));
+            assert!(ops.contains("/WEdit0 Do"));
+        }
+        edit.change_item(0, 1, Change::Remove).unwrap();
+        assert_eq!(edit.page_items(0).unwrap(), [Item::Picture]);
+        assert!(edit.undo());
+        assert_eq!(edit.page_items(0).unwrap().len(), 2);
+    }
 
     fn make_labeled_multi_page_pdf(page_texts: &[&str], with_bookmarks: bool) -> Vec<u8> {
         let mut pdf = WPdf::new();

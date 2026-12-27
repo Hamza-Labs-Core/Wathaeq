@@ -40,6 +40,7 @@ mod page_text;
 mod paint_shape;
 pub use paint_shape::{bounds as paint_bounds, PaintShape};
 pub mod pages;
+pub mod content;
 mod paper;
 pub mod parts;
 mod png_rows;

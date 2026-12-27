@@ -26,6 +26,7 @@ mod forms;
 mod layout;
 #[cfg(feature = "winit")]
 pub mod leaving;
+mod content;
 mod links;
 mod markup;
 mod numbering;
@@ -2063,6 +2064,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("sidebar", "Sidebar", "الشريط الجانبي", "", false),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
+    ("edit-content", "Edit page content", "تحرير محتوى الصفحة", "", false),
     ("edit-links", "Edit links", "تحرير الروابط", "", false),
     ("add-title", "Add a title", "إضافة عنوان", "", false),
     ("attachments", "Attached files", "الملفات المرفقة", "", false),
@@ -2285,7 +2287,7 @@ pub fn palette_rows(
             && (can_save
                 || !matches!(
                     name,
-                    "save" | "save-as" | "password" | "redact" | "add-title" | "edit-links"
+                    "save" | "save-as" | "password" | "redact" | "add-title" | "edit-links" | "edit-content"
                 ))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
@@ -4472,6 +4474,7 @@ fn bind_session(
     };
     layout::bind(win, &state);
     places::bind(win, &state);
+    content::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     links::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
