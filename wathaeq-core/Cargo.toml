@@ -15,6 +15,7 @@ write-text = ["dep:harfrust", "dep:skrifa"]
 logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 
 [dependencies]
+roxmltree = "0.21.3"
 aes.workspace = true
 cbc.workspace = true
 harfrust = { workspace = true, optional = true }

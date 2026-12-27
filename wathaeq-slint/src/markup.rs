@@ -33,6 +33,7 @@ const EXCERPT_BUDGET: Duration = Duration::from_millis(30);
 #[derive(Default)]
 pub(crate) struct MarkState {
     list: Vec<Mark>,
+    visible: Vec<usize>,
     capped: bool,
     listed_revision: Option<u64>,
     selected: Option<MarkId>,
@@ -578,6 +579,65 @@ pub(crate) fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, row
     }
 }
 
+fn summary(rows: &[Mark], rtl: bool) -> Vec<u8> {
+    use std::fmt::Write;
+    let (lang, dir, title, page, kinds) = if rtl {
+        (
+            "ar",
+            "rtl",
+            "التعليقات",
+            "صفحة",
+            [
+                "تظليل",
+                "تسطير",
+                "يتوسطه خط",
+                "ملاحظة",
+                "مربع نص",
+                "أخرى",
+                "توقيع",
+            ],
+        )
+    } else {
+        (
+            "en",
+            "ltr",
+            "Comments",
+            "Page",
+            [
+                "Highlight",
+                "Underline",
+                "Strikethrough",
+                "Note",
+                "Text box",
+                "Other",
+                "Signature",
+            ],
+        )
+    };
+    let mut out = format!(
+        r#"<!doctype html><html lang="{lang}" dir="{dir}"><meta charset="utf-8"><title>{title}</title><style>body{{color-scheme:light dark;background:Canvas;color:CanvasText;font:1rem/1.6 system-ui;margin:2em}}article{{white-space:pre-wrap;overflow-wrap:anywhere}}</style><h1>{title}</h1>"#
+    );
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    for m in rows {
+        write!(
+            out,
+            "<article><h2>{page} {} · {}</h2><bdi>{}</bdi> · <bdi>{}</bdi><p>{}</p></article>",
+            m.page + 1,
+            kinds[kind_id(m.kind) as usize - 1],
+            escape(&m.author),
+            escape(&day(&m.date)),
+            escape(&m.text)
+        )
+        .unwrap();
+    }
+    out.push_str("</html>");
+    out.into_bytes()
+}
+
 /// Show the session's comments in the window. Called after every edit, undo and redo.
 pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Markup>();
@@ -586,12 +646,43 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     }
     let more = session.read_excerpts(EXCERPT_BUDGET);
     let colors: Vec<Color> = ui.get_colors().iter().collect();
-    let state = &session.markup;
+    let state = &mut session.markup;
+    let query = ui.get_search_comments().trim().to_lowercase();
+    let kind = ui.get_filter_kind();
+    let list = &state.list;
+    state.visible = (0..list.len())
+        .filter(|&i| {
+            let m = &list[i];
+            if kind != 0 && kind_id(m.kind) != kind {
+                return false;
+            }
+            if let Some(author) = query.strip_prefix('@') {
+                return m.author.to_lowercase().contains(author.trim());
+            }
+            query.is_empty()
+                || m.author.to_lowercase().contains(&query)
+                || m.text.to_lowercase().contains(&query)
+                || state
+                    .excerpts
+                    .get(&m.id)
+                    .is_some_and(|s| s.to_lowercase().contains(&query))
+        })
+        .collect();
+    match ui.get_sort_comments() {
+        1 => state
+            .visible
+            .sort_by_cached_key(|&i| list[i].author.to_lowercase()),
+        2 => state.visible.sort_by_key(|&i| kind_id(list[i].kind)),
+        3 => state
+            .visible
+            .sort_by_key(|&i| std::cmp::Reverse(list[i].date.as_str())),
+        _ => {}
+    }
     let rows: Vec<MarkCard> = state
-        .list
+        .visible
         .iter()
-        .enumerate()
-        .map(|(i, m)| {
+        .map(|&i| {
+            let m = &list[i];
             let ink = m.color.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
             MarkCard {
                 id: i as i32,
@@ -602,7 +693,12 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
                 ink_index: ink
                     .and_then(|c| colors.iter().position(|&o| o == c))
                     .map_or(-1, |i| i as i32),
-                excerpt: state.excerpts.get(&m.id).cloned().unwrap_or_default().into(),
+                excerpt: state
+                    .excerpts
+                    .get(&m.id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into(),
                 text: m.text.clone().into(),
                 author: m.author.clone().into(),
                 day: day(&m.date).into(),
@@ -621,6 +717,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let index = state
         .selected
         .and_then(|id| state.list.iter().position(|m| m.id == id));
+    let selected = index.and_then(|i| state.visible.iter().position(|&j| j == i));
     let model = ui.get_cards();
     if let Some(model) = model.as_any().downcast_ref::<VecModel<MarkCard>>() {
         sync_rows(model, rows);
@@ -636,7 +733,9 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     // Words typed since then are only on the screen, so they are never replaced.
     let typing = edited.is_some()
         && edited == state.edited
-        && edited.as_ref().is_some_and(|(_, text)| ui.get_draft() != *text);
+        && edited
+            .as_ref()
+            .is_some_and(|(_, text)| ui.get_draft() != *text);
     if !typing {
         let text = edited.as_ref().map_or("", |(_, text)| text.as_str());
         if ui.get_draft() != text {
@@ -645,7 +744,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     }
     session.markup.edited = edited;
     ui.set_replying(replying);
-    ui.set_selected(index.map_or(-1, |i| i as i32));
+    ui.set_selected(selected.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
     super::writing::sync(win, session);
@@ -676,6 +775,7 @@ fn state_id(state: ReviewState) -> i32 {
 /// What a person asked for, kept while a question about a signed file is open.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
+    Import(Vec<u8>),
     Selection(i32),
     Area(usize, i32, (f32, f32), (f32, f32)),
     Note(usize, Option<(f32, f32)>),
@@ -1074,6 +1174,19 @@ impl Desk {
         let mut placed = false;
         let mut replies = 0;
         let result = match &action {
+            Action::Import(bytes) => {
+                wathaeq_core::marks::exchange::import(&mut s.edit, bytes).map(|count| {
+                    win.set_status(
+                        if rtl {
+                            format!("عدد التعليقات المضافة: {count}")
+                        } else {
+                            format!("Comments added: {count}")
+                        }
+                        .into(),
+                    );
+                    count != 0
+                })
+            }
             Action::Design(page, name, tool, rect) => s
                 .edit
                 .design_field(*page, name, tool.clone(), *rect, rtl)
@@ -1163,6 +1276,7 @@ impl Desk {
             Err(err) => {
                 drop(s);
                 let text = match action {
+                    Action::Import(..)=>if rtl {"تعذّر استيراد التعليقات. تحقّق من الملف والصفحات."}else{"Cannot import comments. Check the file and page numbers."}.to_string(),
                     Action::Design(..) => if rtl {"تعذّر تعديل الحقل. تحقّق من الاسم والخيارات والموضع وصلاحية تعديل الملف."} else {"Cannot edit this field. Check its name, choices, position and document permissions."}.to_string(),
                     Action::Sign(..) | Action::Move(..) => super::sign::failure(&err, rtl),
                     Action::Type(..) | Action::Retype(..)
@@ -1221,10 +1335,8 @@ impl Desk {
 
     fn id_at(&self, row: i32) -> Option<MarkId> {
         let s = self.parts.state.borrow();
-        s.markup
-            .list
-            .get(usize::try_from(row).ok()?)
-            .map(|m| m.id)
+        let index = *s.markup.visible.get(usize::try_from(row).ok()?)?;
+        s.markup.list.get(index).map(|m| m.id)
     }
 
     pub(crate) fn select(&self, id: Option<MarkId>) {
@@ -1257,6 +1369,70 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         typing: Cell::default(),
     });
 
+    let d = Rc::clone(&desk);
+    ui.on_refilter(move || {
+        if let Some(win) = d.weak.upgrade() {
+            sync(&win, &mut d.parts.state.borrow_mut());
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_exchange(move |mode, path| {
+        use wathaeq_core::marks::exchange;
+        let Some(win) = d.weak.upgrade() else { return };
+        if !d.keep_all().1 || !d.pending().borrow().is_empty() {
+            return;
+        }
+        let path = std::path::Path::new(path.as_str());
+        let rtl = win.get_rtl();
+        if mode == 0 {
+            let limits = wathaeq_core::Limits {
+                max_input_bytes: exchange::MAX_BYTES,
+                ..Default::default()
+            };
+            if let Ok(bytes) = super::read_bounded_local_file(path, limits) {
+                d.request_now(Action::Import(bytes));
+                return;
+            }
+        } else {
+            let s = d.parts.state.borrow();
+            let state = &s.markup;
+            let rows: Vec<_> = state
+                .visible
+                .iter()
+                .map(|&i| state.list[i].clone())
+                .collect();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let data = match (mode, ext.as_str()) {
+                (1, "xfdf" | "fdf") => exchange::export(&rows, ext == "fdf").ok(),
+                (2, "html") => Some(summary(&rows, rtl)),
+                _ => None,
+            };
+            if data.is_some_and(|bytes| wathaeq_core::write_atomic(path, &bytes).is_ok()) {
+                win.set_error_text("".into());
+                win.set_status(
+                    if rtl {
+                        "حُفظت التعليقات"
+                    } else {
+                        "Comments saved"
+                    }
+                    .into(),
+                );
+                return;
+            }
+        }
+        win.set_error_text(
+            if rtl {
+                "تعذّر نقل التعليقات. تحقّق من نوع الملف والتعليقات المعروضة."
+            } else {
+                "Could not share comments. Check the file extension and visible comment types."
+            }
+            .into(),
+        );
+    });
     let d = Rc::clone(&desk);
     ui.on_apply(move |tool| {
         let Some(win) = d.weak.upgrade() else { return };

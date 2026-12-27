@@ -24,6 +24,7 @@ use hayro_syntax::object::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+pub mod exchange;
 mod threads;
 mod typed;
 pub use typed::{fonts_read, measure_text, typed_text, untypable_letters, TEXT_SIZES};

@@ -5828,6 +5828,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "pdf-writer 0.16.0",
  "rc4",
+ "roxmltree",
  "sha2 0.10.9",
  "skrifa 0.44.0",
  "tracing",
