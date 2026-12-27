@@ -10,9 +10,11 @@ The status bar then says **Saved (incremental)** or **Saved (compact)**, with th
 
 ## Where the file goes
 
-Wathaeq never changes the file you opened. It writes a new file beside it, with `-edited` added to the name. For `report.pdf` it writes `report-edited.pdf`.
+For an original PDF, Wathaeq writes a new file beside it, with `-edited` added to the name. For `report.pdf` it writes `report-edited.pdf`.
 
 If a file with that name is already there, Wathaeq keeps it and picks a free name: `report-edited-2.pdf`, then `report-edited-3.pdf`, and so on. While the window stays open, each new save updates the file that this window made.
+
+If you reopen a copy on the same device, **Save** updates it in place when Wathaeq recognizes the path and the contents still match its last save. If another app changed it or the local record is gone, Wathaeq makes another copy.
 
 If the PDF is in the Wathaeq program folder, the new file goes to your Documents folder instead. The status bar shows the path.
 
@@ -55,10 +57,10 @@ Otherwise **Save** shows an error, in English, until you agree to a copy without
 
 ## What Wathaeq does not write over
 
-- The file you opened.
+- An original PDF or an unrecognized copy.
 - A file that you inserted or merged into the document.
 - A file that is open in another tab.
-- An edited copy from an earlier day, or one that another program changed since you saved it. In **Save As** you can choose to replace it.
+- A copy that another program changed since you saved it. In **Save As** you can choose to replace it.
 
 ## Close the file
 

@@ -82,7 +82,7 @@ Press <kbd>Ctrl+A</kbd> to select all the text of the page. Press it again to se
 ## Follow a link
 
 1. Click a link on the page.
-2. A bar shows the address: **Open external link: …**. Some links are marked **Unsafe link**. Check the address before you open the link.
+2. A bar shows the address: **Open external link: …**. Some links are marked **Unsafe link**. Check the address before you open the link. For a long address, choose **Show all** and scroll to check the end.
 3. Click **Open** to open it in your browser or mail program. Click **Cancel** or press <kbd>Esc</kbd> to stay in Wathaeq.
 
 With the keyboard, press <kbd>Tab</kbd> until the link on the page has a frame, then press <kbd>Enter</kbd>. <kbd>Tab</kbd> goes to the links in view first, and then into the fields of a form.

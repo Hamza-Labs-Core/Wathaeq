@@ -5,6 +5,7 @@
 //! appearance, so every reader shows them. Scripts in the file never run. The few standard
 //! format calls most forms use are read as plain settings instead.
 
+mod calculate;
 pub(crate) mod design;
 use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
@@ -186,6 +187,8 @@ pub struct Form {
     pub order: Vec<(usize, usize)>,
     /// Fields whose value a script in the file would work out or check.
     pub scripted: usize,
+    /// Names of fields whose calculations or checks need manual review.
+    pub review: Vec<String>,
     /// The file carries a second, Adobe-only copy of the form, which filling in drops.
     pub second_copy: bool,
     /// The form exists only in Adobe's XFA format and cannot be filled in here.
@@ -205,6 +208,9 @@ struct RawWidget {
 }
 
 struct RawField {
+    name: String,
+    calculated: bool,
+    formula: Option<calculate::Formula>,
     label: String,
     described: bool,
     kind: FieldKind,
@@ -530,7 +536,7 @@ fn read_format(reader: &Reader, chain: &[HDict<'_>]) -> (FieldFormat, bool) {
         return (FieldFormat::Plain, false);
     };
     let mut format = FieldFormat::Plain;
-    let mut scripted = aa.contains_key(b"C") || aa.contains_key(b"V");
+    let mut scripted = aa.contains_key(b"V");
     for key in [&b"F"[..], b"K"] {
         let Some(js) = script(reader, &aa, key) else {
             continue;
@@ -643,7 +649,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
             } else {
                 names.join(".")
             };
-            let index = *by_name.entry((name, kind)).or_insert_with(|| {
+            let index = *by_name.entry((name.clone(), kind)).or_insert_with(|| {
                 let listed = matches!(kind, FieldKind::Combo | FieldKind::List);
                 let options = if listed {
                     reader.choices(&chain)
@@ -664,7 +670,52 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                     .find_map(&style)
                     .or_else(|| style(&acro))
                     .unwrap_or_default();
+                let calculation = chain
+                    .iter()
+                    .filter_map(|d| d.get::<HDict<'_>>(b"AA"))
+                    .find(|aa| aa.contains_key(b"C"));
+                let formula = calculation.as_ref().and_then(|aa| {
+                    let action = aa.get::<HDict<'_>>(b"C")?;
+                    if kind != FieldKind::Text
+                        || flags & (PASSWORD | FILE) != 0
+                        || action.contains_key(b"Next")
+                        || action
+                            .get::<HName<'_>>(b"S")
+                            .is_some_and(|n| n.as_ref() != b"JavaScript")
+                    {
+                        return None;
+                    }
+                    // Reject an incomplete action instead of accepting a valid prefix.
+                    let cap = reader.limits.max_string_bytes;
+                    let js = if let Some(s) = action.get::<HString<'_>>(b"JS") {
+                        if s.as_bytes().len() > cap {
+                            return None;
+                        }
+                        reader.decode(s.as_bytes())?
+                    } else {
+                        let stream = action.get::<HStream<'_>>(b"JS")?;
+                        let (data, len) = decode_stream_bounded(
+                            &stream,
+                            reader.limits,
+                            reader.left.get(),
+                            None,
+                            true,
+                            None,
+                        )
+                        .ok()?;
+                        reader.charge(len)?;
+                        let data = data?;
+                        if data.len() > cap {
+                            return None;
+                        }
+                        reader.decode(&data)?
+                    };
+                    calculate::parse(&js)
+                });
                 fields.push(RawField {
+                    name,
+                    calculated: calculation.is_some(),
+                    formula,
                     label: described
                         .clone()
                         .filter(|t| !t.trim().is_empty())
@@ -2123,6 +2174,7 @@ impl EditSession {
                     }
                 }
             }
+            let totals = calculate::totals(&raw, &self.current.marks.entries, source);
             for (index, f) in raw.into_iter().enumerate() {
                 let value = self
                     .current
@@ -2159,7 +2211,14 @@ impl EditSession {
                         }
                     }
                 }
-                out.scripted += usize::from(f.scripted);
+                if f.scripted || f.calculated && totals[index].is_none() {
+                    out.scripted += 1;
+                    out.review.push(if f.name.starts_with('\0') {
+                        f.label.clone()
+                    } else {
+                        f.name.clone()
+                    });
+                }
                 out.fields.push(FormField {
                     id: FieldId {
                         source,
@@ -2314,10 +2373,12 @@ impl EditSession {
             Err(problem) => return Ok(Err(problem)),
         };
         self.ensure_markable(id.source)?;
+        let fields = read_form(self.form_source(id.source)?.as_ref());
         self.push_undo_checkpoint();
         let entries = &mut Arc::make_mut(&mut self.current.marks).entries;
         entries.font = Some(Arc::clone(font));
         entries.values.insert((id.source, id.field), value);
+        calculate::update(&fields, entries, id.source);
         Ok(Ok(true))
     }
 
@@ -2345,13 +2406,22 @@ impl EditSession {
         if changes.is_empty() {
             return Ok(false);
         }
-        for source in changes.iter().map(|c| c.0 .0).collect::<std::collections::BTreeSet<_>>() {
+        let mut affected = Vec::new();
+        for source in changes
+            .iter()
+            .map(|c| c.0 .0)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             self.ensure_markable(source)?;
+            affected.push((source, read_form(self.form_source(source)?.as_ref())));
         }
         self.push_undo_checkpoint();
         let entries = &mut Arc::make_mut(&mut self.current.marks).entries;
         entries.font = Some(Arc::clone(font));
         entries.values.extend(changes);
+        for (source, fields) in affected {
+            calculate::update(&fields, entries, source);
+        }
         Ok(true)
     }
 }

@@ -79,7 +79,7 @@ impl Span {
 
 /// Whether nothing of `r` is on the part of the page that is shown.
 pub(crate) fn off_page(info: PageInfo, r: &wathaeq_core::Rect) -> bool {
-    r.x >= info.width || r.y >= info.height || r.x + r.w <= 0.0 || r.y + r.h <= 0.0
+    r.off_page(info)
 }
 
 /// `range` without the letters that a cropped page hides, and without the lines they were on.

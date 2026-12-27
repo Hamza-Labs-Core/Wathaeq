@@ -250,7 +250,7 @@ struct Asked(Answer);
 fn has_unapplied(ui: &ViewerWindow) -> bool {
     crate::close::has_left_out(ui)
         // Letters still being composed are in no property yet.
-        || ui.get_organize_mode() && ui.get_inline_editor_focused()
+        || ui.get_organize_mode() && ui.get_inline_editor_focused() && crate::composing::active(ui.window())
 }
 
 /// Worker thread spawner used by the in-app updater (injectable for deterministic spawn-failure tests).

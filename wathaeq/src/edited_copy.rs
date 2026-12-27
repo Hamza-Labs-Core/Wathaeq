@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The `<name>-edited.pdf` a window saves to. The first save always makes a new file, so an
-//! edited copy from an earlier day stays as it was. Later saves update the file this window
-//! made, unless something else changed it since.
+//! A plain save can reuse a copy only while it still matches our last write.
 
 use super::{publish_safe_edited_pdf_in_dir, validate_output_path_outside_install_dir};
 use std::cell::RefCell;
 use std::fs::OpenOptions;
-use std::hash::{DefaultHasher, Hasher};
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use wathaeq_core::signature::sha256;
 use wathaeq_core::{write_atomic, write_atomic_create_new_with, write_by_taking_name};
 use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::SaveTarget;
@@ -18,7 +16,7 @@ struct Saved {
     path: PathBuf,
     redirected: bool,
     len: u64,
-    hash: u64,
+    hash: [u8; 32],
 }
 
 impl Saved {
@@ -27,7 +25,7 @@ impl Saved {
             path,
             redirected,
             len: bytes.len() as u64,
-            hash: hash(bytes),
+            hash: sha256(bytes),
         }
     }
 
@@ -35,14 +33,59 @@ impl Saved {
     fn untouched(&self) -> bool {
         std::fs::symlink_metadata(&self.path)
             .is_ok_and(|meta| meta.is_file() && meta.len() == self.len)
-            && std::fs::read(&self.path).is_ok_and(|bytes| hash(&bytes) == self.hash)
+            && std::fs::read(&self.path).is_ok_and(|bytes| sha256(&bytes) == self.hash)
     }
 }
 
-fn hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
+// A missing or damaged receipt always falls back to creating a new copy.
+// No paths or document contents are written to the app data folder.
+fn receipt(path: &Path) -> Option<PathBuf> {
+    #[cfg(not(test))]
+    let folder = wathaeq_slint::data_folder()?.join("edited-copies");
+    #[cfg(test)]
+    let folder = path.parent()?.join(".test-receipts");
+    let absolute = std::path::absolute(path).ok()?;
+    let digest = sha256(absolute.as_os_str().as_encoded_bytes());
+    let name: String = digest
+        .into_iter()
+        .flat_map(|byte| {
+            const HEX: &[u8] = b"0123456789abcdef";
+            [
+                HEX[usize::from(byte >> 4)] as char,
+                HEX[usize::from(byte & 15)] as char,
+            ]
+        })
+        .collect();
+    Some(folder.join(name))
+}
+
+impl Saved {
+    fn reopen(path: &Path) -> Option<Self> {
+        let file = receipt(path)?;
+        if std::fs::symlink_metadata(&file).ok()?.len() != 40 {
+            return None;
+        }
+        let data: [u8; 40] = std::fs::read(file).ok()?.try_into().ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            redirected: false,
+            len: u64::from_le_bytes(data[..8].try_into().ok()?),
+            hash: data[8..].try_into().ok()?,
+        })
+    }
+
+    fn remember(self) -> Self {
+        if let Some(file) = receipt(&self.path) {
+            let mut data = self.len.to_le_bytes().to_vec();
+            data.extend(self.hash);
+            if let Some(folder) = file.parent() {
+                if std::fs::create_dir_all(folder).is_ok() {
+                    let _ = write_atomic(&file, &data);
+                }
+            }
+        }
+        self
+    }
 }
 
 /// Where the edited copy of one opened file goes, for as long as its window is open.
@@ -65,10 +108,11 @@ impl EditedCopy {
 
     /// The same, for a `base` that the exported pictures follow too.
     pub(crate) fn beside(base: Arc<Mutex<PathBuf>>, original: PathBuf) -> Self {
+        let last = RefCell::new(Saved::reopen(&original));
         Self {
             original,
             base,
-            last: RefCell::new(None),
+            last,
         }
     }
 
@@ -106,7 +150,7 @@ impl EditedCopy {
         // Nobody agreed to replace a file that came after the choice.
         let write = if *new { create_new } else { write_atomic };
         write(target, bytes).map_err(|e| failure(target, &e, Chosen::ByHand, rtl))?;
-        *self.last.borrow_mut() = Some(Saved::new(target.clone(), false, bytes));
+        *self.last.borrow_mut() = Some(Saved::new(target.clone(), false, bytes).remember());
         *lock(&self.base) = target.clone();
         Ok(())
     }
@@ -124,15 +168,19 @@ impl EditedCopy {
         if let Some(saved) = last.as_ref() {
             check_drive(&saved.path, Chosen::ByItself, rtl)?;
         }
-        let own = last
-            .as_ref()
-            .filter(|saved| !InUse::of(extra_inputs).has(&saved.path) && saved.untouched());
+        let own = last.as_ref().filter(|saved| {
+            !InUse::of(extra_inputs).has(&saved.path)
+                && install_dir.is_none_or(|dir| {
+                    validate_output_path_outside_install_dir(&saved.path, dir, rtl).is_ok()
+                })
+                && saved.untouched()
+        });
         if let Some(own) = own {
             // A reader that locks the file must not cost the person this save: a failed update
             // leaves the file alone and goes on to a new one.
             if write_atomic(&own.path, bytes).is_ok() {
                 let (path, redirected) = (own.path.clone(), own.redirected);
-                *last = Some(Saved::new(path.clone(), redirected, bytes));
+                *last = Some(Saved::new(path.clone(), redirected, bytes).remember());
                 return Ok((path, redirected));
             }
         }
@@ -145,7 +193,7 @@ impl EditedCopy {
             rtl,
             bytes,
         )?;
-        *last = Some(Saved::new(path.clone(), redirected, bytes));
+        *last = Some(Saved::new(path.clone(), redirected, bytes).remember());
         Ok((path, redirected))
     }
 }
@@ -312,6 +360,17 @@ mod tests {
     }
 
     #[test]
+    fn reopening_reuses_only_the_exact_copy_we_wrote() {
+        let dir = folder("reopened");
+        let path = save(&EditedCopy::new(dir.join("a.pdf")), &[], b"one");
+        assert_eq!(save(&EditedCopy::new(path.clone()), &[], b"two"), path);
+        std::fs::write(&path, b"new").unwrap();
+        assert_ne!(save(&EditedCopy::new(path.clone()), &[], b"three"), path);
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_first_save_keeps_an_earlier_edited_copy() {
         let dir = folder("earlier");
         let earlier = dir.join("عقد-edited.pdf");
@@ -336,7 +395,7 @@ mod tests {
         assert_eq!(save(&copy, &[], b"two!"), made);
         assert_eq!(save(&copy, &[], b"three"), made);
         assert_eq!(std::fs::read(&made).unwrap(), b"three");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2); // PDF and test receipts
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -419,7 +478,7 @@ mod tests {
         for file in [&original, &used] {
             assert_eq!(std::fs::read(file).unwrap(), b"keep");
         }
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5); // Includes test receipts
         std::fs::remove_dir_all(dir).unwrap();
     }
 

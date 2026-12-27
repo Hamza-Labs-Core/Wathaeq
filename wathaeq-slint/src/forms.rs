@@ -221,12 +221,15 @@ fn note(form: &Form, notice: EditNotice, rtl: bool) -> String {
         .into();
     }
     let mut out = Vec::new();
+    let warning;
     if form.scripted > 0 {
-        out.push(if rtl {
-            "بعض القيم يحسبها برنامج داخل الملف لا يعمل هنا، فراجعها بنفسك."
+        let names = form.review.join(if rtl { "، " } else { ", " });
+        warning = if rtl {
+            format!("راجع {names}. تعذّر حساب هذه الحقول أو التحقق منها. لا يشغّل وثائق البرامج النصية المخصّصة.")
         } else {
-            "Some values depend on a script that doesn't run here, so check them yourself."
-        });
+            format!("Check {names}. Wathaeq could not calculate or validate these fields. Custom scripts do not run here.")
+        };
+        out.push(warning.as_str());
     }
     if form.second_copy {
         out.push(if rtl {

@@ -39,7 +39,7 @@ Press <kbd>Ctrl+S</kbd>. The values are saved in a new file and other PDF reader
 
 ## What to know
 
-- Wathaeq never runs the scripts of a form. If a total depends on one, the bar tells you to check it yourself.
+- Wathaeq updates sums, products, averages, minimums, maximums and simple arithmetic when you change a field. It never runs scripts. Check the fields named in the bar when a calculation or custom check cannot be completed.
 - A form in Adobe's XFA format cannot be filled in, unless the file also holds an ordinary form. Filling in the ordinary form removes the Adobe copy, because it would keep the old values. A bar asks before the first change.
 - If no font here has a letter of a list's choice, the page shows a question mark in its place. The value itself is saved whole, and apps that have the letter draw it.
 - If the file is signed or certified, a bar says what filling it in would break before anything changes.
