@@ -273,6 +273,55 @@ impl EditSession {
         Ok(index)
     }
 
+    /// Project a single bookmark edit onto the previous reader snapshot. Page data
+    /// stays shared. The edit session remains authoritative for all PDF output.
+    /// The caller supplies the same index mapping used for collapsed branches.
+    #[tracing::instrument(level="debug", skip_all, fields(pages=previous.page_count()))]
+    pub fn bookmark_view(
+        &self,
+        previous: &crate::Document,
+        moved: impl Fn(usize) -> Option<usize>,
+    ) -> Option<Arc<crate::Document>> {
+        let entries = self.current.bookmarks.as_ref()?;
+        let mut was = vec![None; entries.len()];
+        for (i, item) in previous.outline().iter().enumerate() {
+            if let Some(now) = moved(i) {
+                *was.get_mut(now)? = Some(item);
+            }
+        }
+        let pages: HashMap<_, _> = self
+            .current
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.slot_id, i))
+            .collect();
+        let mut view = previous.without_caches();
+        view.outline.clear();
+        for (i, entry) in entries.iter().enumerate() {
+            let (page, at) = match entry.origin {
+                Origin::File(_) => {
+                    let old = was[i]?;
+                    (old.page, old.at)
+                }
+                Origin::New { slot, at } => (Some(*pages.get(&slot)?), at),
+            };
+            view.outline.push(crate::OutlineItem {
+                title: entry
+                    .title
+                    .clone()
+                    .or_else(|| was[i].map(|old| old.title.clone()))?,
+                page,
+                at,
+                depth: entry.depth,
+                has_children: entries
+                    .get(i + 1)
+                    .is_some_and(|next| next.depth > entry.depth),
+            });
+        }
+        Some(Arc::new(view))
+    }
+
     /// Give the title at `index` another name.
     pub fn rename_bookmark(&mut self, index: usize, title: &str) -> Result<()> {
         let title = clean(title)?;

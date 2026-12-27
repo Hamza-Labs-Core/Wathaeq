@@ -295,3 +295,26 @@ fn a_file_that_allows_no_changes_keeps_its_titles() {
         }
     }
 }
+
+#[test]
+fn a_title_view_shares_the_pdf_and_matches_both_writers() {
+    let mut edit = session();
+    let original = edit.live_document().unwrap();
+    edit.rename_bookmark(1, "  New   name  ").unwrap();
+    let renamed = edit.bookmark_view(&original, Some).unwrap();
+    assert!(std::ptr::eq(original.raw_pdf(), renamed.raw_pdf()));
+    assert_eq!(shown(&renamed), now(&edit));
+    assert_eq!(shown(&original), BEFORE);
+    let added = edit
+        .add_bookmark(Some(0), "After", 2, Some((12., 345.5)))
+        .unwrap();
+    let view = edit
+        .bookmark_view(&renamed, |i| Some(if i >= added { i + 1 } else { i }))
+        .unwrap();
+    assert_eq!(shown(&view), now(&edit));
+    assert_eq!(view.outline()[added].at, Some((12., 345.5)));
+    assert!(edit.undo());
+    assert_eq!(shown(&renamed), now(&edit));
+    assert!(edit.redo());
+    assert_eq!(shown(&view), now(&edit));
+}

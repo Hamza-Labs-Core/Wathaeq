@@ -79,6 +79,8 @@ Or click where it begins, scroll to the end and click there while you hold <kbd>
 
 Press <kbd>Ctrl+A</kbd> to select all the text of the page. Press it again to select the text of every page. A long document can take a while to copy, and you can keep reading.
 
+When you copy across pages, the count includes only pages that supplied text. A message tells you if some text could not be read.
+
 ## Follow a link
 
 1. Click a link on the page.

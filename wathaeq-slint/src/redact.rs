@@ -151,20 +151,34 @@ impl Marked {
         let at: HashMap<u64, usize> = places.map(|(i, place)| (place.id(), i)).collect();
         // What was printed is printed still, and says the same on a page with the same number.
         let kept = self.layers.starts_with(&layers) && before.len() == self.places.len();
-        let still: Vec<Option<usize>> = self
+        let mut check = Vec::new();
+        let mut still: Vec<Option<usize>> = self
             .areas
             .iter()
-            .map(|area| {
+            .enumerate()
+            .map(|(i, area)| {
                 let was = before.get(area.page)?;
                 let page = *at.get(&was.id())?;
-                (self.places[page] == *was
-                    && same_shape(old, area.page, new, page)
-                    && (layers.is_empty()
-                        || kept && page == area.page
-                        || keeps_print(&layers, area, old, new, page)))
-                .then_some(page)
+                if self.places[page] != *was || !same_shape(old, area.page, new, page) {
+                    return None;
+                }
+                if layers.is_empty() || kept && page == area.page {
+                    return Some(page);
+                }
+                check.push((i, page));
+                None
             })
             .collect();
+        if !check.is_empty() {
+            let areas = &self.areas;
+            let compare =
+                |(i, page): &(usize, usize)| keeps_print(&layers, &areas[*i], old, new, *page);
+            for ((i, page), keep) in check.iter().zip(compare_marks(&check, compare)) {
+                if keep {
+                    still[*i] = Some(*page);
+                }
+            }
+        }
         for (i, page) in still.into_iter().enumerate().rev() {
             if let Some(page) = page {
                 self.areas[i].page = page;
@@ -304,6 +318,49 @@ fn same_shape(old: &Document, before: usize, new: &Document, now: usize) -> bool
     a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
 }
 
+/// Each page is extracted at most once per snapshot through Document's OnceLock,
+/// even when marks on one page straddle two chunks. Only the caller mutates history.
+#[tracing::instrument(level="debug", skip_all, fields(marks=checks.len()))]
+fn compare_marks(
+    checks: &[(usize, usize)],
+    compare: impl Fn(&(usize, usize)) -> bool + Sync,
+) -> Vec<bool> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if checks.len() >= 8 {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(2, 8);
+        let mut keep = vec![false; checks.len()];
+        let size = checks.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk, out) in checks.chunks(size).zip(keep.chunks_mut(size)) {
+                let compare = &compare;
+                // A failed worker leaves its unverified marks refused.
+                if let Err(err) = std::thread::Builder::new()
+                    .name("wathaeq-printed-text".into())
+                    .spawn_scoped(scope, move || {
+                        for (check, slot) in chunk.iter().zip(out) {
+                            *slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                compare(check)
+                            }))
+                            .unwrap_or(false);
+                        }
+                    })
+                {
+                    tracing::warn!(%err,"could not check printed letters");
+                }
+            }
+        });
+        tracing::debug!(
+            workers,
+            removed = keep.iter().filter(|v| !**v).count(),
+            "checked printed letters"
+        );
+        return keep;
+    }
+    checks.iter().map(compare).collect()
+}
+
 /// Whether every letter that a mark touched is where it was, and no new one is next to them. Page
 /// numbers, headers and watermarks can change, grow or go, and the mark may have been for them.
 fn keeps_print(
@@ -322,13 +379,19 @@ fn keeps_print(
         }
         _ => false,
     });
-    let (false, Ok(old), Ok(new)) = (picture, old.page_text(area.page), new.page_text(now)) else {
+    if picture {
+        return false;
+    }
+    let (Ok(old), Ok(new)) = (old.page_text(area.page), new.page_text(now)) else {
         return false;
     };
+    same_print(area.rect, old, new)
+}
+
+fn same_print(mark: Rect, old: &PageText, new: &PageText) -> bool {
     if old.truncated || new.truncated {
         return false;
     }
-    let mark = area.rect;
     let near = |a: Rect, b: Rect| {
         let pairs = [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)];
         pairs.iter().all(|(a, b)| (a - b).abs() < 0.1)
@@ -347,28 +410,52 @@ fn keeps_print(
                 && text.text.get(other.byte_start..other.byte_end) == letter
         })
     };
-    let touched = old.glyphs.iter();
-    let touched: Vec<&GlyphBox> = touched
-        .filter(|g| meet(g.rect, mark) && !is_blank(old, g))
-        .collect();
-    // A letter that is this close belongs to the same words, whichever way they run.
-    let around: Vec<Rect> = touched
+    // A changed header can shift every byte offset. Compare decoded letters and
+    // geometry from both ends, never assuming a margin is free of body text.
+    let matches = |(a, b): &(&GlyphBox, &GlyphBox)| {
+        near(a.rect, b.rect)
+            && old.text.get(a.byte_start..a.byte_end) == new.text.get(b.byte_start..b.byte_end)
+    };
+    let (prefix, suffix) = {
+        let prefix = old
+            .glyphs
+            .iter()
+            .zip(&new.glyphs)
+            .take_while(matches)
+            .count();
+        let suffix = old.glyphs[prefix..]
+            .iter()
+            .rev()
+            .zip(new.glyphs[prefix..].iter().rev())
+            .take_while(matches)
+            .count();
+        (prefix, suffix)
+    };
+    let changed = &new.glyphs[prefix..new.glyphs.len() - suffix];
+    if prefix + suffix == old.glyphs.len() && changed.is_empty() {
+        return true;
+    }
+    let mut around = Vec::new();
+    for (i, g) in old.glyphs.iter().enumerate() {
+        if !meet(g.rect, mark) || is_blank(old, g) {
+            continue;
+        }
+        if i >= prefix && i < old.glyphs.len() - suffix && !is_in(new, old, g) {
+            return false;
+        }
+        let (r, by) = (g.rect, g.rect.w.max(g.rect.h));
+        around.push(Rect {
+            x: r.x - by,
+            y: r.y - by,
+            w: r.w + 2. * by,
+            h: r.h + 2. * by,
+        });
+    }
+    // Unchanged neighbours already have an exact witness. Only changed print
+    // intersecting a touched letter's neighbourhood needs the full lookup.
+    changed
         .iter()
-        .map(|g| {
-            let (r, by) = (g.rect, g.rect.w.max(g.rect.h));
-            Rect {
-                x: r.x - by,
-                y: r.y - by,
-                w: r.w + 2. * by,
-                h: r.h + 2. * by,
-            }
-        })
-        .collect();
-    let mut close = new.glyphs.iter().filter(|g| {
-        let next = around.iter().any(|around| meet(*around, g.rect));
-        next && !is_blank(new, g)
-    });
-    touched.iter().all(|g| is_in(new, old, g)) && close.all(|g| is_in(old, new, g))
+        .all(|g| is_blank(new, g) || !around.iter().any(|r| meet(*r, g.rect)) || is_in(old, new, g))
 }
 
 impl Session {
@@ -588,25 +675,62 @@ impl Pen {
     }
 
     /// Mark the selected text, or nothing if there is none.
-    fn add_selection(&self) -> bool {
+    fn add_selection(self: &Rc<Self>) -> bool {
         let Some(span) = self.state.borrow().selection else {
             return false;
         };
-        // Every page has to be read, or some of it would stay without a word.
-        let mut areas = Vec::new();
-        let read = span.pages().count() <= MOST_PAGES && {
-            let s = self.state.borrow();
-            span.pages().all(|page| {
-                let Ok(text) = s.doc.page_text(page) else {
-                    return false;
-                };
-                if let Some(range) = span.on(page, text.text.len()) {
-                    areas.extend(s.text_areas(page, &[(range.start, range.end)], false));
+        let doc = Arc::clone(&self.state.borrow().doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        if (2..=MOST_PAGES).contains(&span.pages().count()) {
+            let pen = Rc::downgrade(self);
+            return slint::spawn_local(async move {
+                let source = Arc::clone(&doc);
+                let areas = super::selection::worker(move || Self::prepare(&source, span))
+                    .await
+                    .flatten();
+                let Some(pen) = pen.upgrade() else { return };
+                {
+                    let s = pen.state.borrow();
+                    if !Arc::ptr_eq(&s.doc, &doc) || s.selection != Some(span) {
+                        return;
+                    }
                 }
-                true
+                pen.finish_selection(span, areas);
             })
-        };
-        if !read {
+            .is_ok();
+        }
+        self.finish_selection(span, Self::prepare(&doc, span))
+    }
+
+    #[tracing::instrument(level="debug",skip_all,fields(pages=span.pages().count()))]
+    fn prepare(doc: &Document, span: super::selection::Span) -> Option<Vec<RedactArea>> {
+        if span.pages().count() > MOST_PAGES {
+            return None;
+        }
+        let mut areas = Vec::new();
+        for page in span.pages() {
+            let text = doc.page_text_without(page, &[]).ok()?;
+            if text.truncated {
+                return None;
+            }
+            if let Some(range) = span.on(page, text.text.len()) {
+                let lines = text.selection_rects(range);
+                areas.extend(
+                    text_marks(doc, page, &lines)
+                        .into_iter()
+                        .map(|rect| RedactArea { page, rect }),
+                );
+            }
+        }
+        Some(areas)
+    }
+
+    fn finish_selection(
+        &self,
+        span: super::selection::Span,
+        areas: Option<Vec<RedactArea>>,
+    ) -> bool {
+        let Some(areas) = areas else {
             if let Some(win) = self.window() {
                 say(
                     &win,
@@ -617,7 +741,7 @@ impl Pen {
                 );
             }
             return false;
-        }
+        };
         let added = self.change(|s| {
             s.selection = None;
             s.selection_anchor = None;
@@ -631,7 +755,7 @@ impl Pen {
     }
 
     /// Mark the selected text or the search result that is showing.
-    fn add_at_once(&self) -> bool {
+    fn add_at_once(self: &Rc<Self>) -> bool {
         self.add_selection()
             || self.change(|s| {
                 let Some(m) = s.active_match.and_then(|i| s.matches.get(i)).cloned() else {
@@ -642,7 +766,7 @@ impl Pen {
             })
     }
 
-    fn start(&self) {
+    fn start(self: &Rc<Self>) {
         let Some(win) = self.window() else { return };
         let ui = win.global::<Redacting>();
         if !ui.get_available() || win.get_pages() == 0 {
@@ -667,7 +791,11 @@ impl Pen {
                 attachments,
                 hidden,
             } = extras(&s.doc);
-            ui.set_has_outline(outline);
+            ui.set_has_outline(if s.projected_titles {
+                !s.doc.outline().is_empty()
+            } else {
+                outline
+            });
             ui.set_has_attachments(attachments);
             ui.set_keep_outline(false);
             ui.set_keep_attachments(false);
@@ -1041,7 +1169,8 @@ impl Maker {
             }
             let pictures = s.marked.pictures.clone();
             (
-                Arc::clone(&s.doc),
+                s.output_document()
+                    .map_err(|err| Some(refused(&err.into())))?,
                 s.marked.areas.clone(),
                 protection,
                 pictures,
@@ -1340,5 +1469,92 @@ mod tests {
             (marked.areas.as_slice(), marked.lost()),
             (&[area(1)][..], 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod print_equivalence {
+    use super::*;
+
+    // Frozen pre-optimization predicate. Keep independent of the fast path.
+    fn original(mark: Rect, old: &PageText, new: &PageText) -> bool {
+        if old.truncated || new.truncated {
+            return false;
+        }
+        let near = |a: Rect, b: Rect| {
+            let pairs = [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)];
+            pairs.iter().all(|(a, b)| (a - b).abs() < 0.1)
+        };
+        let meet = |a: Rect, b: Rect| {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        };
+        let is_blank = |text: &PageText, glyph: &GlyphBox| {
+            let letter = text.text.get(glyph.byte_start..glyph.byte_end);
+            letter.is_some_and(|l| !l.is_empty() && l.trim().is_empty())
+        };
+        // The same letter at the same place.
+        let is_in = |text: &PageText, from: &PageText, glyph: &GlyphBox| {
+            let letter = from.text.get(glyph.byte_start..glyph.byte_end);
+            text.glyphs.iter().any(|other| {
+                near(glyph.rect, other.rect)
+                    && text.text.get(other.byte_start..other.byte_end) == letter
+            })
+        };
+        let touched = old.glyphs.iter();
+        let touched: Vec<&GlyphBox> = touched
+            .filter(|g| meet(g.rect, mark) && !is_blank(old, g))
+            .collect();
+        // A letter that is this close belongs to the same words, whichever way they run.
+        let around: Vec<Rect> = touched
+            .iter()
+            .map(|g| {
+                let (r, by) = (g.rect, g.rect.w.max(g.rect.h));
+                Rect {
+                    x: r.x - by,
+                    y: r.y - by,
+                    w: r.w + 2. * by,
+                    h: r.h + 2. * by,
+                }
+            })
+            .collect();
+        let mut close = new.glyphs.iter().filter(|g| {
+            let next = around.iter().any(|around| meet(*around, g.rect));
+            next && !is_blank(new, g)
+        });
+        touched.iter().all(|g| is_in(new, old, g)) && close.all(|g| is_in(old, new, g))
+    }
+    #[test]
+    fn filtering_agrees_with_checking_every_letter() {
+        let rect = |x, y| Rect { x, y, w: 5., h: 8. };
+        let page = |word: &str, dx: f32, y: f32| PageText {
+            text: word.into(),
+            glyphs: word
+                .char_indices()
+                .enumerate()
+                .map(|(i, (byte_start, c))| GlyphBox {
+                    byte_start,
+                    byte_end: byte_start + c.len_utf8(),
+                    rect: rect(i as f32 * 6. + dx, y),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let old = page("AB Cد", 0., 10.);
+        for word in ["", "AB Cد", "AB CدE", "AB Xد", "A  Cد", "XAB Cد"] {
+            for dx in [0., 0.09, 0.1, -6., 80.] {
+                for y in [10., 11., 80.] {
+                    let mut new = page(word, dx, y);
+                    for x in -1..40 {
+                        let mark = rect(x as f32, 10.);
+                        assert_eq!(same_print(mark, &old, &new), original(mark, &old, &new));
+                    }
+                    new.truncated = true;
+                    assert!(!same_print(rect(0., 90.), &old, &new));
+                }
+            }
+        }
+        let checks: Vec<_> = (0..500).map(|i| (i, i)).collect();
+        let keep = compare_marks(&checks, |(i, _)| i % 3 != 0);
+        assert_eq!(keep, (0..500).map(|i| i % 3 != 0).collect::<Vec<_>>());
     }
 }

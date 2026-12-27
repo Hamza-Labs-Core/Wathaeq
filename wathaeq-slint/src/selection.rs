@@ -46,26 +46,33 @@ impl Span {
 
     /// The text of the pages in order, each page on lines of its own. `None` when `go_on` said
     /// to stop. With it, whether some text of these pages could not be read.
-    pub(crate) fn text(&self, doc: &Document, go_on: impl Fn() -> bool) -> Option<(String, bool)> {
-        let (mut out, mut unread) = (String::new(), false);
+    pub(crate) fn text(
+        &self,
+        doc: &Document,
+        go_on: impl Fn() -> bool,
+    ) -> Option<(String, bool, usize)> {
+        let (mut out, mut unread, mut pages) = (String::new(), false, 0);
         for page in self.pages() {
             if !go_on() {
                 return None;
             }
-            let Ok(text) = doc.page_text(page) else {
+            let Ok(text) = doc.page_text_without(page, &[]) else {
                 unread = true;
                 continue;
             };
-            unread |= text.unknown_letters || text.truncated;
+            unread |= text.unknown_letters || text.truncated || text.unread || text.guessed_letters;
             let mut first = true;
-            for range in self.shown(doc, page, text) {
+            for range in self.shown(doc, page, &text) {
+                if first {
+                    pages += 1;
+                }
                 if std::mem::take(&mut first) && !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
                 out.push_str(text.slice(range));
             }
         }
-        Some((out, unread))
+        Some((out, unread, pages))
     }
 
     /// The selected parts of a page, without letters that lie beside the part that is shown.
@@ -125,7 +132,7 @@ pub(crate) fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> 
 }
 
 /// The number of a copy, its text, and whether some text of its pages could not be read.
-type Read = (u64, (String, bool));
+type Read = (u64, (String, bool, usize));
 
 /// Copying in one window. A long text is read beside it, and arrives also when another file of
 /// the window is showing by then.
@@ -140,13 +147,154 @@ pub(crate) struct Copying {
     pages: Cell<usize>,
 }
 
+/// Only interactive pages stay here. Bulk operations stream one page at a time.
+const WINDOW: usize = 12;
+#[derive(Default)]
+pub(crate) struct Recent(Vec<(usize, Arc<PageText>)>);
+
+impl Recent {
+    pub(super) fn lookup(&mut self, page: usize) -> Option<Arc<PageText>> {
+        let index = self.0.iter().position(|(p, _)| *p == page)?;
+        let item = self.0.remove(index);
+        let text = Arc::clone(&item.1);
+        self.0.push(item);
+        Some(text)
+    }
+    fn remember(&mut self, page: usize, text: Arc<PageText>) {
+        self.0.retain(|(p, _)| *p != page);
+        if self.0.len() >= WINDOW {
+            self.0.remove(0);
+        }
+        self.0.push((page, text));
+    }
+}
+
+/// Wake the local Slint task once. Only owned PDF data crosses the thread boundary.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let result = Arc::new(Mutex::new(None));
+    let mut start = Some(work);
+    std::future::poll_fn(move |cx| {
+        use std::task::Poll;
+        if let Some(work) = start.take() {
+            let slot = Arc::clone(&result);
+            let wake = cx.waker().clone();
+            let spawn = std::thread::Builder::new()
+                .name("wathaeq-selection".into())
+                .spawn(move || {
+                    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
+                    *slot.lock().unwrap() = Some(value);
+                    wake.wake();
+                });
+            if let Err(err) = spawn {
+                tracing::warn!(%err,"could not read selection");
+                return Poll::Ready(None);
+            }
+        }
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .map_or(Poll::Pending, Poll::Ready)
+    })
+    .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct Viewport {
+    pending: RefCell<Vec<usize>>,
+    busy: Cell<bool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Viewport {
+    pub(crate) fn request(
+        self: &Rc<Self>,
+        win: &slint::Weak<ViewerWindow>,
+        state: &Rc<RefCell<Session>>,
+        page: usize,
+    ) {
+        let mut pending = self.pending.borrow_mut();
+        if !pending.contains(&page) {
+            if pending.len() == WINDOW {
+                pending.remove(0);
+            }
+            pending.push(page);
+        }
+        if self.busy.replace(true) {
+            return;
+        }
+        drop(pending);
+        let (queue, weak, state) = (Rc::downgrade(self), win.clone(), Rc::downgrade(state));
+        if slint::spawn_local(async move {
+            loop {
+                let (Some(q), Some(s)) = (queue.upgrade(), state.upgrade()) else {
+                    return;
+                };
+                let Some(page) = q.pending.borrow_mut().pop() else {
+                    q.busy.set(false);
+                    return;
+                };
+                let doc = {
+                    let s = s.borrow();
+                    if !s.selection.is_some_and(|span| span.pages().contains(&page))
+                        || s.recent.borrow_mut().lookup(page).is_some()
+                    {
+                        continue;
+                    }
+                    Arc::clone(&s.doc)
+                };
+                drop(q);
+                drop(s);
+                let source = Arc::clone(&doc);
+                let Some(Ok(text)) = worker(move || source.page_text_without(page, &[])).await
+                else {
+                    continue;
+                };
+                let (Some(win), Some(s)) = (weak.upgrade(), state.upgrade()) else {
+                    return;
+                };
+                if queue.upgrade().is_none()
+                    || !Arc::ptr_eq(&doc, &s.borrow().doc)
+                    || s.borrow().selection.is_none()
+                {
+                    continue;
+                }
+                s.borrow()
+                    .recent
+                    .borrow_mut()
+                    .remember(page, Arc::new(text));
+                let marks = win.get_marks();
+                if let Some(v) = marks.row_data(page) {
+                    marks.set_row_data(page, v.wrapping_add(1));
+                }
+            }
+        })
+        .is_err()
+        {
+            self.busy.set(false);
+        }
+    }
+}
+
 impl Session {
+    pub(crate) fn selection_text(&self, page: usize) -> wathaeq_core::Result<Arc<PageText>> {
+        if let Some(text) = self.recent.borrow_mut().lookup(page) {
+            return Ok(text);
+        }
+        let text = Arc::new(self.doc.page_text_without(page, &[])?);
+        self.recent.borrow_mut().remember(page, Arc::clone(&text));
+        Ok(text)
+    }
+
     pub(crate) fn is_whole_page(&self, page: usize) -> bool {
         self.selection
             .filter(|s| s.from == (page, 0) && s.to.0 == page)
             .is_some_and(|s| {
-                self.doc
-                    .page_text(page)
+                self.selection_text(page)
                     .is_ok_and(|text| s.to.1 >= text.text.len())
             })
     }
@@ -157,9 +305,8 @@ impl Session {
             from: (page, 0),
             to: (page, usize::MAX),
         };
-        self.doc
-            .page_text(page)
-            .is_ok_and(|text| !all.shown(&self.doc, page, text).is_empty())
+        self.selection_text(page)
+            .is_ok_and(|text| !all.shown(&self.doc, page, &text).is_empty())
     }
 
     /// Select the text of every page. No page is read for it.
@@ -178,7 +325,7 @@ impl Session {
     pub fn selected_text(&self) -> Option<String> {
         self.selection?
             .text(&self.doc, || true)
-            .map(|(text, _)| text)
+            .map(|(text, _, _)| text)
             .filter(|text| !text.is_empty())
     }
 
@@ -279,25 +426,26 @@ const UNREAD: [&str; 2] = [
 fn copied(
     win: &ViewerWindow,
     clipboard: &TextClipboard,
-    pages: usize,
-    (text, unread): (String, bool),
+    selected: usize,
+    (text, unread, pages): (String, bool, usize),
 ) {
     let any = !text.is_empty();
     if any {
         clipboard.put(win, text);
     }
-    if pages > 1 && any {
+    if selected > 1 && any {
         let (en, ar) = if unread {
             (" Some of their text could not be read.", " وتعذّرت قراءة بعض نصها.")
         } else {
             ("", "")
         };
+        let unit = if pages == 1 { "page" } else { "pages" };
         say(
             win,
-            &format!("Copied the text of {pages} pages.{en}"),
+            &format!("Copied the text of {pages} {unit}.{en}"),
             &format!("نُسخ النص. عدد الصفحات: {pages}.{ar}"),
         );
-    } else if unread && pages > 1 {
+    } else if unread && selected > 1 {
         say(
             win,
             "Some text on these pages could not be read.",
@@ -436,5 +584,20 @@ mod tests {
         assert_eq!(span.on(2, 5), None);
         assert_eq!(Span::look(Some(span), 3), Some((0, usize::MAX)));
         assert_eq!(Span::look(None, 3), None);
+    }
+
+    #[test]
+    fn interactive_text_evicts_the_least_recently_used_page() {
+        let mut cache = Recent::default();
+        for p in 0..WINDOW {
+            cache.remember(p, Arc::default());
+        }
+        assert!(cache.lookup(0).is_some());
+        for p in WINDOW..1000 {
+            cache.remember(p, Arc::default());
+            assert!(cache.lookup(0).is_some());
+        }
+        assert_eq!(cache.0.len(), WINDOW);
+        assert!(cache.lookup(1).is_none());
     }
 }

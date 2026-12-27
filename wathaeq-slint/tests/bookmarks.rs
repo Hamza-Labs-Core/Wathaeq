@@ -323,7 +323,7 @@ fn the_command_shows_the_new_title_when_the_side_pane_was_closed() {
     });
 }
 
-/// Every change writes the outline and reads the document again on the thread of the window.
+/// Measure the window callback separately from saving the changed PDF.
 #[test]
 #[ignore = "a measurement, made on CI"]
 fn time_to_change_a_title_of_a_large_file() {
@@ -343,6 +343,7 @@ fn time_to_change_a_title_of_a_large_file() {
             let start = std::time::Instant::now();
             titles.invoke_settle(true);
             times.push(start.elapsed().as_millis());
+            assert!(shown(&ui)[0].starts_with(&format!("Name {i}")));
         }
         eprintln!("OUTLINE_CHANGE pages={pages} bytes={size} ms={times:?}");
         ui.hide().unwrap();

@@ -144,6 +144,11 @@ fn new_mark(kind: MarkKind, quads: Vec<Quad>, color: [u8; 3], author: &str) -> N
     }
 }
 
+struct Prepared {
+    marks: Vec<(usize, NewMark)>,
+    excerpts: Vec<String>,
+}
+
 impl Session {
     /// Every comment in the document, in page order.
     pub fn comments(&mut self) -> &[Mark] {
@@ -324,7 +329,7 @@ impl Session {
             return false;
         };
         let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
-        self.doc.page_text(page).is_ok_and(|t| {
+        self.selection_text(page).is_ok_and(|t| {
             t.glyphs.iter().any(|g| {
                 let pad = g.rect.h.min(g.rect.w.max(g.rect.h * 0.3)) * 0.4;
                 Rect {
@@ -384,6 +389,19 @@ impl Session {
         let Some(span) = self.markable() else {
             return Ok(None);
         };
+        self.apply_selection(Self::prepare_selection(
+            &self.doc, span, kind, color, author,
+        )?)
+    }
+
+    #[tracing::instrument(level="debug",skip_all,fields(pages=span.pages().count()))]
+    fn prepare_selection(
+        doc: &wathaeq_core::Document,
+        span: Span,
+        kind: MarkKind,
+        color: [u8; 3],
+        author: &str,
+    ) -> Result<Prepared> {
         if span.pages().count() > MOST_PAGES {
             return Err(Error::BudgetExceeded(format!(
                 "text of more than {MOST_PAGES} pages was selected"
@@ -392,13 +410,13 @@ impl Session {
         let mut marks = Vec::new();
         let mut excerpts = Vec::new();
         for page in span.pages() {
-            let text = self.doc.page_text(page)?;
-            let parts = span.shown(&self.doc, page, text);
+            let text = doc.page_text_without(page, &[])?;
+            let parts = span.shown(doc, page, &text);
             let quads = parts
                 .iter()
                 .flat_map(|part| text.selection_rects(part.clone()))
                 .filter(|r| r.w > 0.0 && r.h > 0.0)
-                .map(|r| self.doc.display_quad(page, r))
+                .map(|r| doc.display_quad(page, r))
                 .collect::<Result<Vec<Quad>>>()?;
             if !quads.is_empty() {
                 marks.push((page, new_mark(kind, quads, color, author)));
@@ -406,6 +424,13 @@ impl Session {
                 excerpts.push(shorten(&words));
             }
         }
+        Ok(Prepared { marks, excerpts })
+    }
+
+    fn apply_selection(
+        &mut self,
+        Prepared { marks, excerpts }: Prepared,
+    ) -> Result<Option<MarkId>> {
         // One step to undo, also over several pages.
         let ids = self.edit.add_marks(marks)?;
         let first = ids.first().copied();
@@ -1211,6 +1236,55 @@ impl Desk {
         if let Action::Save(compact, decrypt, target) = action {
             self.save(win, compact, decrypt, target);
             return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Action::Selection(tool) = &action {
+            let s = self.parts.state.borrow();
+            if let (Some(span), Some(kind)) = (
+                s.selection
+                    .filter(|span| (2..=MOST_PAGES).contains(&span.pages().count())),
+                tool_kind(*tool),
+            ) {
+                let color = ink(*tool);
+                let doc = Arc::clone(&s.doc);
+                let rev = s.edit.revision();
+                let state = Rc::downgrade(&self.parts.state);
+                let refresh = Rc::downgrade(&self.parts.refresh);
+                let weak = win.as_weak();
+                let installing = Arc::clone(&self.parts.installing);
+                return slint::spawn_local(async move {
+                    let source = Arc::clone(&doc);
+                    let result = super::selection::worker(move || {
+                        Session::prepare_selection(&source, span, kind, color, &author)
+                    })
+                    .await;
+                    let (Some(win), Some(state), Some(refresh)) =
+                        (weak.upgrade(), state.upgrade(), refresh.upgrade())
+                    else {
+                        return;
+                    };
+                    let mut s = state.borrow_mut();
+                    if installing.load(Ordering::SeqCst)
+                        || !Arc::ptr_eq(&s.doc, &doc)
+                        || s.edit.revision() != rev
+                        || s.selection != Some(span)
+                    {
+                        return;
+                    }
+                    match result
+                        .unwrap_or(Err(Error::Cancelled))
+                        .and_then(|batch| s.apply_selection(batch))
+                    {
+                        Ok(Some(_)) => {
+                            win.set_error_text("".into());
+                            refresh(&win, &mut s);
+                        }
+                        Ok(None) => {}
+                        Err(err) => win.set_error_text(failure(&err, win.get_rtl()).into()),
+                    }
+                })
+                .is_ok();
+            }
         }
         let mut s = self.parts.state.borrow_mut();
         if let Action::Text(id, text) = &action {

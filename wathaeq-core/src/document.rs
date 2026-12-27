@@ -111,7 +111,7 @@ pub struct Document {
     page_ids: HashMap<ObjectIdentifier, usize>,
     named_dests: HashMap<(bool, Vec<u8>), usize>,
     security: SecurityReport,
-    outline: Vec<OutlineItem>,
+    pub(crate) outline: Vec<OutlineItem>,
     embedded_files: Vec<EmbeddedFile>,
     more_embedded_files: bool,
     text_cache: Vec<OnceLock<PageText>>,

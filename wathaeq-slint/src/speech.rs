@@ -197,7 +197,7 @@ impl Reader {
         std::thread::Builder::new()
             .name("speech".into())
             .spawn(move || {
-                if let Some((text, _)) = span.text(&doc, || !stopped.load(Ordering::Relaxed)) {
+                if let Some((text, _, _)) = span.text(&doc, || !stopped.load(Ordering::Relaxed)) {
                     let _ = send.send(Book {
                         passages: passages(&text),
                         voices: Voices::installed(),
