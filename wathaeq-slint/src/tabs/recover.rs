@@ -122,7 +122,11 @@ type State = (u64, Option<Protection>, Vec<Action>);
 
 fn state(session: &Session) -> State {
     let edit = &session.edit;
-    (edit.revision(), edit.protection().cloned(), session.waiting())
+    (
+        edit.revision(),
+        edit.protection().cloned(),
+        session.waiting(),
+    )
 }
 
 /// Something would be lost if the app stopped now.
@@ -254,7 +258,11 @@ fn keep(
         Ok(bytes) => {
             let name = source.to_string_lossy();
             // First, so that the copy is never there without it.
-            let marked = if late { write_whole(&late_of(copy), |_| Ok(())) } else { Ok(()) };
+            let marked = if late {
+                write_whole(&late_of(copy), |_| Ok(()))
+            } else {
+                Ok(())
+            };
             marked
                 .and_then(|()| write_whole(&source_of(copy), |out| out.write_all(name.as_bytes())))
                 .and_then(|()| write_whole(copy, |out| bytes.write_to(out)))
@@ -379,12 +387,13 @@ fn make_private(folder: &Path) -> io::Result<()> {
 
 /// The folder of a file as a sentence can have it, or nothing.
 fn folder_of(source: &Path) -> String {
-    let turns = |c: char| {
-        matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    };
+    let turns = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let folder = source.parent().map(|f| f.to_string_lossy().into_owned());
     let folder = folder.unwrap_or_default();
-    folder.chars().filter(|c| !c.is_control() && !turns(*c)).collect()
+    folder
+        .chars()
+        .filter(|c| !c.is_control() && !turns(*c))
+        .collect()
 }
 
 /// When a copy was made, with the day unless that is today.
@@ -533,7 +542,11 @@ impl TabSet {
             })
             .collect();
         let folder = folders.first().filter(|folder| alone && !folder.is_empty());
-        ui.set_folder(folder.map_or(String::new(), |f| format!("\u{2068}{f}\u{2069}")).into());
+        ui.set_folder(
+            folder
+                .map_or(String::new(), |f| format!("\u{2068}{f}\u{2069}"))
+                .into(),
+        );
         let mut listed = isolated.join(if rtl { "، " } else { ", " });
         let more = names.len().saturating_sub(NAMES);
         if more > 0 {
@@ -875,7 +888,10 @@ impl TabSet {
         self.tabs.borrow().iter().all(|tab| match &tab.held {
             Held::Open(open) if !tab.let_go => {
                 let session = open.state.borrow();
-                let copy = tab.kept.as_ref().filter(|k| k.refused.is_none() && !k.lacks);
+                let copy = tab
+                    .kept
+                    .as_ref()
+                    .filter(|k| k.refused.is_none() && !k.lacks);
                 !is_changed(&session)
                     || copy.is_some_and(|k| k.copy.as_ref() == Some(&state(&session)))
             }
@@ -899,7 +915,10 @@ impl TabSet {
         self.listen();
         let store = self.recovery.store.borrow();
         let Some(store) = store.as_ref() else { return };
-        let author = self.weak.upgrade().map(|win| win.global::<Markup>().get_author());
+        let author = self
+            .weak
+            .upgrade()
+            .map(|win| win.global::<Markup>().get_author());
         let author = author.unwrap_or_default();
         let mut tabs = self.tabs.borrow_mut();
         for tab in tabs.iter_mut() {
@@ -988,6 +1007,7 @@ impl TabSet {
     /// The window closed. A file that still has changes was not asked about, as when the person
     /// signs out, so its copy stays for the next time.
     pub fn finish(self: &Rc<Self>) {
+        self.save_reading_place();
         self.keep(Which::Last);
         let Some(store) = self.recovery.store.take() else {
             return;

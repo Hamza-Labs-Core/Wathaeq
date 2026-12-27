@@ -54,7 +54,7 @@ With the keyboard, use <kbd>Tab</kbd> to reach the controls. Choose **Place at c
 
 - Click a comment on the page or in the list to select it.
 - Click a color to change it.
-- Click **Delete** to remove it. Replies to it go with it, and the line at the bottom says so.
+- Click <kbd>Delete</kbd> to remove it. Replies to it go with it, and the line at the bottom says so.
 - **Undo** and **Redo** take back one change at a time.
 
 ## Reply to a comment

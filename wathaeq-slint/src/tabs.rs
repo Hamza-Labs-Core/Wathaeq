@@ -4,38 +4,35 @@
 //! again when another tab is chosen.
 
 use super::{
-    aside, bind_session, compare::Desk, drives, forms, markup, read_bounded_local_file, save_as,
-    save_target,
-    update::{
-        restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
-    },
-    CloseQuestion, Comparing, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
-    Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, Waiting,
-    PAGE_CACHE_BYTES,
+    aside, bind_session,
+    compare::Desk,
+    drives, forms, markup, read_bounded_local_file, save_as, save_target,
+    update::{restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME},
+    CloseQuestion, Comparing, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout,
+    Recover, Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow,
+    Waiting, PAGE_CACHE_BYTES,
 };
+use crate::exports::Exports;
 use crate::waiting::{self, Wait};
 use disk::{offline, Answer, Ask};
 use recover::{Kept, Recovery};
-use crate::exports::Exports;
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{
-    atomic::Ordering,
-    mpsc, Arc,
-};
+use std::sync::{atomic::Ordering, mpsc, Arc};
 use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
 
 mod create;
 mod disk;
 mod many;
+pub(crate) mod reading;
 mod recover;
 
-pub(crate) use disk::SOON;
 #[cfg(feature = "test-probe")]
 pub use disk::Answer as DriveAnswer;
+pub(crate) use disk::SOON;
 
 type Save = Rc<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> Result<String, String>>;
 pub(crate) type MakeSinks = Box<dyn Fn(PathBuf, bool) -> (SaveSink, ExportPageSink)>;
@@ -397,10 +394,16 @@ impl TabSet {
             progress,
         };
         let paths = vec![path.to_path_buf()];
-        Some(waiting::start(&win, paths, answer, || false, move |wait, answer| {
-            wait.stop();
-            Self::deliver(set, turn, answer, then);
-        }))
+        Some(waiting::start(
+            &win,
+            paths,
+            answer,
+            || false,
+            move |wait, answer| {
+                wait.stop();
+                Self::deliver(set, turn, answer, then);
+            },
+        ))
     }
 
     /// The answer of a slow drive. While an update is being installed it waits: the update can
@@ -579,7 +582,9 @@ impl TabSet {
     /// Bring back the files of the last time that an update did not, beside those it did.
     pub(crate) fn restore_others(self: &Rc<Self>, paths: Vec<PathBuf>, current: usize) {
         // The same file under another name shows once it is chosen.
-        let others = paths.into_iter().filter(|path| self.find(path, None).is_none());
+        let others = paths
+            .into_iter()
+            .filter(|path| self.find(path, None).is_none());
         self.restore(others.collect(), current);
     }
 
@@ -728,7 +733,9 @@ impl TabSet {
                         self.say_slow(&path);
                         // All the others are asked together, so the wait stays short.
                         if slow.is_none() {
-                            for (n, path) in (0..tried.len()).filter_map(|n| Some((n, self.waiting(n)?))) {
+                            for (n, path) in
+                                (0..tried.len()).filter_map(|n| Some((n, self.waiting(n)?)))
+                            {
                                 if n != at && !tried[n] {
                                     let answer = disk::start(&self.ask.borrow(), &path);
                                     asked.insert(path, answer);
@@ -766,7 +773,9 @@ impl TabSet {
         self.say_problem(if win.get_rtl() {
             format!("\u{2068}{name}\u{2069}: القرص لا يستجيب. اختر علامة التبويب للمحاولة من جديد.")
         } else {
-            format!("\u{2068}{name}\u{2069}: The drive does not answer. Choose the tab to try again.")
+            format!(
+                "\u{2068}{name}\u{2069}: The drive does not answer. Choose the tab to try again."
+            )
         });
     }
 
@@ -785,7 +794,11 @@ impl TabSet {
 
     /// The files that are open, also those that are locked or gone.
     pub(crate) fn open_paths(&self) -> Vec<PathBuf> {
-        self.tabs.borrow().iter().map(|tab| tab.path.clone()).collect()
+        self.tabs
+            .borrow()
+            .iter()
+            .map(|tab| tab.path.clone())
+            .collect()
     }
 
     pub(crate) fn window(&self) -> Option<ViewerWindow> {
@@ -950,6 +963,7 @@ impl TabSet {
             aside::set_aside(&win, &state);
         }
         let layout = win.global::<PageLayout>();
+        self.save_reading_place();
         let place = view(&win);
         let mut tabs = self.tabs.borrow_mut();
         let tab = &mut tabs[i];
@@ -993,11 +1007,15 @@ impl TabSet {
             self.stop_waiting();
             return self.choose(i);
         };
-        self.when_answered(&path.clone(), true, move |set, answer, wanted| match wanted {
-            Wanted::No => {}
-            Wanted::Now => set.show_waiting(&path, answer),
-            Wanted::Later => set.show_when_free(set.turn.get(), path, answer),
-        });
+        self.when_answered(
+            &path.clone(),
+            true,
+            move |set, answer, wanted| match wanted {
+                Wanted::No => {}
+                Wanted::Now => set.show_waiting(&path, answer),
+                Wanted::Later => set.show_when_free(set.turn.get(), path, answer),
+            },
+        );
     }
 
     /// Show the tab of a file whose drive answered, after the questions and the comparison that
@@ -1166,6 +1184,8 @@ impl TabSet {
             let back = self.tabs.borrow_mut()[i].back.take();
             if let Some(back) = back {
                 restore_place(&win, &back);
+            } else if view.is_none() {
+                self.restore_reading_place(&win);
             }
             aside::bring_back(&win, &state);
             // Another tab may have come before the user could read it.
@@ -1340,6 +1360,7 @@ impl TabSet {
         self.asked_from.set(None);
         let shows = self.current.get() == Some(i);
         if let Some(win) = self.weak.upgrade().filter(|_| shows) {
+            self.save_reading_place();
             crate::close::file_goes(&win);
         }
         let gone = self.tabs.borrow_mut().remove(i);
