@@ -397,8 +397,9 @@ fn only_unencrypted_related_pdfs_are_listed() {
         wathaeq_core::EditSession::open(bytes.to_vec(), wathaeq_core::Limits::attachment())
             .unwrap();
     let password = std::process::id().to_string();
+    let no_owner_password = String::new();
     edit.protect(Some(
-        Protection::new(&password, "", Allowed::default()).unwrap(),
+        Protection::new(&password, &no_owner_password, Allowed::default()).unwrap(),
     ))
     .unwrap();
     fs::write(
