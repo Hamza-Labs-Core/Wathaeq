@@ -4,7 +4,7 @@
   drag.py <app> <out folder>
 
 A small window of another program offers the files through the drag and drop of the system: OLE on
-Windows, AppKit on macOS, XDND on Linux with X11. The pointer of the system presses there, moves
+Windows, AppKit on macOS, XDND or Wayland on Linux. The pointer of the system presses there, moves
 over Wathaeq and lets go. Two files dropped in the reader must open; two files dropped between the
 first and the second page card must go in there, as one change that one Undo takes back. What came
 of it is read from the file that Ctrl+S writes, and the pictures of the screen show whether the line
@@ -187,7 +187,7 @@ class Mac:
         subprocess.run(["screencapture", "-x", str(file)], check=True)
 
 
-class Linux:
+class X11:
     def run(self, *what):
         return subprocess.run(["xdotool", *map(str, what)], capture_output=True, text=True)
 
@@ -379,7 +379,11 @@ def main():
     global SCREEN
     app, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    view = {"win32": Windows, "darwin": Mac}.get(sys.platform, Linux)()
+    if sys.platform == "linux" and os.environ.get("WAYLAND_DISPLAY"):
+        from wayland import Wayland
+        view = Wayland(LEFT, TOP, WIDE, HIGH)
+    else:
+        view = {"win32": Windows, "darwin": Mac}.get(sys.platform, X11)()
     folder = out / "files"
     folder.mkdir(exist_ok=True)
     book = pdf(folder / "Book.pdf", ["book"])
