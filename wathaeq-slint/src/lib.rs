@@ -36,6 +36,7 @@ mod parts;
 mod picture;
 mod places;
 mod properties;
+mod workflows;
 mod protect;
 mod read;
 #[cfg(feature = "recent-files")]
@@ -2202,6 +2203,21 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+D",
         false,
     ),
+    (
+        "contents-copy",
+        "Contents page and bookmarks",
+        "صفحة المحتويات والإشارات المرجعية",
+        "",
+        false,
+    ),
+    ("batch-actions", "Batch actions", "معالجة ملفات متعددة", "", false),
+    (
+        "accessibility",
+        "Check and repair accessibility",
+        "فحص إمكانية الوصول وإصلاحها",
+        "",
+        false,
+    ),
     ("password", "File password", "كلمة مرور للملف", "", false),
     (
         "redact",
@@ -2422,6 +2438,8 @@ pub fn palette_rows(
                         | "add-title"
                         | "edit-links"
                         | "edit-content"
+                        | "batch-actions"
+                        | "contents-copy"
                 ))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
@@ -4923,6 +4941,7 @@ fn bind_session(
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);
     properties::bind(win, &state, can_save);
+    workflows::bind(win, &state, can_save, &active_exports);
     speech::bind(win, &state);
     protect::bind(win, &state, &installing_flag, can_save);
     redact::bind(win, &state, &installing_flag);

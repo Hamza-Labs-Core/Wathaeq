@@ -28,6 +28,7 @@ import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ContentEditor, ContentPanel, Linking, LinkPanel } from "links.slint";
+import { WorkflowTools, WorkflowSheet } from "workflows.slint";
 import { DocumentProperties, PropertySheet } from "properties.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
@@ -1012,6 +1013,9 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "text" { root.type-here(); }
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
+        else if id == "contents-copy" { WorkflowTools.show(1); }
+        else if id == "batch-actions" { WorkflowTools.show(2); }
+        else if id == "accessibility" { WorkflowTools.show(3); }
         else if id == "properties" { root.security-popover-open = false; DocumentProperties.show(); }
         else if id == "password" { root.security-popover-open = false; Protecting.start(); }
         else if id == "redact" { root.redact(); }
@@ -1490,6 +1494,7 @@ export component WathaeqViewer inherits Rectangle {
         key-pressed(e) => {
             root.shift-held = e.modifiers.shift;
             root.ctrl-held = e.modifiers.control || e.modifiers.meta;
+            if WorkflowTools.mode != 0 { return reject; }
             if PageTools.mode > 0 && !root.update-installing && root.pages > 0 && !e.modifiers.alt
                 && (keys.has-focus || e.text == Key.Escape)
                 && root.tool-key(e.text, e.modifiers.shift, e.modifiers.control) {
@@ -4749,6 +4754,13 @@ export component WathaeqViewer inherits Rectangle {
                 done => { keys.focus(); }
             }
 
+            if WorkflowTools.mode != 0 && root.pages > 0: WorkflowSheet {
+                width: min(570px, parent.width - 24px);
+                height: min(660px, parent.height - 16px);
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                done => { keys.focus(); }
+            }
             if DocumentProperties.open && root.pages > 0: PropertySheet {
                 width: min(500px, parent.width - 24px);
                 height: min(620px, parent.height - 16px);

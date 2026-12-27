@@ -322,6 +322,39 @@ impl EditSession {
         Some(Arc::new(view))
     }
 
+    /// Append the detected headings in a single undo step, preserving existing destinations.
+    #[tracing::instrument(skip_all, fields(pages=self.page_count()))]
+    pub fn bookmarks_from_headings(&mut self) -> Result<usize> {
+        let mut entries = self.bookmarks_now()?;
+        let mut levels = Vec::new();
+        let before = entries.len();
+        for (page, level, title) in crate::accessibility::headings(self)? {
+            if entries.len() >= self.limits.max_outline_items {
+                return Err(Error::BudgetExceeded("too many bookmarks".into()));
+            }
+            while levels.last().is_some_and(|l| *l >= level) {
+                levels.pop();
+            }
+            if levels.len() + 1 >= self.limits.max_depth {
+                return Err(Error::BudgetExceeded("bookmark tree too deep".into()));
+            }
+            entries.push(Entry {
+                origin: Origin::New {
+                    slot: self.current.pages[page].slot_id,
+                    at: None,
+                },
+                title: Some(clean(&title)?),
+                depth: levels.len(),
+            });
+            levels.push(level);
+        }
+        let count = entries.len() - before;
+        if count != 0 {
+            self.set_bookmarks(entries);
+        }
+        Ok(count)
+    }
+
     /// Give the title at `index` another name.
     pub fn rename_bookmark(&mut self, index: usize, title: &str) -> Result<()> {
         let title = clean(title)?;
