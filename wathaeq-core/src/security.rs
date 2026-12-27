@@ -125,7 +125,7 @@ pub struct SecurityReport {
     pub blocked_actions: Vec<BlockedActionKind>,
     /// Count of external `/URI` links detected.
     pub external_links: usize,
-    /// Count of embedded files (`/EmbeddedFiles`) detected.
+    /// Count of files listed in the name tree and page comments.
     pub embedded_files: usize,
     /// Count of image streams whose declared dimensions exceed `Limits::max_image_pixels`.
     pub oversized_images: usize,

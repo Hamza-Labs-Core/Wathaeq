@@ -43,8 +43,12 @@ fn near(a: &Quad, b: &Quad) -> bool {
 #[test]
 fn typed_text_is_appended_read_back_and_changed_later() {
     let base = sample();
-    for text in ["Paid in full", "دُفع المبلغ كاملًا 250", "One\nTwo\n\nثلاثة"]
-    {
+    for text in [
+        "Paid in full",
+        "Approved ✓ محمد ﷺ الله ﷻ",
+        "دُفع المبلغ كاملًا 250",
+        "One\nTwo\n\nثلاثة",
+    ] {
         let mut edit = open(&base);
         let quad = place(edit.base_document(), 0, 60.0, 90.0, text, 16.0);
         edit.add_text(0, quad, text, 16.0, RED, "Reader", DATE)
@@ -164,12 +168,13 @@ fn text_on_a_page_that_is_turned_later_keeps_its_place_on_the_paper() {
 #[test]
 fn what_cannot_be_typed_is_refused_before_anything_changes() {
     assert!(untypable_letters("Plain, وعربي 123").unwrap().is_empty());
-    assert_eq!(
-        untypable_letters("a 漢 b 漢 \u{FDFA}").unwrap(),
-        ['漢', '\u{FDFA}']
-    );
+    assert_eq!(untypable_letters("a 漢 b 漢 \u{FDFA}").unwrap(), ['漢']);
     let mut edit = open(&sample());
     let quad = place(edit.base_document(), 0, 60.0, 90.0, "a", 14.0);
+    let error = edit
+        .add_text(0, quad, "✓ 漢 ﷺ", 14.0, RED, "", DATE)
+        .unwrap_err();
+    assert!(error.to_string().contains('漢'));
     for text in ["", "  \n ", "a 漢 b"] {
         assert!(
             edit.add_text(0, quad, text, 14.0, RED, "", DATE).is_err(),
@@ -187,14 +192,34 @@ fn what_cannot_be_typed_is_refused_before_anything_changes() {
 }
 
 #[test]
+fn signs_use_their_own_advances_and_wrap() {
+    let measure = |s: &str| measure_text(s, 20.0, None).unwrap();
+    let (plain, height) = measure("A");
+    for (sign, advance) in [("ﷺ", 1217.0), ("ﷻ", 1098.0), ("✓", 829.0)] {
+        let (mixed, _) = measure(&format!("A{sign}"));
+        assert!((mixed - plain - advance * 0.02).abs() < 0.11);
+        let words = format!("A{sign} A{sign}");
+        assert!(measure_text(&words, 20.0, Some(mixed + 1.0)).unwrap().1 > height);
+    }
+}
+
+#[test]
 fn typed_words_are_found_after_the_file_was_opened_again() {
     let mut edit = open(&sample());
-    let text = "Zebra crossing\nاستُلمت الزرافة أمس";
+    let text = "Zebra crossing\nاستُلمت الزرافة أمس\nApproved ✓ محمد ﷺ الله ﷻ";
     let quad = place(edit.base_document(), 0, 60.0, 90.0, text, 14.0);
     edit.add_text(0, quad, text, 14.0, RED, "", DATE).unwrap();
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     let doc = Document::open(saved, Limits::standalone()).unwrap();
-    for word in ["Zebra crossing", "zebra", "الزرافة", "استلمت الزرافة"] {
+    for word in [
+        "Zebra crossing",
+        "zebra",
+        "ﷺ",
+        "ﷻ",
+        "✓",
+        "الزرافة",
+        "استلمت الزرافة",
+    ] {
         let found = doc.search(word);
         assert_eq!(found.len(), 1, "{word}");
         assert_eq!(found[0].page, 0);

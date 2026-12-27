@@ -42,12 +42,14 @@ impl fmt::Debug for OutlineItem {
     }
 }
 
-/// Read-only metadata for an embedded file inside `/Names -> /EmbeddedFiles`.
+/// Read-only metadata for an embedded file in the name tree or a page comment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EmbeddedFile {
     /// The name it can be saved under (`/UF` or `/F`): no folders, and nothing hides its ending.
     pub name: String,
-    /// Optional human description (`/Desc`).
+    /// Zero-based page for a file attachment annotation.
+    pub page: Option<usize>,
+    /// Comment text (`/Contents`) or file description (`/Desc`).
     pub description: Option<String>,
     /// Uncompressed/declared size in bytes if available (`/Params /Size`, else `/Length`).
     pub size_bytes: Option<usize>,
@@ -72,6 +74,7 @@ impl fmt::Debug for EmbeddedFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmbeddedFile")
             .field("name_len", &self.name.len())
+            .field("page", &self.page)
             .field("size_bytes", &self.size_bytes)
             .field("potentially_executable", &self.potentially_executable)
             .finish()
@@ -458,8 +461,50 @@ fn dest_array_to_page(
     (page < page_count).then_some(page)
 }
 
-/// Extract read-only embedded file listings from `/Catalog -> /Names -> /EmbeddedFiles`.
+/// Preserve name-tree indices, then append comments in page order.
 pub(crate) fn extract_embedded_files(pdf: &Pdf, limits: Limits) -> (Vec<EmbeddedFile>, bool) {
+    let (mut out, mut truncated) = named_files(pdf, limits);
+    let mut remaining = limits.max_objects;
+    for (index, page) in pdf.pages().iter().take(limits.max_pages).enumerate() {
+        let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") else {
+            continue;
+        };
+        for (i, object) in annots.iter::<Object<'_>>().enumerate() {
+            if remaining == 0 {
+                return (out, true);
+            }
+            if i >= limits.max_page_annotations {
+                truncated = true;
+                break;
+            }
+            remaining -= 1;
+            let Some(annot) = object.into_dict() else {
+                continue;
+            };
+            if !annot
+                .get::<Name<'_>>(b"Subtype")
+                .is_some_and(|n| n.as_str() == "FileAttachment")
+            {
+                continue;
+            }
+            let Some(spec) = annot.get::<Dict<'_>>(b"FS") else {
+                continue;
+            };
+            if out.len() >= limits.max_embedded_files {
+                return (out, true);
+            }
+            let mut file = embedded_file(&spec, String::new(), limits);
+            file.page = Some(index);
+            if let Some(text) = file_text(&annot, b"Contents", limits) {
+                file.description = Some(text);
+            }
+            out.push(file);
+        }
+    }
+    (out, truncated)
+}
+
+fn named_files(pdf: &Pdf, limits: Limits) -> (Vec<EmbeddedFile>, bool) {
     let xref = pdf.xref();
     let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
         return (Vec::new(), false);
@@ -491,6 +536,44 @@ pub(crate) fn extract_embedded_files(pdf: &Pdf, limits: Limits) -> (Vec<Embedded
     (out, truncated)
 }
 
+fn file_text(dict: &Dict<'_>, key: &[u8], limits: Limits) -> Option<String> {
+    dict.get::<PdfString<'_>>(key)
+        .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn embedded_file(filespec: &Dict<'_>, fallback: String, limits: Limits) -> EmbeddedFile {
+    let raw_name = file_text(filespec, b"UF", limits)
+        .or_else(|| file_text(filespec, b"F", limits))
+        .unwrap_or(fallback);
+    let Named {
+        name,
+        risk,
+        misleading,
+    } = named(&raw_name);
+    let stream = stream_of(filespec);
+    let description = file_text(filespec, b"Desc", limits);
+    let size_bytes = stream
+        .as_ref()
+        .and_then(|s| {
+            s.dict()
+                .get::<Dict<'_>>(b"Params")
+                .and_then(|p| p.get::<i64>(b"Size"))
+                .or_else(|| s.dict().get::<i64>(b"Length"))
+        })
+        .and_then(|n| usize::try_from(n).ok());
+    EmbeddedFile {
+        page: None,
+        name,
+        description,
+        size_bytes,
+        potentially_executable: risk.is_some() || misleading,
+        risk,
+        misleading,
+        stream: stream.map(|s| s.obj_id()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_name_tree(
     xref: &XRef,
@@ -520,43 +603,13 @@ fn walk_name_tree(
                 break;
             }
             let fallback_name = match key_obj {
-                Object::String(s) => decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes),
+                Object::String(s) => {
+                    decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes)
+                }
                 _ => String::new(),
             };
             if let Some(filespec) = val_obj.into_dict() {
-                let raw_name = filespec
-                    .get::<PdfString<'_>>(b"UF")
-                    .or_else(|| filespec.get::<PdfString<'_>>(b"F"))
-                    .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(fallback_name);
-                let Named {
-                    name,
-                    risk,
-                    misleading,
-                } = named(&raw_name);
-                let stream = stream_of(&filespec);
-                let description = filespec
-                    .get::<PdfString<'_>>(b"Desc")
-                    .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes));
-                let size_bytes = stream
-                    .as_ref()
-                    .and_then(|s| {
-                        s.dict()
-                            .get::<Dict<'_>>(b"Params")
-                            .and_then(|p| p.get::<i64>(b"Size"))
-                            .or_else(|| s.dict().get::<i64>(b"Length"))
-                    })
-                    .and_then(|n| usize::try_from(n).ok());
-                out.push(EmbeddedFile {
-                    name,
-                    description,
-                    size_bytes,
-                    potentially_executable: risk.is_some() || misleading,
-                    risk,
-                    misleading,
-                    stream: stream.map(|s| s.obj_id()),
-                });
+                out.push(embedded_file(&filespec, fallback_name, limits));
             }
         }
     }

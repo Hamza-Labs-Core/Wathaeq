@@ -27,6 +27,7 @@ import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ContentEditor, ContentPanel, Linking, LinkPanel } from "links.slint";
+import { DocumentProperties, PropertySheet } from "properties.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
 import { Waiting, WaitingBar } from "waiting.slint";
@@ -904,6 +905,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "text" { root.type-here(); }
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
+        else if id == "properties" { root.security-popover-open = false; DocumentProperties.show(); }
         else if id == "password" { root.security-popover-open = false; Protecting.start(); }
         else if id == "redact" { root.redact(); }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
@@ -1365,6 +1367,10 @@ export component WathaeqViewer inherits Rectangle {
         key-pressed(e) => {
             root.shift-held = e.modifiers.shift;
             root.ctrl-held = e.modifiers.control || e.modifiers.meta;
+            if e.modifiers.control && !e.modifiers.shift && (e.text == "d" || e.text == "D" || e.text == "ي") {
+                DocumentProperties.show();
+                return accept;
+            }
             if e.text == Key.F8 {
                 root.speech(e.modifiers.shift ? "stop" : "play");
                 return accept;
@@ -1885,6 +1891,12 @@ export component WathaeqViewer inherits Rectangle {
                     spacing: 4px;
                     alignment: end;
 
+                    IconButton {
+                        icon: AppIcons.info;
+                        text: root.rtl ? "خصائص المستند (Ctrl+D)" : "Document Properties (Ctrl+D)";
+                        enabled: root.pages > 0 && !root.password-required && !root.update-installing;
+                        clicked => { DocumentProperties.show(); }
+                    }
                     // Document protection: never a green check for unverified signatures. The
                     // tooltip says what was found; a press opens the details.
                     StateButton {
@@ -3020,6 +3032,7 @@ export component WathaeqViewer inherits Rectangle {
                         vertical-stretch: 1;
                         width: root.sidebar-w;
                         files: root.attachments;
+                        jump(page) => { root.travel(page, 0, false); }
                         enabled: !root.update-installing;
                     }
 
@@ -4474,6 +4487,13 @@ export component WathaeqViewer inherits Rectangle {
                 done => { keys.focus(); }
             }
 
+            if DocumentProperties.open && root.pages > 0: PropertySheet {
+                width: min(500px, parent.width - 24px);
+                height: min(620px, parent.height - 16px);
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                done => { keys.focus(); }
+            }
             if Protecting.open && root.pages > 0: ProtectPanel {
                 x: root.rtl ? 12px : parent.width - self.width - 12px;
                 y: 8px;

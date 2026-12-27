@@ -191,6 +191,37 @@ fn undo_redo_and_clear_go_through_whole_steps() {
 }
 
 #[test]
+fn bundled_signs_in_a_field_keep_their_value_and_unicode_map() {
+    let mut edit = open(&all_kinds());
+    let id = field(&edit.form().fields, "Full name").id;
+    let value = "OK ✓ محمد ﷺ الله ﷻ";
+    let bundled = Arc::from(wathaeq_core::ARABIC_FONT);
+    assert_eq!(
+        edit.fill_field(id, text(value), &bundled).unwrap(),
+        Ok(true)
+    );
+    let out = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let live = open(&out);
+    assert_eq!(field(&live.form().fields, "Full name").text, value);
+    let doc = live.live_document().unwrap();
+    let xref = doc.raw_pdf().xref();
+    assert!((1..200)
+        .filter_map(|n| {
+            xref.get::<hayro_syntax::object::Stream<'_>>(
+                hayro_syntax::object::ObjectIdentifier::new(n, 0),
+            )
+        })
+        .filter_map(|s| s
+            .decoded()
+            .ok()
+            .map(|d| String::from_utf8_lossy(&d).into_owned()))
+        .any(|map| map.contains("beginbfchar")
+            && ["<FDFA>", "<FDFB>", "<2713>"]
+                .iter()
+                .all(|code| map.contains(*code))));
+}
+
+#[test]
 fn filled_text_is_drawn_and_can_be_read_from_the_page() {
     let mut edit = open(&all_kinds());
     fill(&mut edit, "Full name", text("سلام")).unwrap();

@@ -4,7 +4,7 @@
 
 use super::PreparedText;
 use crate::error::{Error, Result};
-use crate::writer::PdfBuilder;
+use crate::writer::{PdfBuilder, PdfVal};
 use std::marker::PhantomData;
 
 /// Has no value.
@@ -60,7 +60,7 @@ impl TextFont {
         match self.0 {}
     }
 
-    pub(crate) fn resource(&self) -> (&str, u32) {
+    pub(crate) fn resources(&self) -> PdfVal {
         match self.0 {}
     }
 
@@ -68,11 +68,24 @@ impl TextFont {
         match self.0 {}
     }
 
-    pub(super) fn prepare(&mut self, _text: &str, _size: f32, _rtl: bool) -> Result<PreparedText> {
+    pub(super) fn prepare(
+        &mut self,
+        _builder: &mut PdfBuilder,
+        _text: &str,
+        _size: f32,
+        _rtl: bool,
+    ) -> Result<PreparedText> {
         match self.0 {}
     }
 
-    pub(crate) fn line(&mut self, _text: &str, _size: f64, _x: f64, _y: f64) -> Result<String> {
+    pub(crate) fn line(
+        &mut self,
+        _builder: &mut PdfBuilder,
+        _text: &str,
+        _size: f64,
+        _x: f64,
+        _y: f64,
+    ) -> Result<String> {
         match self.0 {}
     }
 
