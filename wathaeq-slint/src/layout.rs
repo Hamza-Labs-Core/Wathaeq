@@ -98,7 +98,8 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
         // The list places its rows by their old height once more, so go there again after that.
         let weak = win.as_weak();
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-            if let Some(win) = weak.upgrade() {
+            // A place restored since then (an update, a file opened again) wins over this page.
+            if let Some(win) = weak.upgrade().filter(|win| !win.get_restoring_place()) {
                 win.invoke_jump(page, 0.0);
             }
         });
