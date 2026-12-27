@@ -7,7 +7,8 @@ use super::{
     TextLayout, TextSegment,
 };
 use crate::error::{Error, Result};
-use crate::shaping::shape;
+use crate::shaping::{is_sign, shape_with_fallback, ARABIC_FONT};
+
 use crate::writer::{PdfBuilder, PdfVal};
 use harfrust::ShaperData;
 use skrifa::instance::{LocationRef, Size};
@@ -15,6 +16,8 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use unicode_bidi::Level;
+
+const SIGNS: &[u8] = include_bytes!("../../../wathaeq-slint/assets/fonts/WathaeqSigns.ttf");
 
 /// An embedded TrueType font that grows as lines are written with it.
 pub(crate) struct TextFont {
@@ -25,6 +28,7 @@ pub(crate) struct TextFont {
     mappings: Vec<(u16, String)>,
     /// Refuse a font with damaged outlines, also where the text needs no measuring.
     strict: bool,
+    fallback: Option<Box<TextFont>>,
 }
 
 fn is_rtl(ch: char) -> bool {
@@ -34,7 +38,7 @@ fn is_rtl(ch: char) -> bool {
 /// A line in thousandths of an em.
 struct Placed {
     /// Shape, what it stands for, and where it goes.
-    letters: Vec<(u16, String, f64, f64)>,
+    letters: Vec<(bool, u16, String, f64, f64)>,
     width: f64,
     vertical: [f64; 2],
 }
@@ -47,7 +51,18 @@ fn placed(font: &[u8], data: Option<&ShaperData>, text: &str, rtl: bool) -> Opti
     } else {
         Level::ltr()
     };
-    let (letters, wide) = shape(&face, data?, text, Some(base)).ok()?;
+    let signs = if text.contains(is_sign) && font == ARABIC_FONT {
+        let face = FontRef::new(SIGNS).ok()?;
+        let data = ShaperData::new(&face);
+        Some((face, data))
+    } else {
+        None
+    };
+    let (letters, wide) =
+        shape_with_fallback(&face, data?, text, Some(base), signs.as_ref()).ok()?;
+    let sign_metrics = signs
+        .as_ref()
+        .map(|(face, _)| face.glyph_metrics(Size::unscaled(), LocationRef::default()));
     let units = face
         .metrics(Size::unscaled(), LocationRef::default())
         .units_per_em;
@@ -58,11 +73,16 @@ fn placed(font: &[u8], data: Option<&ShaperData>, text: &str, rtl: bool) -> Opti
         .into_iter()
         .map(|l| {
             let (x, y) = (f64::from(l.x) * scale, f64::from(l.y) * scale);
+            let metrics = if l.fallback {
+                sign_metrics.as_ref().unwrap_or(&metrics)
+            } else {
+                &metrics
+            };
             if let Some(b) = metrics.bounds(GlyphId::from(l.glyph)) {
                 vertical[0] = vertical[0].min(y + f64::from(b.y_min) * scale);
                 vertical[1] = vertical[1].max(y + f64::from(b.y_max) * scale);
             }
-            (l.glyph, l.text, x, y)
+            (l.fallback, l.glyph, l.text, x, y)
         })
         .collect();
     Some(Placed {
@@ -164,6 +184,7 @@ impl TextFont {
             gids: vec![0], // CID zero is .notdef.
             mappings: Vec::new(),
             strict: false,
+            fallback: None,
         })
     }
 
@@ -177,9 +198,19 @@ impl TextFont {
         self.entry.raw_bytes == font
     }
 
-    /// Resource name and object of the font.
-    pub(crate) fn resource(&self) -> (&str, u32) {
-        (&self.entry.font_name, self.entry.type0_id)
+    /// All fonts referenced by the lines drawn so far.
+    pub(crate) fn resources(&self) -> PdfVal {
+        PdfVal::Dict(
+            std::iter::once(self)
+                .chain(self.fallback.as_deref())
+                .map(|font| {
+                    (
+                        font.entry.font_name.as_bytes().to_vec(),
+                        PdfVal::obj_ref(font.entry.type0_id),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Width of one line in ems. Fails when the font lacks a letter.
@@ -208,8 +239,14 @@ impl TextFont {
     }
 
     /// One line, ready to be drawn.
-    pub(super) fn prepare(&mut self, text: &str, size: f32, rtl: bool) -> Result<PreparedText> {
-        let fonts = vec![(self.entry.font_name.clone(), self.entry.type0_id)];
+    pub(super) fn prepare(
+        &mut self,
+        builder: &mut PdfBuilder,
+        text: &str,
+        size: f32,
+        rtl: bool,
+    ) -> Result<PreparedText> {
+        let mut fonts = vec![(self.entry.font_name.clone(), self.entry.type0_id)];
         let Some(line) = placed(&self.entry.raw_bytes, self.data.as_ref(), text, rtl) else {
             let shaped = self.entry.parsed.shape_and_reorder(text, rtl)?;
             let bounds = if self.strict || text.contains(is_arabic_transparent) {
@@ -233,10 +270,26 @@ impl TextFont {
 
         let mut segments: Vec<TextSegment> = Vec::new();
         let mut pen = 0.0;
-        for (glyph, text, x, y) in line.letters {
-            let cid = self.code(glyph, &text)?;
+        for (fallback, glyph, text, x, y) in line.letters {
+            let font = if fallback {
+                let second = match &mut self.fallback {
+                    Some(font) => font,
+                    slot => {
+                        let mut signs = Self::new(builder, SIGNS)?;
+                        signs.entry.font_name = format!("{}Signs", self.entry.font_name);
+                        slot.insert(Box::new(signs))
+                    }
+                };
+                if fonts.len() == 1 {
+                    fonts.push((second.entry.font_name.clone(), second.entry.type0_id));
+                }
+                second.as_mut()
+            } else {
+                &mut *self
+            };
+            let cid = font.code(glyph, &text)?;
             match segments.last_mut() {
-                Some(last) if last.y == y => {
+                Some(last) if last.y == y && last.font == font.entry.font_name => {
                     // Where the widths of the letters do not lead, say so.
                     let back = pen - x;
                     if back.abs() >= 0.5 {
@@ -245,13 +298,13 @@ impl TextFont {
                     last.token.push_str(&format!("{cid:04X}"));
                 }
                 _ => segments.push(TextSegment {
-                    font: self.entry.font_name.clone(),
+                    font: font.entry.font_name.clone(),
                     token: format!("[<{cid:04X}"),
                     x,
                     y,
                 }),
             }
-            pen = x + f64::from(self.entry.parsed.glyph_width_1000(glyph));
+            pen = x + f64::from(font.entry.parsed.glyph_width_1000(glyph));
         }
         for segment in &mut segments {
             segment.token.push_str(">]");
@@ -268,14 +321,24 @@ impl TextFont {
     }
 
     /// Text operators that draw one line with its baseline starting at `x`, `y`.
-    pub(crate) fn line(&mut self, text: &str, size: f64, x: f64, y: f64) -> Result<String> {
+    pub(crate) fn line(
+        &mut self,
+        builder: &mut PdfBuilder,
+        text: &str,
+        size: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<String> {
         Ok(self
-            .prepare(text, size as f32, false)?
+            .prepare(builder, text, size as f32, false)?
             .emit_bt_ops(size as f32, x, y))
     }
 
     /// Write the font once every line is known.
     pub(crate) fn finish(self, builder: &mut PdfBuilder) -> Result<()> {
+        if let Some(signs) = self.fallback {
+            signs.finish(builder)?;
+        }
         let map = builder.try_add_object(PdfVal::Stream {
             dict: Vec::new(),
             data: self.gids.iter().flat_map(|g| g.to_be_bytes()).collect(),
@@ -419,4 +482,27 @@ fn sfnt(tables: &BTreeMap<[u8; 4], &[u8]>) -> Vec<u8> {
     let adjust = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
     out[head_at + 8..head_at + 12].copy_from_slice(&adjust.to_be_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_mark_does_not_embed_the_two_arabic_outlines() {
+        let font = ParsedTtf::parse(SIGNS).unwrap();
+        let gid = font.cmap[&u32::from('✓')];
+        let small = subset(SIGNS, BTreeSet::from([gid])).unwrap();
+        let tables = ParsedTtf::tables(&small).unwrap();
+        let offsets: Vec<_> = tables[b"loca"]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_be_bytes(*word))
+            .collect();
+        for (&c, &glyph) in &font.cmap {
+            let i = usize::from(glyph);
+            assert_eq!(offsets[i + 1] > offsets[i], c == u32::from('✓'));
+        }
+    }
 }
