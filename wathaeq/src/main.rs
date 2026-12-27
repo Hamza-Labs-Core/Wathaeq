@@ -86,8 +86,6 @@ const USAGE: &str = "Usage:
   wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
-    "verify-cert",
-    "sign-cert",
     "rotate",
     "extract",
     "delete",
@@ -869,33 +867,64 @@ fn require_single_input<'a>(subcmd: &str, inputs: &'a [PathBuf]) -> Result<&'a P
     }
 }
 
-fn certificate_command(signing: bool, rest: Vec<String>) -> Result<String, String> {
+#[derive(Debug, PartialEq)]
+enum SignatureFailure {
+    Usage,
+    Input,
+    Verify,
+    Sign,
+    Save,
+}
+
+impl SignatureFailure {
+    fn message(&self, ar: bool) -> &'static str {
+        let language = usize::from(ar);
+        match self {
+            Self::Usage => USAGE,
+            Self::Input => ["Cannot read the input PDF.", "تعذرت قراءة ملف PDF."][language],
+            Self::Verify => [
+                "Cannot check the PDF. Check the revision history and CA bundle.",
+                "تعذر الفحص. تحقق من سجل النسخ وملف الشهادات الموثوقة.",
+            ][language],
+            Self::Sign => [
+                "Cannot sign. Check the PDF, certificate and matching PKCS#8 PEM file.",
+                "تعذر التوقيع. تحقق من المستند والشهادة وملف PKCS#8 PEM المطابق.",
+            ][language],
+            Self::Save => [
+                "Cannot save. Choose a new writable filename.",
+                "تعذر الحفظ. اختر اسمًا جديدًا في مجلد قابل للكتابة.",
+            ][language],
+        }
+    }
+}
+
+// Keep signing inputs and backend errors out of the generic CLI output path.
+fn certificate_command(signing: bool, rest: Vec<String>, ar: bool) -> Result<(), SignatureFailure> {
     use wathaeq_core::signature::certificate;
+    use SignatureFailure::*;
     let mut args = rest.into_iter();
-    let input = args.next().filter(|x| !x.starts_with('-')).ok_or(USAGE)?;
+    let input = args.next().filter(|x| !x.starts_with('-')).ok_or(Usage)?;
     let mut values = std::collections::BTreeMap::new();
-    let mut ar = false;
     let mut visible = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--lang=ar" => ar = true,
-            "--lang=en" => ar = false,
+            "--lang=ar" | "--lang=en" => {}
             "--visible" if signing => visible = true,
             "--ca" if !signing => {
                 if values
-                    .insert(flag, next_flag_val(&mut args, "--ca")?)
+                    .insert(flag, next_flag_val(&mut args, "--ca").map_err(|_| Usage)?)
                     .is_some()
                 {
-                    return Err(USAGE.into());
+                    return Err(Usage);
                 }
             }
             "--output" | "--cert" | "--key" | "--reason" | "--location" if signing => {
-                let value = next_flag_val(&mut args, &flag)?;
+                let value = next_flag_val(&mut args, &flag).map_err(|_| Usage)?;
                 if values.insert(flag, value).is_some() {
-                    return Err(USAGE.into());
+                    return Err(Usage);
                 }
             }
-            _ => return Err(USAGE.into()),
+            _ => return Err(Usage),
         }
     }
     let path = |f: &str| values.get(f).map(Path::new);
@@ -904,29 +933,27 @@ fn certificate_command(signing: bool, rest: Vec<String>) -> Result<String, Strin
             .iter()
             .any(|f| path(f).is_none())
     {
-        return Err(USAGE.into());
+        return Err(Usage);
     }
-    let pdf = read_bounded(Path::new(&input), Limits::standalone().max_input_bytes)
-        .map_err(|e| e.to_string())?;
+    let pdf =
+        read_bounded(Path::new(&input), Limits::standalone().max_input_bytes).map_err(|_| Input)?;
     if !signing {
-        return certificate::check(&pdf, path("--ca"), ar);
+        let report = certificate::check(&pdf, path("--ca"), ar).map_err(|_| Verify)?;
+        println!("{report}");
+        return Ok(());
     }
     let result = certificate::sign(
         pdf,
-        path("--cert").ok_or(USAGE)?,
-        path("--key").ok_or(USAGE)?,
+        path("--cert").ok_or(Usage)?,
+        path("--key").ok_or(Usage)?,
         values.get("--reason").map_or("", String::as_str),
         values.get("--location").map_or("", String::as_str),
         visible,
-    )?;
-    wathaeq_core::write_atomic_create_new(path("--output").ok_or(USAGE)?, &result)
-        .map_err(|e| e.to_string())?;
-    Ok(if ar {
-        "حُفظت نسخة موقعة"
-    } else {
-        "Signed copy saved"
-    }
-    .into())
+    )
+    .map_err(|_| Sign)?;
+    wathaeq_core::write_atomic_create_new(path("--output").ok_or(Usage)?, &result)
+        .map_err(|_| Save)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -938,18 +965,41 @@ fn certificate_cli_rejects_missing_or_ambiguous_options() {
         ("verify-cert", "x.pdf --key file"),
         ("sign-cert", "x.pdf --visible"),
     ] {
-        assert!(
-            run_subcommand(command, args.split_whitespace().map(String::from).collect())
-                .unwrap_err()
-                .contains("Usage")
+        assert_eq!(
+            certificate_command(
+                command == "sign-cert",
+                args.split_whitespace().map(String::from).collect(),
+                false
+            ),
+            Err(SignatureFailure::Usage)
         );
     }
 }
 
-fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
-    if matches!(subcmd, "sign-cert" | "verify-cert") {
-        return certificate_command(subcmd == "sign-cert", rest);
+#[test]
+fn signing_diagnostics_do_not_echo_arguments() {
+    let marker = format!("unavailable-{}", std::process::id());
+    let failure = certificate_command(
+        true,
+        vec![
+            marker.clone(),
+            "--cert".into(),
+            marker.clone(),
+            "--key".into(),
+            marker.clone(),
+            "--output".into(),
+            marker.clone(),
+        ],
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(failure, SignatureFailure::Input);
+    for ar in [false, true] {
+        assert!(!failure.message(ar).contains(&marker));
     }
+}
+
+fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     if !SUBCOMMANDS.contains(&subcmd) {
         return Err(format!("unknown subcommand\n{USAGE}"));
     }
@@ -2081,6 +2131,32 @@ fn export_sink(
 fn run() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first() {
+        if matches!(first.as_str(), "sign-cert" | "verify-cert") {
+            let signing = first == "sign-cert";
+            let ar = raw_args
+                .iter()
+                .rev()
+                .find(|arg| matches!(arg.as_str(), "--lang=ar" | "--lang=en"))
+                .is_some_and(|arg| arg == "--lang=ar");
+            return match certificate_command(signing, raw_args.into_iter().skip(1).collect(), ar) {
+                Ok(()) => {
+                    tracing::info!("PDF signature operation completed");
+                    if signing {
+                        if ar {
+                            println!("حُفظت نسخة موقعة");
+                        } else {
+                            println!("Signed copy saved");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(failure) => {
+                    tracing::warn!("PDF signature operation failed");
+                    eprintln!("{}", failure.message(ar));
+                    ExitCode::from(1)
+                }
+            };
+        }
         if SUBCOMMANDS.contains(&first.as_str()) {
             let subcmd = first.clone();
             let rest = raw_args.into_iter().skip(1).collect();
