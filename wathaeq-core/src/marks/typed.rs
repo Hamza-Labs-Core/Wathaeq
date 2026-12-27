@@ -227,12 +227,11 @@ impl Writer {
                 PAD
             };
             let y = high - PAD - size * (FOOT + STEP * i as f64);
-            content.push_str(&font.line(line, size, x, y)?);
+            content.push_str(&font.line(builder, line, size, x, y)?);
             content.push('\n');
         }
         content.push('Q');
-        let (name, object) = font.resource();
-        let fonts = PdfVal::Dict(vec![(name.as_bytes().to_vec(), PdfVal::obj_ref(object))]);
+        let fonts = font.resources();
         let (cos, sin) = direction(&quad);
         let ap = builder.try_add_object(PdfVal::Stream {
             dict: vec![

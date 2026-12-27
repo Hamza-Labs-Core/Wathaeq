@@ -42,13 +42,22 @@ SOFTWARE.
 
 
 ------------------------------------------------------------------------------
-Alexandria font
+Alexandria and Wathaeq Signs fonts
 ------------------------------------------------------------------------------
 
 The text of the app, and text that it writes into documents. Only the vertical
 measures of the font were changed. Used under the SIL Open Font License 1.1.
 
 Copyright 2022 The Alexandria Project Authors (https://github.com/Gue3bara/Alexandria)
+
+Wathaeq Signs contains the default outlines and advances for U+FDFA and
+U+FDFB from Noto Naskh Arabic (wathaeq-slint/tests/NotoNaskhArabic.ttf)
+and U+2713 from Noto Sans Symbols 2 Regular
+(https://github.com/google/fonts/tree/main/ofl/notosanssymbols2).
+The three glyphs were combined without hinting in a new static font.
+
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/symbols)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

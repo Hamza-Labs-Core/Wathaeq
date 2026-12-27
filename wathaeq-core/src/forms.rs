@@ -1380,12 +1380,23 @@ impl<'a> Fonts<'a> {
         }
     }
 
-    fn draw(&mut self, face: &Face, text: &str, size: f64, x: f64, y: f64) -> Result<Vec<u8>> {
+    fn draw(
+        &mut self,
+        builder: &mut PdfBuilder,
+        face: &Face,
+        text: &str,
+        size: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<Vec<u8>> {
         if text.trim().is_empty() {
             return Ok(Vec::new());
         }
         match face {
-            Face::Embedded => Ok(self.embedded()?.line(text, size, x, y)?.into_bytes()),
+            Face::Embedded => Ok(self
+                .embedded()?
+                .line(builder, text, size, x, y)?
+                .into_bytes()),
             Face::Simple(s) => {
                 let mut out = b"BT\n/".to_vec();
                 name_token(&mut out, &s.name);
@@ -1403,17 +1414,11 @@ impl<'a> Fonts<'a> {
     }
 
     fn resource(&mut self, face: &Face) -> Result<PdfVal> {
-        let (name, font) = match face {
-            Face::Simple(s) => (s.name.clone(), s.font.clone()),
-            Face::Embedded => {
-                let (name, id) = self.embedded()?.resource();
-                (name.as_bytes().to_vec(), PdfVal::obj_ref(id))
-            }
+        let fonts = match face {
+            Face::Simple(s) => PdfVal::Dict(vec![(s.name.clone(), s.font.clone())]),
+            Face::Embedded => self.embedded()?.resources(),
         };
-        Ok(PdfVal::Dict(vec![(
-            b"Font".to_vec(),
-            PdfVal::Dict(vec![(name, font)]),
-        )]))
+        Ok(PdfVal::Dict(vec![(b"Font".to_vec(), fonts)]))
     }
 
     /// Break a paragraph into lines no wider than `limit` ems.
@@ -1694,7 +1699,7 @@ fn text_appearance(
             let c = c.to_string();
             let wide = fonts.width(&face, &c)? * size;
             let x = cell * slot as f64 + (cell - wide) / 2.0;
-            body.extend(fonts.draw(&face, &c, size, x, f.h / 2.0 - size * 0.27)?);
+            body.extend(fonts.draw(builder, &face, &c, size, x, f.h / 2.0 - size * 0.27)?);
         }
     } else if field.flags & MULTILINE != 0 && field.kind == FieldKind::Text {
         let mut size = if style.size > 0.0 { style.size } else { 12.0 };
@@ -1709,7 +1714,7 @@ fn text_appearance(
                 break;
             }
             let wide = fonts.width(&face, line)? * size;
-            body.extend(fonts.draw(&face, line, size, start(wide), y)?);
+            body.extend(fonts.draw(builder, &face, line, size, start(wide), y)?);
             y -= size * step;
         }
     } else {
@@ -1721,6 +1726,7 @@ fn text_appearance(
             (ih / (step + 0.19)).min(iw / em.max(0.01)).max(4.0)
         };
         body.extend(fonts.draw(
+            builder,
             &face,
             &line,
             size,
@@ -1808,7 +1814,7 @@ fn list_appearance(
         };
         data.extend_from_slice(style.color.as_bytes());
         data.push(b'\n');
-        data.extend(fonts.draw(&face, shown, size, x, y + row / 2.0 - size * 0.27)?);
+        data.extend(fonts.draw(builder, &face, shown, size, x, y + row / 2.0 - size * 0.27)?);
     }
     data.extend_from_slice(b"Q\nEMC\n");
     let resources = fonts.resource(&face)?;

@@ -12,6 +12,10 @@ use unicode_bidi::{BidiInfo, Level};
 pub static ARABIC_FONT: &[u8] =
     include_bytes!("../../../wathaeq-slint/assets/fonts/Alexandria-UI.ttf");
 
+pub(crate) fn is_sign(c: char) -> bool {
+    matches!(c, 'ﷺ' | 'ﷻ' | '✓')
+}
+
 /// Stands for "part of the letter before": readers drop it.
 const NOTHING: &str = "\u{feff}";
 
@@ -19,6 +23,7 @@ const NOTHING: &str = "\u{feff}";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Letter {
     pub(crate) glyph: u16,
+    pub(crate) fallback: bool,
     /// What it stands for in the typed text.
     pub(crate) text: String,
     pub(crate) x: f32,
@@ -33,8 +38,22 @@ pub(crate) fn shape(
     text: &str,
     base: Option<Level>,
 ) -> Result<(Vec<Letter>, f32)> {
-    let shaper = data.shaper(font).build();
+    shape_with_fallback(font, data, text, base, None)
+}
+
+/// Split within each visual run so that neutral signs keep their resolved direction.
+/// Both bundled fonts use the same 1000 units per em.
+pub(crate) fn shape_with_fallback(
+    font: &FontRef<'_>,
+    data: &ShaperData,
+    text: &str,
+    base: Option<Level>,
+    fallback: Option<&(FontRef<'_>, ShaperData)>,
+) -> Result<(Vec<Letter>, f32)> {
+    let primary = data.shaper(font).build();
+    let symbols = fallback.map(|(face, data)| data.shaper(face).build());
     let mut letters = Vec::new();
+    let mut pieces = Vec::new();
     let mut at = 0.0;
     let bidi = BidiInfo::new(text, base);
     for paragraph in &bidi.paragraphs {
@@ -42,57 +61,83 @@ pub(crate) fn shape(
         for run in runs {
             let piece = &text[run.clone()];
             let rtl = levels[run.start].is_rtl();
-            let mut buffer = UnicodeBuffer::new();
-            buffer.push_str(piece);
-            buffer.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
-            buffer.set_direction(if rtl {
-                Direction::RightToLeft
-            } else {
-                Direction::LeftToRight
-            });
-            buffer.guess_segment_properties();
-            let shaped = shaper.shape(buffer, Default::default());
-            let mut placed: Vec<(usize, Letter)> = Vec::new();
-            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                let glyph = u16::try_from(info.glyph_id)
-                    .ok()
-                    .filter(|&g| g != 0)
-                    .ok_or_else(|| Error::InvalidPdf("the font lacks a letter".into()))?;
-                placed.push((
-                    info.cluster as usize,
-                    Letter {
-                        glyph,
-                        text: String::new(),
-                        x: at + pos.x_offset as f32,
-                        y: pos.y_offset as f32,
-                    },
-                ));
-                at += pos.x_advance as f32;
+            pieces.clear();
+            let mut start = 0;
+            let mut symbol = false;
+            if symbols.is_some() {
+                for (i, c) in piece.char_indices() {
+                    if is_sign(c) != symbol {
+                        if start < i {
+                            pieces.push((&piece[start..i], symbol));
+                        }
+                        start = i;
+                        symbol = !symbol;
+                    }
+                }
             }
-            // Give each shape its part of the typed text, in reading order.
+            pieces.push((&piece[start..], symbol));
             if rtl {
-                placed.reverse();
+                pieces.reverse();
             }
-            for i in 0..placed.len() {
-                let start = placed[i].0;
-                placed[i].1.text = if i > 0 && placed[i - 1].0 == start {
-                    NOTHING.into()
+            for &(piece, fallback) in &pieces {
+                let shaper = if fallback {
+                    symbols.as_ref().unwrap_or(&primary)
                 } else {
-                    let end = placed[i..]
-                        .iter()
-                        .map(|p| p.0)
-                        .find(|&next| next > start)
-                        .unwrap_or(piece.len());
-                    piece.get(start..end).unwrap_or(NOTHING).into()
+                    &primary
                 };
-            }
-            // From left to right, with marks still after their letter.
-            if rtl {
-                reverse_rtl_clusters(&mut placed, |(_, l)| {
-                    l.text == NOTHING || l.text.starts_with(is_mark)
+                let mut buffer = UnicodeBuffer::new();
+                buffer.push_str(piece);
+                buffer.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
+                buffer.set_direction(if rtl {
+                    Direction::RightToLeft
+                } else {
+                    Direction::LeftToRight
                 });
+                buffer.guess_segment_properties();
+                let shaped = shaper.shape(buffer, Default::default());
+                let mut placed: Vec<(usize, Letter)> = Vec::new();
+                for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                    let glyph = u16::try_from(info.glyph_id)
+                        .ok()
+                        .filter(|&g| g != 0)
+                        .ok_or_else(|| Error::InvalidPdf("the font lacks a letter".into()))?;
+                    placed.push((
+                        info.cluster as usize,
+                        Letter {
+                            glyph,
+                            fallback,
+                            text: String::new(),
+                            x: at + pos.x_offset as f32,
+                            y: pos.y_offset as f32,
+                        },
+                    ));
+                    at += pos.x_advance as f32;
+                }
+                // Give each shape its part of the typed text, in reading order.
+                if rtl {
+                    placed.reverse();
+                }
+                for i in 0..placed.len() {
+                    let start = placed[i].0;
+                    placed[i].1.text = if i > 0 && placed[i - 1].0 == start {
+                        NOTHING.into()
+                    } else {
+                        let end = placed[i..]
+                            .iter()
+                            .map(|p| p.0)
+                            .find(|&next| next > start)
+                            .unwrap_or(piece.len());
+                        piece.get(start..end).unwrap_or(NOTHING).into()
+                    };
+                }
+                // From left to right, with marks still after their letter.
+                if rtl {
+                    reverse_rtl_clusters(&mut placed, |(_, l)| {
+                        l.text == NOTHING || l.text.starts_with(is_mark)
+                    });
+                }
+                letters.extend(placed.into_iter().map(|(_, l)| l));
             }
-            letters.extend(placed.into_iter().map(|(_, l)| l));
         }
     }
     Ok((letters, at))

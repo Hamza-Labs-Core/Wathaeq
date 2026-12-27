@@ -105,6 +105,18 @@ fn an_arabic_watermark_is_found_after_saving() {
 }
 
 #[test]
+fn mixed_watermark_uses_two_searchable_fonts() {
+    let saved = marked("Approved ✓ محمد ﷺ الله ﷻ", 0.0, None, SaveMode::Incremental);
+    assert_eq!(
+        saved.windows(11).filter(|w| *w == b"/FontFile2 ").count(),
+        2
+    );
+    for word in ["Approved", "محمد", "ﷺ", "ﷻ", "✓"] {
+        assert_eq!(found(&saved, word), 1, "{word}");
+    }
+}
+
+#[test]
 fn text_is_copied_in_reading_order() {
     let doc = Document::open(
         marked("سري للغاية", 0.0, None, SaveMode::Compact),
@@ -163,6 +175,27 @@ fn headers_and_footers_use_the_same_font_once() {
         saved.windows(11).filter(|w| *w == b"/FontFile2 ").count(),
         1
     );
+}
+
+#[test]
+fn headers_and_footers_share_one_sign_subset() {
+    let mut session = blank();
+    session
+        .add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+            header_right: "محمد ﷺ".into(),
+            footer_center: "الله ﷻ".into(),
+            footer_left: "Report ✓".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    let saved = session.save_bytes(SaveMode::Incremental).unwrap();
+    assert_eq!(
+        saved.windows(11).filter(|w| *w == b"/FontFile2 ").count(),
+        2
+    );
+    for sign in ["ﷺ", "ﷻ", "✓"] {
+        assert_eq!(found(&saved, sign), 1);
+    }
 }
 
 #[test]
