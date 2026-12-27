@@ -24,6 +24,10 @@ fn render(
     stop: &AtomicBool,
 ) -> Option<Rendered> {
     const SCALE: f32 = 300.0 / 72.0;
+    let export = doc
+        .layer_snapshot(wathaeq_core::LayerIntent::Export, &[])
+        .ok()?;
+    let doc = export.as_ref().unwrap_or(doc);
     let [l, t, r, b] = frame;
     if !frame.iter().all(|v| (0.0..=1.0).contains(v)) || l >= r || t >= b {
         return None;

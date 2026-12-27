@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MPL-2.0
+import { ComboBox } from "std-widgets.slint";
+import { Tokens, IconButton, IconLabelButton, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Across, TickLine } from "across.slint";
+import { KeptEdit } from "typing.slint";
+
+// Tool coordinates are relative to the displayed page, never the window.
+export global PageTools {
+    // 0 off, 1 zoom box, 2 magnifier, 3 distance, 4 perimeter, 5 area
+    in-out property <int> mode;
+    out property <length> bar-height: self.mode >= 3 ? 78px : 42px;
+    in-out property <int> page: -1;
+    in-out property <float> pos-x;
+    in-out property <float> pos-y;
+    in-out property <float> box-w;
+    in-out property <float> box-h;
+    in-out property <int> units;
+    in-out property <string> ratio-text: "1:1";
+    in-out property <bool> rulers: true;
+    in-out property <bool> grid;
+    in-out property <bool> guides;
+    in-out property <float> guide-x;
+    in-out property <float> guide-y;
+    in property <int> count;
+    in property <string> result;
+    in property <string> trail;
+    in-out property <float> zoom: 1;
+    pure callback number(float, bool) -> string;
+    pure callback conversion(int, int, string) -> float;
+    pure callback interval(float, float) -> float;
+    callback report(int, int, float);
+    // Clear, add, finish, undo vertex, preview.
+    callback point(int);
+    out property <float> factor: self.mode >= 3 ? self.conversion(self.page, self.units, self.ratio-text) : 1;
+    out property <float> step: self.interval(max(0.000000001, self.factor), self.zoom);
+    out property <bool> valid: self.factor > 0;
+    out property <string> description: self.name(self.mode) + " " + self.position(self.pos-x, self.pos-y)
+        + (self.mode == 1 ? (Tokens.rtl ? " الحجم " : " size ") + self.position(self.box-w, self.box-h) : " " + self.result)
+        + (self.mode >= 3 && self.guides ? (Tokens.rtl ? " الأدلة " : " guides ") + self.position(self.guide-x, self.guide-y) : "");
+    public function reset() {
+        self.mode = 0;
+        self.page = -1;
+        self.point(0);
+    }
+    public function begin(which: int, page: int, x: float, y: float, w: float, h: float) {
+        self.point(0);
+        self.page = page;
+        self.mode = which;
+        self.box-w = min(w, 180 / self.zoom);
+        self.box-h = min(h, 120 / self.zoom);
+        self.pos-x = which == 1 ? clamp(x - self.box-w / 2, 0, w - self.box-w) : clamp(x, 0, w);
+        self.pos-y = which == 1 ? clamp(y - self.box-h / 2, 0, h - self.box-h) : clamp(y, 0, h);
+        self.guide-x = clamp(x, 0, w);
+        self.guide-y = clamp(y, 0, h);
+        self.report(which, page, self.zoom);
+    }
+    public pure function snap(value: float) -> float {
+        let pitch = max(0.001, self.step / 4);
+        return self.mode >= 3 && self.grid && self.valid ? round(value / pitch) * pitch : value;
+    }
+    public function aim(x: float, y: float, w: float, h: float) {
+        self.pos-x = clamp(self.snap(x), 0, w);
+        self.pos-y = clamp(self.snap(y), 0, h);
+        if self.mode >= 3 && self.count > 0 { self.point(4); }
+    }
+    public function move-by(dx: float, dy: float, shift: bool, ctrl: bool, w: float, h: float) {
+        let by = (shift && self.mode != 1 ? 1 : 8) / self.zoom;
+        let step = self.mode >= 3 && self.grid && self.valid ? self.step / 4 : by;
+        if self.mode == 1 {
+            if shift {
+                self.box-w = clamp(self.box-w + dx * by, min(w, 4 / self.zoom), w - self.pos-x);
+                self.box-h = clamp(self.box-h + dy * by, min(h, 4 / self.zoom), h - self.pos-y);
+            } else {
+                self.pos-x = clamp(self.pos-x + dx * by, 0, w - self.box-w);
+                self.pos-y = clamp(self.pos-y + dy * by, 0, h - self.box-h);
+            }
+        } else if self.mode >= 3 && ctrl && self.guides {
+            self.guide-x = clamp(self.snap(self.guide-x + dx * step), 0, w);
+            self.guide-y = clamp(self.snap(self.guide-y + dy * step), 0, h);
+        } else {
+            self.aim(self.pos-x + dx * step, self.pos-y + dy * step, w, h);
+        }
+    }
+    public pure function name(which: int) -> string {
+        return which == 1 ? (Tokens.rtl ? "تكبير منطقة" : "Zoom to area")
+            : which == 2 ? (Tokens.rtl ? "عدسة مكبرة" : "Magnifier")
+            : which == 3 ? (Tokens.rtl ? "المسافة" : "Distance")
+            : which == 4 ? (Tokens.rtl ? "المحيط" : "Perimeter")
+            : (Tokens.rtl ? "المساحة" : "Area");
+    }
+    public pure function position(x: float, y: float) -> string {
+        return "X " + self.number(x * self.factor, Tokens.rtl) + "   Y " + self.number(y * self.factor, Tokens.rtl);
+    }
+}
+
+export component PageToolBar inherits Rectangle {
+    callback done();
+    callback resume();
+    callback fit();
+    height: PageTools.bar-height;
+    background: Tokens.base;
+    accessible-role: groupbox;
+    accessible-label: PageTools.name(PageTools.mode);
+    private property <bool> measuring: PageTools.mode >= 3;
+    private property <string> hint: PageTools.mode == 1
+        ? (Tokens.rtl ? "اسحب أو استخدم الأسهم للتحريك وShift مع الأسهم لتغيير الحجم." : "Drag or use arrows to move and Shift + arrows to resize.")
+        : PageTools.mode == 2 ? (Tokens.rtl ? "حرّك العدسة بالمؤشر أو الأسهم." : "Move the lens with the pointer or arrow keys.")
+        : !PageTools.valid ? (Tokens.rtl ? "أدخل مقياسًا موجبًا مثل ١:١٠٠." : "Enter a positive scale such as 1:100.")
+        : (Tokens.rtl ? "انقر أو اضغط مسافة لإضافة نقطة. اضغط Enter للإنهاء." : "Click or press Space to add a point. Enter finishes.");
+    VerticalLayout {
+        padding: 6px;
+        spacing: 5px;
+        Across {
+            spacing: 8px;
+            if root.measuring: ComboBox {
+                width: 136px;
+                accessible-label: Tokens.rtl ? "نوع القياس" : "Measurement type";
+                model: [PageTools.name(3), PageTools.name(4), PageTools.name(5)];
+                current-index: PageTools.mode - 3;
+                selected(value) => {
+                    PageTools.mode = self.current-index + 3;
+                    PageTools.point(0);
+                    root.resume();
+                }
+            }
+            if root.measuring: Text {
+                text: Tokens.rtl ? "المقياس" : "Scale";
+                color: Tokens.ink;
+                vertical-alignment: center;
+            }
+            if root.measuring: KeptEdit {
+                width: 95px;
+                place: 98;
+                text <=> PageTools.ratio-text;
+                accessible-label: Tokens.rtl ? "المقياس من الورق إلى الواقع" : "Scale from paper to real size";
+                accepted(value) => { root.resume(); }
+                edited(value) => { if PageTools.count > 0 { PageTools.point(4); } }
+            }
+            if root.measuring: ComboBox {
+                width: 92px;
+                accessible-label: Tokens.rtl ? "وحدة القياس" : "Measurement unit";
+                model: Tokens.rtl ? ["مم", "سم", "م", "بوصة", "قدم", "نقطة"] : ["mm", "cm", "m", "in", "ft", "pt"];
+                current-index <=> PageTools.units;
+                selected(value) => { if PageTools.count > 0 { PageTools.point(4); } root.resume(); }
+            }
+            if root.measuring: TickLine {
+                text: Tokens.rtl ? "المساطر" : "Rulers";
+                checked <=> PageTools.rulers;
+            }
+            if root.measuring: TickLine {
+                text: Tokens.rtl ? "الأدلة" : "Guides";
+                checked <=> PageTools.guides;
+            }
+            if root.measuring: TickLine {
+                text: Tokens.rtl ? "محاذاة للشبكة" : "Snap to grid";
+                checked <=> PageTools.grid;
+            }
+            if root.measuring: Rectangle { horizontal-stretch: 1; }
+            if !root.measuring: Text {
+                text: PageTools.name(PageTools.mode) + "   " + root.hint;
+                color: Tokens.ink;
+                horizontal-stretch: 1;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-label: self.text;
+            }
+            if PageTools.mode == 1: IconLabelButton {
+                icon: AppIcons.zoom-in;
+                label: Tokens.rtl ? "تكبير" : "Zoom";
+                clicked => { root.fit(); }
+            }
+            IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "إغلاق أداة الصفحة" : "Close page tool";
+                clicked => { root.done(); }
+            }
+        }
+        if root.measuring: Across {
+            spacing: 12px;
+            Text {
+                text: root.hint;
+                color: PageTools.valid ? Tokens.ink : Tokens.warn-ink;
+                horizontal-stretch: 1;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-label: self.text;
+            }
+            Text {
+                text: PageTools.result;
+                color: Tokens.accent-ink;
+                font-weight: 600;
+                vertical-alignment: center;
+                accessible-label: self.text;
+            }
+            IconButton {
+                text: Tokens.rtl ? "إزالة آخر نقطة" : "Remove last point";
+                icon: EditIcons.undo;
+                enabled: PageTools.count > 0;
+                clicked => { PageTools.point(3); root.resume(); }
+            }
+            IconLabelButton {
+                icon: AppIcons.check;
+                label: Tokens.rtl ? "إنهاء القياس" : "Finish measurement";
+                enabled: PageTools.valid && PageTools.count >= (PageTools.mode == 5 ? 3 : 2);
+                clicked => { PageTools.point(2); root.resume(); }
+            }
+        }
+    }
+}
+
+// This layer is created only while a tool is active. It receives page-local pointer
+// events before forms and annotation handles, without capturing the wheel.
+export component PageToolLayer inherits Rectangle {
+    in property <int> page;
+    in property <float> scale;
+    in property <image> sheet;
+    in property <bool> inverted;
+    callback focus-page();
+    callback fit();
+    private property <float> wide: self.width / 1px / self.scale;
+    private property <float> tall: self.height / 1px / self.scale;
+    private property <bool> active: PageTools.page == self.page;
+    private property <bool> measuring: self.active && PageTools.mode >= 3;
+    private property <length> px: PageTools.pos-x * self.scale * 1px;
+    private property <length> py: PageTools.pos-y * self.scale * 1px;
+    private property <length> tick: max(16px, PageTools.step * self.scale * 1px);
+    private property <length> pitch: self.tick / 4;
+    private property <color> ink: self.inverted ? #7ae9ff : #00609e;
+    accessible-role: groupbox;
+    accessible-label: PageTools.name(PageTools.mode);
+    accessible-description: PageTools.description;
+    if root.measuring && PageTools.grid && PageTools.valid: Rectangle {
+        for i in min(1024, floor(root.width / root.pitch) + 1): Rectangle {
+            x: i * root.pitch; width: 1px; background: root.ink.with-alpha(0.21);
+        }
+        for i in min(1024, floor(root.height / root.pitch) + 1): Rectangle {
+            y: i * root.pitch; height: 1px; background: root.ink.with-alpha(0.21);
+        }
+    }
+    if root.measuring && PageTools.rulers && PageTools.valid: Rectangle {
+        Rectangle { height: 18px; y: 0px; background: Tokens.base.with-alpha(0.94); }
+        Rectangle { width: 36px; x: 0px; background: Tokens.base.with-alpha(0.94); }
+        for i in min(512, floor(root.width / root.tick)): Rectangle {
+            x: (i + 1) * root.tick; y: 0px; height: 18px; width: 1px;
+            background: Tokens.ink;
+            Text {
+                x: 3px; y: 1px; font-size: 11px; color: Tokens.ink;
+                text: PageTools.number((i + 1) * PageTools.step * PageTools.factor, Tokens.rtl);
+            }
+        }
+        for i in min(512, floor(root.height / root.tick)): Rectangle {
+            x: 0px; y: (i + 1) * root.tick; height: 1px; width: 36px;
+            background: Tokens.ink;
+            Text {
+                x: 2px; y: 2px; font-size: 11px; color: Tokens.ink;
+                text: PageTools.number((i + 1) * PageTools.step * PageTools.factor, Tokens.rtl);
+            }
+        }
+    }
+    if root.measuring && PageTools.guides: Rectangle {
+        accessible-role: groupbox;
+        accessible-label: (Tokens.rtl ? "أدلة، Ctrl مع الأسهم " : "Guides, Ctrl + arrows ")
+            + PageTools.position(PageTools.guide-x, PageTools.guide-y);
+        Rectangle { x: PageTools.guide-x * root.scale * 1px; width: 2px; background: #df538e; }
+        Rectangle { y: PageTools.guide-y * root.scale * 1px; height: 2px; background: #df538e; }
+    }
+    if root.measuring && PageTools.trail != "": Path {
+        viewbox-width: root.wide;
+        viewbox-height: root.tall;
+        commands: PageTools.trail;
+        stroke: root.ink;
+        stroke-width: 2px;
+        fill: PageTools.mode == 5 ? root.ink.with-alpha(0.12) : transparent;
+    }
+    if root.measuring: Rectangle {
+        x: root.px - 6px; y: root.py - 6px; width: 12px; height: 12px;
+        border-radius: 6px; border-width: 2px; border-color: root.ink;
+        background: Tokens.base.with-alpha(0.65);
+    }
+    if root.active && PageTools.mode == 1: Rectangle {
+        x: root.px; y: root.py;
+        width: PageTools.box-w * root.scale * 1px;
+        height: PageTools.box-h * root.scale * 1px;
+        border-color: root.ink; border-width: 2px;
+        background: root.ink.with-alpha(0.14);
+    }
+    // One colour-managed, higher-resolution sheet supplies both the page and the lens.
+    if root.active && PageTools.mode == 2: Rectangle {
+        width: min(212px, root.width); height: min(154px, root.height);
+        x: clamp(root.px - self.width / 2, 0px, root.width - self.width);
+        y: clamp(root.py - self.height / 2, 0px, root.height - self.height);
+        clip: true;
+        border-radius: 14px;
+        background: root.inverted ? #1c1e1d : #ffffff;
+        accessible-role: image;
+        accessible-label: Tokens.rtl ? "تكبير مرتين" : "Two times magnification";
+        Image {
+            source: root.sheet;
+            width: root.width * 2; height: root.height * 2;
+            x: clamp(parent.width / 2 - root.px * 2, parent.width - self.width, 0px);
+            y: clamp(parent.height / 2 - root.py * 2, parent.height - self.height, 0px);
+            image-fit: fill;
+        }
+        Rectangle { border-color: Tokens.focus; border-radius: 14px; border-width: 3px; }
+    }
+    input := TouchArea {
+        private property <float> ax;
+        private property <float> ay;
+        private property <int> guide;
+        private property <float> mx: clamp(self.mouse-x / 1px / root.scale, 0, root.wide);
+        private property <float> my: clamp(self.mouse-y / 1px / root.scale, 0, root.tall);
+        mouse-cursor: crosshair;
+        function update-point() {
+            if self.guide == 1 { PageTools.guide-x = clamp(PageTools.snap(self.mx), 0, root.wide); }
+            else if self.guide == 2 { PageTools.guide-y = clamp(PageTools.snap(self.my), 0, root.tall); }
+            else if PageTools.mode == 1 {
+                PageTools.pos-x = min(self.mx, self.ax);
+                PageTools.pos-y = min(self.my, self.ay);
+                PageTools.box-w = abs(self.mx - self.ax);
+                PageTools.box-h = abs(self.my - self.ay);
+            } else { PageTools.aim(self.mx, self.my, root.wide, root.tall); }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.focus-page();
+                if !root.active { PageTools.begin(PageTools.mode, root.page, self.mx, self.my, root.wide, root.tall); }
+                self.ax = self.mx;
+                self.ay = self.my;
+                self.guide = !root.measuring || !PageTools.guides ? 0
+                    : abs(self.mx - PageTools.guide-x) * root.scale <= 5 ? 1
+                    : abs(self.my - PageTools.guide-y) * root.scale <= 5 ? 2 : 0;
+                self.update-point();
+                if PageTools.mode == 3 && PageTools.valid && self.guide == 0 && PageTools.count == 0 { PageTools.point(1); }
+            } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                self.update-point();
+                if self.guide > 0 { self.guide = 0; return; }
+                if PageTools.mode == 1 {
+                    if min(PageTools.box-w, PageTools.box-h) * root.scale >= 4 { root.fit(); }
+                    else { PageTools.begin(1, root.page, self.mx, self.my, root.wide, root.tall); }
+                } else if root.measuring && PageTools.valid { PageTools.point(1); }
+            } else if e.kind == PointerEventKind.move {
+                // TouchArea.moved only runs during a grab. The lens and measurement
+                // preview also follow the pointer before a button goes down.
+                if PageTools.mode == 2 && !root.active { PageTools.page = root.page; }
+                if root.active && (self.pressed || PageTools.mode == 2 || root.measuring) {
+                    self.update-point();
+                }
+            } else if e.kind == PointerEventKind.cancel { self.guide = 0; }
+        }
+    }
+}

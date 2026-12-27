@@ -11,6 +11,28 @@ The text can go over several pages, up to 100 at once. **Undo** then takes all o
 
 With no text selected, the tool stays on: drag over text to mark it, or drag over a picture or a scan to mark an area. The pages scroll with the mouse wheel and at the edges while you drag, and an area stays on its page. Press <kbd>Esc</kbd> to put the tool away.
 
+## Proofread text
+
+Open **Comments** or press <kbd>Ctrl+K</kbd> and search for the tool by name. These marks suggest edits. The original words stay on the page.
+
+- Choose **Insert text** and click between words. Type the proposed addition in the side panel. If you select text first, the caret goes at the start of the selection.
+- Select the words and choose **Replace text**. Type the replacement in the side panel. The strike and the insertion caret form one comment. Deleting the comment removes both.
+- Choose **Wavy underline** and drag over the words to flag them. You can also select the words first.
+
+With the page focused, hold <kbd>Shift</kbd> and press <kbd>Right</kbd> to extend the selection one character at a time in English, or <kbd>Left</kbd> in the Arabic interface. Use the opposite arrow to shorten it. Start at a click or at the beginning of the page. You can also mark the current search result. Use **Undo** and **Redo** to reverse or restore a change.
+
+## Measure on a page
+
+Open **Page layout** and choose **Measure on a page**, or run it with <kbd>Ctrl+K</kbd>. Enter the paper-to-real scale and choose mm, cm, m, in, ft or pt. For a plan at 1:100, a centimetre on paper represents a metre. Check a known length before measuring a resized scan.
+
+- For **Distance**, drag between the endpoints or click each end.
+- For **Perimeter**, click each corner in order. Click the starting point again to include the closing side. Choose **Finish measurement**.
+- For **Area**, mark at least three corners and choose **Finish measurement**. The shape closes automatically and the result uses square units.
+
+Use **Rulers** to show or hide the page scales. Turn on **Guides** and drag either line, or hold <kbd>Ctrl</kbd> and use the arrow keys. **Snap to grid** aligns new points to the visible grid. These aids stay out of the saved PDF.
+
+Press <kbd>Enter</kbd> in the scale field to return to the page. Move with the arrows, hold <kbd>Shift</kbd> for fine steps and press <kbd>Space</kbd> at each point. <kbd>Backspace</kbd> removes the last point. The second point finishes a distance. Press <kbd>Enter</kbd> to finish a path or area and <kbd>Esc</kbd> to leave the tool. Save the PDF to keep the dimensions, their units and their individual scales.
+
 ## Add a note
 
 1. Click **Note**, then click the page where the note belongs. <kbd>Ctrl+Shift+M</kbd> adds one to the page you are reading.
@@ -98,7 +120,7 @@ The editor lists simple, separate text runs and individual picture references. I
 Open **Comments** and use <kbd>Tab</kbd> to reach **Find text or author**. Use @ before a name to search authors only, or enter part of a comment, then choose a kind. Use the arrow keys and <kbd>Enter</kbd> to sort by page, author, kind or newest first. Clear the search and choose **All kinds** to restore the list.
 
 - **Save summary** writes the visible list in its current order to an HTML file. Open it in a browser to print it. Check names and text before sharing.
-- **Export comments** saves visible top-level notes, highlights, underlines and strikethroughs. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Replies, review decisions, text boxes, signatures and drawings are not transferred. Use the summary to read replies.
+- **Export comments** saves visible top-level notes, highlights, straight and wavy underlines and strikethroughs. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Replies, review decisions, text boxes, signatures, drawings, measurements and insertion or replacement groups are not transferred. Use the summary to read replies.
 - Open another copy with the same page order and choose **Import comments**. Clear filters to review the result. Matching comments are skipped. Undo reverses the batch. Save the PDF to keep the changes.
 
 The list shows up to 5,000 comments. Import accepts files up to 16 MiB.

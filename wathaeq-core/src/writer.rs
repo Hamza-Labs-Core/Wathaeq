@@ -2323,6 +2323,16 @@ pub(crate) fn write_val(out: &mut Vec<u8>, val: &PdfVal, reals: RealFormat) {
             out.push(b']');
         }
         PdfVal::Dict(entries) => {
+            // Compact rounding can turn a metres-per-point conversion into zero.
+            // Preserve the original precision even when an indirect format is copied.
+            let reals = if matches!(reals, RealFormat::Compact)
+                && entries.iter().any(|(key, value)| {
+                    key == b"Type" && matches!(value, PdfVal::Name(name) if name == b"NumberFormat")
+                }) {
+                RealFormat::Exact
+            } else {
+                reals
+            };
             write_dict_start(out, entries, None, reals);
             out.extend_from_slice(b" >>");
         }

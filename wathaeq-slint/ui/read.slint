@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // The text of the pages in view, for screen readers, and their links.
-import { Tokens } from "@maktab-kit/kit.slint";
+import { ListView, Button } from "std-widgets.slint";
+import { Across } from "across.slint";
+import { Tokens, IconButton, AppIcons, NavIcons } from "@maktab-kit/kit.slint";
 
 // One line of a page, in page points of the turned page.
 export struct ReadLine {
@@ -20,7 +22,12 @@ export struct ReadLink {
     h: float,
 }
 
+export struct ReadParagraph { text: string, rtl: bool, longest: int, language: string }
+
 export global ReadAloud {
+    in-out property <bool> reflow;
+    in-out property <int> print-size: 22;
+    pure callback paragraphs(page: int, rtl: bool, version: int) -> [ReadParagraph];
     // Counts up whenever the name or the lines of a page can have changed.
     in-out property <int> version;
     // What a page is called: its number, and whether its text can be read.
@@ -184,5 +191,102 @@ export component LinkKeys inherits Rectangle {
         next => { one.take(); }
         // Back from here would come to the first one.
         leave-back => { one.take(); }
+    }
+}
+
+// Keep one page in view. A ListView lays out only paragraphs near the viewport.
+export component ColumnReader inherits Rectangle {
+    in property <int> page;
+    in property <int> count;
+    callback turn(int);
+    callback leave();
+    background: Tokens.surface;
+    changed page => { words.content-y = 0px; }
+    accessible-role: groupbox;
+    accessible-label: (Tokens.rtl ? "قراءة في عمود واحد، الصفحة " : "Read in one column, page ") + root.page;
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.leave(); return accept; }
+            if e.text == Key.PageDown || e.text == Key.PageUp {
+                root.turn(e.text == Key.PageDown ? 1 : -1);
+                return accept;
+            }
+            if e.text == Key.DownArrow || e.text == Key.UpArrow {
+                words.content-y = clamp(words.content-y + (e.text == Key.DownArrow ? -1 : 1) * ReadAloud.print-size * 2px,
+                    min(0px, words.height - words.content-height), 0px);
+                return accept;
+            }
+            if e.text == "+" || e.text == "=" { ReadAloud.print-size = min(64, ReadAloud.print-size + 2); return accept; }
+            if e.text == "-" { ReadAloud.print-size = max(12, ReadAloud.print-size - 2); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 8px;
+            spacing: 8px;
+            Across {
+                height: 36px;
+                spacing: 4px;
+                IconButton {
+                    icon: NavIcons.previous;
+                    text: Tokens.rtl ? "الصفحة السابقة" : "Previous page";
+                    enabled: root.page > 1;
+                    clicked => { root.turn(-1); }
+                }
+                IconButton {
+                    icon: NavIcons.next;
+                    text: Tokens.rtl ? "الصفحة التالية" : "Next page";
+                    enabled: root.page < root.count;
+                    clicked => { root.turn(1); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    width: 36px;
+                    text: "−";
+                    accessible-label: Tokens.rtl ? "تصغير الخط" : "Decrease text size";
+                    enabled: ReadAloud.print-size > 12;
+                    clicked => { ReadAloud.print-size -= 2; }
+                }
+                Text {
+                    color: Tokens.ink;
+                    vertical-alignment: center;
+                    text: ReadAloud.print-size + " px";
+                    accessible-label: (Tokens.rtl ? "حجم الخط " : "Text size ") + self.text;
+                }
+                Button {
+                    width: 36px;
+                    text: "+";
+                    accessible-label: Tokens.rtl ? "تكبير الخط" : "Increase text size";
+                    enabled: ReadAloud.print-size < 64;
+                    clicked => { ReadAloud.print-size += 2; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: Tokens.rtl ? "العودة إلى تخطيط الصفحة" : "Return to page layout";
+                    clicked => { root.leave(); }
+                }
+            }
+            words := ListView {
+                vertical-stretch: 1;
+                for para[i] in ReadAloud.paragraphs(root.page - 1, Tokens.rtl, ReadAloud.version): Rectangle {
+                    width: max(1px, words.width - 24px);
+                    height: body.preferred-height + ReadAloud.print-size * 0.75px;
+                    body := Text {
+                        width: max(1px, parent.width - 16px);
+                        x: 8px;
+                        text: para.text;
+                        font-size: ReadAloud.print-size * 1px;
+                        color: Tokens.ink;
+                        horizontal-alignment: para.rtl ? right : left;
+                        wrap: para.longest * self.font-size * 0.65 > self.width ? char-wrap : word-wrap;
+                        accessible-role: text;
+                        accessible-label: para.text;
+                        accessible-id: "wathaeq-line-" + para.language + "-" + (root.page - 1) + "-" + i;
+                    }
+                }
+            }
+        }
     }
 }

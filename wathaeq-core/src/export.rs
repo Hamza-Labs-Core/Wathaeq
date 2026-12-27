@@ -67,6 +67,8 @@ pub fn export_text_to_writer<W: Write>(
         }
     };
 
+    let export = doc.layer_snapshot(crate::LayerIntent::Export, &[])?;
+    let doc = export.as_ref().unwrap_or(doc);
     let map_io = |e: std::io::Error| Error::InvalidPdf(format!("text export write failed: {e}"));
 
     match format {

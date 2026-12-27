@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+import { ComboBox, SpinBox, ScrollView, Button } from "std-widgets.slint";
+import { Tokens, IconButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Across, TickLine } from "across.slint";
+
+export struct PaperRequest {
+    preset: int, wide: int, tall: int,
+    left: int, top: int, right: int, bottom: int,
+    scale: bool, center: bool, all: bool,
+}
+
+export global PaperResize {
+    in-out property <bool> open;
+    in-out property <string> problem;
+    callback apply(PaperRequest);
+}
+
+component Caption inherits Text {
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: center;
+    color: Tokens.ink;
+    font-size: 13px;
+}
+
+component Measure inherits Across {
+    in property <string> caption;
+    in property <int> minimum;
+    in-out property <int> amount;
+    in property <bool> enabled: true;
+    spacing: 8px;
+    Caption {
+        text: root.caption;
+        horizontal-stretch: 1;
+        overflow: elide;
+    }
+    SpinBox {
+        minimum: root.minimum;
+        maximum: 32768;
+        enabled: root.enabled;
+        value <=> root.amount;
+        accessible-label: root.caption;
+    }
+}
+
+export component PaperPanel inherits Rectangle {
+    in property <int> selected;
+    callback done();
+    init => { PaperResize.problem = ""; }
+    background: Tokens.popover;
+    border-width: 1px;
+    border-radius: 8px;
+    border-color: Tokens.border-control;
+    accessible-role: groupbox;
+    accessible-label: title.text;
+    clip: true;
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.done(); return accept; }
+            if e.text == Key.PageDown || e.text == Key.PageUp {
+                area.content-y = clamp(area.content-y + (e.text == Key.PageUp ? area.height : -area.height) * 0.8,
+                    min(0px, area.height - area.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Across {
+                title := Caption {
+                    text: Tokens.rtl ? "حجم الورق والهوامش" : "Paper size and margins";
+                    font-size: 16px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: Tokens.rtl ? "إغلاق" : "Close";
+                    clicked => { root.done(); }
+                }
+            }
+            area := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    padding-right: 18px;
+                    spacing: 8px;
+                    Across {
+                        spacing: 8px;
+                        Caption {
+                            horizontal-stretch: 1;
+                            text: Tokens.rtl ? "حجم الورق" : "Paper size";
+                        }
+                        paper := ComboBox {
+                            init => { self.focus(); }
+                            model: ["A4", "A3", "A5", Tokens.rtl ? "رسالة (Letter)" : "Letter",
+                                Tokens.rtl ? "قانوني (Legal)" : "Legal", Tokens.rtl ? "مخصّص" : "Custom"];
+                            accessible-label: Tokens.rtl ? "حجم الورق" : "Paper size";
+                        }
+                    }
+                    wide := Measure {
+                        caption: Tokens.rtl ? "العرض المخصّص (نقطة)" : "Custom width (pt)";
+                        minimum: 1;
+                        amount: 595;
+                        enabled: paper.current-index == 5;
+                    }
+                    tall := Measure {
+                        caption: Tokens.rtl ? "الارتفاع المخصّص (نقطة)" : "Custom height (pt)";
+                        minimum: 1;
+                        amount: 842;
+                        enabled: paper.current-index == 5;
+                    }
+                    inset-left := Measure { caption: Tokens.rtl ? "الهامش الأيسر (نقطة)" : "Left margin (pt)"; }
+                    inset-top := Measure { caption: Tokens.rtl ? "الهامش العلوي (نقطة)" : "Top margin (pt)"; }
+                    inset-right := Measure { caption: Tokens.rtl ? "الهامش الأيمن (نقطة)" : "Right margin (pt)"; }
+                    inset-bottom := Measure { caption: Tokens.rtl ? "الهامش السفلي (نقطة)" : "Bottom margin (pt)"; }
+                    fit := TickLine {
+                        text: Tokens.rtl ? "ملاءمة المحتوى مع الحفاظ على النسب" : "Scale proportionally to fit";
+                        checked: true;
+                    }
+                    middle := TickLine {
+                        text: Tokens.rtl ? "توسيط المحتوى بين الهوامش" : "Center inside margins";
+                        checked: true;
+                    }
+                    every := TickLine {
+                        text: Tokens.rtl ? "تطبيق على كل الصفحات" : "Apply to all pages";
+                        checked: root.selected == 0;
+                        enabled: root.selected > 0;
+                    }
+                }
+            }
+            if PaperResize.problem != "": Caption {
+                text: PaperResize.problem;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+                color: Tokens.warn-ink;
+            }
+            Button {
+                text: every.checked || root.selected == 0 ? (Tokens.rtl ? "تغيير كل الصفحات" : "Resize all pages")
+                    : (Tokens.rtl ? "تغيير الصفحات المحددة " : "Resize selected pages ") + "(" + root.selected + ")";
+                clicked => {
+                    PaperResize.apply({
+                        preset: paper.current-index, wide: wide.amount, tall: tall.amount,
+                        left: inset-left.amount, top: inset-top.amount, right: inset-right.amount, bottom: inset-bottom.amount,
+                        scale: fit.checked, center: middle.checked, all: every.checked || root.selected == 0,
+                    });
+                }
+            }
+        }
+    }
+}

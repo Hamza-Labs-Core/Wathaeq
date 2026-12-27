@@ -2,6 +2,14 @@
 
 Read in **Reader mode**.
 
+## Read in one column
+
+Open **Page layout** and choose **Read in one column**, or press <kbd>Ctrl+K</kbd> and find the same command. Text wraps to the width of the window. Arabic paragraphs start on the right and English paragraphs on the left, whatever language the menus use.
+
+Use <kbd>+</kbd> and <kbd>−</kbd> to change the text size. Scroll with <kbd>↑</kbd> and <kbd>↓</kbd>. Press <kbd>Page Down</kbd> or <kbd>Page Up</kbd> to turn one page at a time. Press <kbd>Esc</kbd> to return to the original layout on the same page.
+
+This view follows the text the PDF supplies. Pictures and table layouts stay in the original view. If the page has no extractable text, try [recognizing scanned text](04-find-in-the-document.md).
+
 ## Present in full screen
 
 In Reader mode, press <kbd>F5</kbd> or <kbd>Ctrl+L</kbd>, or choose **Full screen presentation** in the command field. The current page fills the available space without toolbars or sidebars. A screen reader announces the page number and total as you move.
@@ -53,6 +61,12 @@ When you delete a page, the titles that lead to it go too. If the author of a fi
 - Click **Zoom in** or **Zoom out**. Each step makes the page 20% larger, or takes one such step back. The zoom goes from 25% to 800%.
 - Click the percentage to fit the page to the width of the window. The same is **Fit width** with <kbd>Ctrl+0</kbd>.
 - When the page is wider than the window, a slider under the page moves it left and right.
+
+### Zoom to a detail
+
+Open **Page layout** and choose **Zoom to area**. Drag a box around the detail in either direction. The viewer fits the box to the window, up to 800%. To use the keyboard, press <kbd>Ctrl+K</kbd>, run **Zoom to area**, move the box with the arrow keys and resize it with <kbd>Shift</kbd> and the arrow keys. Press <kbd>Enter</kbd> to zoom or <kbd>Esc</kbd> to cancel.
+
+Choose **Magnifier** from the same menu or command field. Move the pointer over small print or use the arrow keys. Hold <kbd>Shift</kbd> for finer steps. The lens doubles the size of the detail and keeps the page colors, including the dark page setting. Press <kbd>Esc</kbd> to put it away. The page zoom stays as it was.
 
 ## Rotate and page view
 
@@ -133,10 +147,25 @@ The shield in the toolbar shows what Wathaeq found in the file. Click it for the
 
 Wathaeq never runs the scripts of a PDF.
 
+## Show and hide layers
+
+Press <kbd>Ctrl+K</kbd> and choose **Layers**, or open **Layers** in the sidebar. On a floor plan, for example, you can hide the wiring to see the walls. Use <kbd>Tab</kbd> to reach a layer and <kbd>Space</kbd> to show or hide it. A locked layer stays as the author set it.
+
+The page and thumbnails change immediately. These choices last only in this tab. Printing, text export and image export use the PDF’s own settings for each purpose. Hiding a layer does not remove its contents or protect private information.
+
 ## Attached files and signatures
 
 - **Attached files** lists the files inside the PDF. A warning marks one that may be unsafe. You can save them, as described below.
 - **Signatures** lists the signatures of the file and whether each one was verified.
+
+## Add or remove a file
+
+1. Go to the page where you want a comment. Press <kbd>Ctrl+K</kbd> and choose **Attached files**.
+2. Choose **Attach to document** for the whole PDF or **Attach as comment here** for this page. Choose a file from your computer. A comment appears near the top of the page. You can edit its text in **Comments**.
+3. To remove either kind, choose **Remove** beside its name. Use <kbd>Tab</kbd> and <kbd>Enter</kbd> to operate the buttons. **Undo** reverses the change.
+4. Save the PDF. An incremental save keeps earlier versions, including removed files. Use a compact save to discard earlier versions. A file used by another comment or entry remains in the PDF.
+
+Programs and scripts can run commands when opened. If a warning appears, cancel unless you trust the source. Wathaeq never launches an attachment.
 
 ## Save an attached file
 
@@ -180,7 +209,7 @@ If you click **Print** or **Save as PDF** before all pages are checked, Wathaeq 
 Limits of printing:
 
 - The window counts pages from the first one. In **Pages**, type these numbers, not page labels such as iv or A-3.
-- A PDF has its margins on the page, so there is no choice of margins.
+- The print window uses the margins in the PDF. [Change the paper size and margins](07-crop-pages.md) before printing.
 - A page that is cropped is printed cropped, but the text outside the crop stays in the saved PDF. To take it out, [black it out](20-black-out.md).
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch.
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.

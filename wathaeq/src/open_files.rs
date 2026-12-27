@@ -176,6 +176,31 @@ fn as_pdf(chosen: &Path) -> Result<PathBuf, String> {
 /// Let `win` ask for files, and say whether the last ones come back.
 pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     let picker = win.as_weak();
+    let (folder_window, folder_tabs) = (win.as_weak(), tabs.clone());
+    win.global::<wathaeq_slint::FolderSearch>()
+        .on_pick(move || {
+            let Some(win) = folder_window.upgrade() else {
+                return;
+            };
+            let asking = asking::for_file(&win);
+            let title = if win.get_rtl() {
+                "اختيار مجلد للبحث"
+            } else {
+                "Choose folder to search"
+            };
+            let picker = rfd::AsyncFileDialog::new()
+                .set_parent(&win.window().window_handle())
+                .set_title(title)
+                .pick_folder();
+            let tabs = folder_tabs.clone();
+            let _ = slint::spawn_local(async move {
+                let chosen = picker.await;
+                drop(asking);
+                if let Some(folder) = chosen {
+                    tabs.choose_search_folder(folder.path().to_path_buf());
+                }
+            });
+        });
     win.on_pick_mark(move || {
         let Some(win) = picker.upgrade() else { return };
         if win.get_update_installing() {

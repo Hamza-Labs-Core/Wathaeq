@@ -27,6 +27,9 @@ use std::sync::Arc;
 /// Maximum Undo/Redo history depth retained per `EditSession`.
 pub const MAX_UNDO_HISTORY: usize = 100;
 
+mod resize;
+pub use resize::ResizeSpec;
+
 /// Standard and custom PDF page sizes in points (`1 pt = 1/72 inch`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PageSize {
@@ -34,6 +37,10 @@ pub enum PageSize {
     Letter,
     /// ISO A4 (`595.28 × 841.89 pt`, 210 × 297 mm).
     A4,
+    /// ISO A3 (297 × 420 mm).
+    A3,
+    /// ISO A5 (148 × 210 mm).
+    A5,
     /// US Legal (`612 × 1008 pt`, 8.5 × 14 in).
     Legal,
     /// Custom size `(width_pt, height_pt)`.
@@ -46,6 +53,8 @@ impl PageSize {
         let (w, h) = match self {
             Self::Letter => (612.0, 792.0),
             Self::A4 => (595.28, 841.89),
+            Self::A3 => (841.89, 1190.55),
+            Self::A5 => (419.53, 595.28),
             Self::Legal => (612.0, 1008.0),
             Self::Custom(w, h) => (w, h),
         };
@@ -1523,6 +1532,7 @@ pub(crate) struct PageSlot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PagePlace {
     slot: PageSlot,
+    geometry_revision: u64,
     /// What makes the content smaller, to leave room for a header, a footer or both.
     shrunk: Vec<Shrunk>,
 }
@@ -1668,6 +1678,20 @@ pub struct EditablePageSummary {
     pub base_page: Option<usize>,
 }
 
+// Geometry edits establish a new coordinate system for subsequent drawing, comments
+// and form edits. Only those steps have to retain the old base, shared by reference.
+struct GeometryBase {
+    document: Arc<Document>,
+    bytes: Arc<Vec<u8>>,
+    revisions: Arc<HashMap<u64, u64>>,
+}
+
+struct Checkpoint {
+    patch: DocumentPatch,
+    revision: u64,
+    base: Option<GeometryBase>,
+}
+
 /// High-level editable session over an open PDF `Document`, providing Acrobat-parity page
 /// organization, overlays, non-destructive Undo/Redo, and Incremental or Compact/GC saving.
 pub struct EditSession {
@@ -1677,8 +1701,8 @@ pub struct EditSession {
     pub(crate) images: Vec<Arc<crate::image_io::DecodedImage>>,
     pub(crate) limits: Limits,
     pub(crate) current: DocumentPatch,
-    undo_stack: Vec<DocumentPatch>,
-    redo_stack: Vec<DocumentPatch>,
+    undo_stack: Vec<Checkpoint>,
+    redo_stack: Vec<Checkpoint>,
     /// Next unique monotonic `PageSlot::slot_id`.
     pub(crate) next_slot_id: u64,
     /// Unique monotonic revision ID of the current state (never reused after undo + branch).
@@ -1687,9 +1711,7 @@ pub struct EditSession {
     pub(crate) next_revision: u64,
     /// Revision ID of the last persisted state (`is_dirty()` compares `revision != saved_revision`).
     pub(crate) saved_revision: u64,
-    /// Stack of revision IDs matching `undo_stack` and `redo_stack`.
-    undo_revs: Vec<u64>,
-    redo_revs: Vec<u64>,
+    geometry_revisions: Arc<HashMap<u64, u64>>,
     pub(crate) next_mark_id: u64,
     /// A source had to be rebuilt before comments could be added.
     pub(crate) repaired: bool,
@@ -1761,8 +1783,7 @@ impl EditSession {
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
-            undo_revs: Vec::new(),
-            redo_revs: Vec::new(),
+            geometry_revisions: Arc::default(),
             next_mark_id: 1,
             repaired: false,
             protection: None,
@@ -1786,8 +1807,7 @@ impl EditSession {
             revision: self.revision,
             next_revision: self.next_revision,
             saved_revision: self.saved_revision,
-            undo_revs: Vec::new(),
-            redo_revs: Vec::new(),
+            geometry_revisions: self.geometry_revisions.clone(),
             next_mark_id: self.next_mark_id,
             repaired: self.repaired,
             protection: None,
@@ -1954,39 +1974,52 @@ impl EditSession {
 
     /// Undo the last editing command. Returns `true` if a command was undone.
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(mut step) = self.undo_stack.pop() else {
             return false;
         };
-        let prev_rev = self.undo_revs.pop().unwrap_or(0);
-        let cur = std::mem::replace(&mut self.current, prev);
-        self.redo_stack.push(cur);
-        self.redo_revs.push(self.revision);
-        self.revision = prev_rev;
+        self.exchange(&mut step);
+        self.redo_stack.push(step);
         true
     }
 
-    /// Redo the last undone editing command. Returns `true` if a command was redone.
+    /// Redo the last undone editing command.
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(mut step) = self.redo_stack.pop() else {
             return false;
         };
-        let next_rev = self.redo_revs.pop().unwrap_or(self.next_revision);
-        let cur = std::mem::replace(&mut self.current, next);
-        self.undo_stack.push(cur);
-        self.undo_revs.push(self.revision);
-        self.revision = next_rev;
+        self.exchange(&mut step);
+        self.undo_stack.push(step);
         true
+    }
+
+    fn exchange(&mut self, step: &mut Checkpoint) {
+        std::mem::swap(&mut self.current, &mut step.patch);
+        std::mem::swap(&mut self.revision, &mut step.revision);
+        if let Some(base) = &mut step.base {
+            std::mem::swap(&mut self.sources[0], &mut base.document);
+            std::mem::swap(&mut self.base_bytes, &mut base.bytes);
+            std::mem::swap(&mut self.geometry_revisions, &mut base.revisions);
+        }
     }
 
     pub(crate) fn push_undo_checkpoint(&mut self) {
+        self.checkpoint(false);
+    }
+
+    fn checkpoint(&mut self, geometry: bool) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
-            self.undo_revs.remove(0);
         }
-        self.undo_stack.push(self.current.clone());
-        self.undo_revs.push(self.revision);
+        self.undo_stack.push(Checkpoint {
+            patch: self.current.clone(),
+            revision: self.revision,
+            base: geometry.then(|| GeometryBase {
+                document: self.sources[0].clone(),
+                bytes: self.base_bytes.clone(),
+                revisions: self.geometry_revisions.clone(),
+            }),
+        });
         self.redo_stack.clear();
-        self.redo_revs.clear();
         self.revision = self.next_revision;
         self.next_revision = self.next_revision.saturating_add(1);
     }
@@ -1994,7 +2027,6 @@ impl EditSession {
     /// A staging session never needs to keep its intermediate page snapshots.
     pub(crate) fn discard_history(&mut self) {
         self.undo_stack.clear();
-        self.undo_revs.clear();
     }
 
     /// A number that stays with this page when pages are moved, added or deleted.
@@ -2010,6 +2042,11 @@ impl EditSession {
             .iter()
             .map(|slot| PagePlace {
                 slot: slot.clone(),
+                geometry_revision: self
+                    .geometry_revisions
+                    .get(&slot.slot_id)
+                    .copied()
+                    .unwrap_or_default(),
                 shrunk: Vec::new(),
             })
             .collect();

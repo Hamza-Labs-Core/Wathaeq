@@ -241,6 +241,8 @@ where
             (0..total).collect()
         }
     };
+    let export = doc.layer_snapshot(wathaeq_core::LayerIntent::Export, &[])?;
+    let doc = export.as_ref().unwrap_or(doc);
     let dpi = opts.dpi.clamp(72, 600);
     let scale = f32::from(dpi) / 72.0;
     let max_export_scale = 600.0 / 72.0;

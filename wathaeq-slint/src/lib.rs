@@ -30,6 +30,7 @@ mod content;
 mod links;
 mod markup;
 mod numbering;
+mod page_tools;
 mod paper;
 mod parts;
 mod picture;
@@ -453,6 +454,9 @@ pub struct Session {
     doc: Arc<Document>,
     edit: EditSession,
     doc_revision: u64,
+    // A render-only document. Never passed to save, print, or export.
+    layer_view: Option<Arc<Document>>,
+    layer_choices: std::collections::BTreeMap<usize, (String, bool)>,
     selected_pages: BTreeSet<usize>,
     organizer_anchor: Option<usize>,
     merge_queue: Vec<MergeQueueItem>,
@@ -572,6 +576,8 @@ impl Session {
             doc,
             edit,
             doc_revision,
+            layer_view: None,
+            layer_choices: Default::default(),
             selected_pages: BTreeSet::new(),
             organizer_anchor: None,
             merge_queue: Vec::new(),
@@ -610,6 +616,7 @@ impl Session {
             projected_titles: false,
             aside: aside::Aside::default(),
         };
+        session.refresh_layers();
         session.note_opened();
         session
     }
@@ -631,6 +638,9 @@ impl Session {
         };
         let new_count = new_doc.page_count();
         let old_doc = std::mem::replace(&mut self.doc, new_doc);
+        if !only_titles {
+            self.refresh_layers();
+        }
         self.projected_titles = only_titles;
         if !only_titles {
             *self.recent.get_mut() = Default::default();
@@ -1341,6 +1351,52 @@ impl Session {
         &self.doc
     }
 
+    fn screen(&self) -> &Arc<Document> {
+        self.layer_view.as_ref().unwrap_or(&self.doc)
+    }
+
+    fn refresh_layers(&mut self) {
+        if !self.layer_choices.is_empty() {
+            let layers = self.doc.layers();
+            self.layer_choices.retain(|i, (name, _)| {
+                layers.get(*i).is_some_and(|g| g.name == *name && !g.locked)
+            });
+        }
+        self.layer_view = None;
+        if self.update_layers().is_err() {
+            tracing::warn!("could not apply layer view settings");
+        }
+    }
+
+    fn update_layers(&mut self) -> Result<()> {
+        let choices = self
+            .layer_choices
+            .iter()
+            .map(|(&i, (_, on))| (i, *on))
+            .collect::<Vec<_>>();
+        self.layer_view = self
+            .doc
+            .layer_snapshot(wathaeq_core::LayerIntent::View, &choices)?
+            .map(Arc::new);
+        Ok(())
+    }
+
+    fn show_layers(&self, win: &ViewerWindow) {
+        let items: Vec<_> = self
+            .doc
+            .layers()
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| LayerEntry {
+                name: g.name.into(),
+                shown: self.layer_choices.get(&i).map_or(g.visible, |(_, on)| *on),
+                locked: g.locked,
+            })
+            .collect();
+        win.global::<Layers>()
+            .set_items(Rc::new(VecModel::from(items)).into());
+    }
+
     /// Display title (metadata title or filename fallback).
     pub fn title(&self) -> &str {
         &self.title
@@ -1474,7 +1530,7 @@ impl Session {
         let cancel = AtomicBool::new(false);
         let render_cache = RenderCache::new();
         let (pixels, partial) = paper::render(
-            &self.doc,
+            self.layer_view.as_ref().unwrap_or(&self.doc),
             key,
             self.options,
             &cancel,
@@ -2058,6 +2114,18 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("go-back", "Back to where you were", "الرجوع إلى حيث كنت", "Alt+Left", false),
     ("go-forward", "Forward again", "التقدم مرة أخرى", "Alt+Right", false),
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
+    ("zoom-area", "Zoom to area", "تكبير منطقة", "", false),
+    ("magnifier", "Magnifier", "عدسة مكبرة", "", false),
+    (
+        "measure",
+        "Measure on a page",
+        "القياس على الصفحة",
+        "",
+        false,
+    ),
+    ("insert-text", "Insert text", "إدراج نص", "", false),
+    ("replace-text", "Replace text", "استبدال نص", "", false),
+    ("squiggly", "Wavy underline", "تسطير متموج", "", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
     (
@@ -2234,6 +2302,27 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+P",
         false,
     ),
+    (
+        "reflow",
+        "Read in one column (reflow)",
+        "قراءة في عمود واحد",
+        "",
+        false,
+    ),
+    (
+        "paper-size",
+        "Paper size and margins",
+        "حجم الورق والهوامش",
+        "",
+        false,
+    ),
+    (
+        "folder-search",
+        "Search in many files",
+        "البحث في عدة ملفات",
+        "",
+        false,
+    ),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
     (
         "page-numbers",
@@ -2376,6 +2465,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "F5",
         false,
     ),
+    ("layers", "Layers", "الطبقات", "", false),
     ("about", "About Wathaeq", "حول وثائق", "", false),
 ];
 
@@ -2436,8 +2526,13 @@ pub fn palette_rows(
             && (can_save
                 || !matches!(
                     name,
-                    "save"
+                    "insert-text"
+                        | "replace-text"
+                        | "squiggly"
+                        | "measure"
+                        | "save"
                         | "save-as"
+                        | "paper-size"
                         | "password"
                         | "redact"
                         | "add-title"
@@ -2452,10 +2547,11 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 20] = [
+const TAB_COMMANDS: [&str; 21] = [
     "office",
     "archive",
     "recipients",
+    "folder-search",
     "new-blank",
     "new-pictures",
     "external-tabs",
@@ -3221,9 +3317,10 @@ fn bind_session(
 
     win.set_outline(Rc::new(VecModel::from(session.visible_outline())).into());
 
-    win.set_attachments(attached::entries(&session.edit));
+    session.show_layers(win);
+    win.set_attachments(attached::entries(session.document()));
     win.global::<Attached>()
-        .set_more(session.edit.base_document().has_more_embedded_files());
+        .set_more(session.document().has_more_embedded_files());
 
     let sig_entries: Vec<SignatureEntry> = session
         .document()
@@ -3298,7 +3395,7 @@ fn bind_session(
     // Background render worker sharing ONE `Mutex<RenderQueueState>` so epoch checks, document
     // snapshots, and queue pops are strictly atomic (zero race admitting stale pixels across edits).
     let queue = Arc::new(Mutex::new(RenderQueueState::new(Arc::clone(
-        session.document(),
+        session.screen(),
     ))));
     let worker_queue = Arc::clone(&queue);
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
@@ -3394,6 +3491,63 @@ fn bind_session(
     }
 
     drop(session);
+    {
+        let state = Rc::clone(&state);
+        let queue = Arc::clone(&queue);
+        let versions = Rc::clone(&versions);
+        let weak = win.as_weak();
+        win.global::<Layers>().on_toggle(move |index| {
+            let Some(win) = weak.upgrade() else {
+                return false;
+            };
+            let Ok(i) = usize::try_from(index) else {
+                return false;
+            };
+            let items = win.global::<Layers>().get_items();
+            let Some(mut layer) = items.row_data(i) else {
+                return false;
+            };
+            if layer.locked {
+                return layer.shown;
+            }
+            let mut s = state.borrow_mut();
+            let previous = s
+                .layer_choices
+                .insert(i, (layer.name.to_string(), !layer.shown));
+            if s.update_layers().is_err() {
+                s.layer_choices.remove(&i);
+                if let Some(old) = previous {
+                    s.layer_choices.insert(i, old);
+                }
+                win.set_error_text(
+                    if win.get_rtl() {
+                        "تعذّر تغيير عرض الطبقة."
+                    } else {
+                        "Could not change layer visibility."
+                    }
+                    .into(),
+                );
+                return layer.shown;
+            }
+            layer.shown = !layer.shown;
+            s.page_cache.clear();
+            s.thumb_cache.clear();
+            s.markup.stale.clear();
+            s.partial_pages.clear();
+            let epoch = queue
+                .lock()
+                .map(|mut q| q.advance_doc(Arc::clone(s.screen())))
+                .unwrap_or_default();
+            let pages = s.doc.page_count();
+            drop(s);
+            items.set_row_data(i, layer.clone());
+            versions.set_vec(vec![(epoch as i32).wrapping_mul(1024); pages * 2]);
+            win.set_partial_notice(false);
+            win.set_error_text("".into());
+            tracing::debug!(visible = layer.shown, "changed layer visibility");
+            layer.shown
+        });
+    }
     state.borrow_mut().paper = win.get_paper_mode();
     print::bind(win, Rc::clone(&state));
     // One switch for the window, whatever file shows in it.
@@ -3580,6 +3734,19 @@ fn bind_session(
         });
     }
 
+    // A folder hit identifies the original UTF-8 range, even among repeated words.
+    let requested = Rc::new(std::cell::Cell::new(None::<SearchMatch>));
+    {
+        let requested = Rc::clone(&requested);
+        win.global::<FolderSearch>()
+            .on_reveal(move |page, start, end| {
+                requested.set(Some(SearchMatch {
+                    page: page as usize,
+                    start: start as usize,
+                    end: end as usize,
+                }));
+            });
+    }
     // Append in document order. A user choice during scanning survives completion.
     {
         let state = Rc::clone(&state);
@@ -3587,6 +3754,7 @@ fn bind_session(
         let results = Rc::clone(&results);
         let marks = Rc::clone(&marks);
         let weak = win.as_weak();
+        let requested = Rc::clone(&requested);
         win.on_drain_search(move || {
             let Some(w) = weak.upgrade() else { return };
             let rtl = w.get_rtl();
@@ -3602,10 +3770,26 @@ fn bind_session(
                 }
                 let page = outcome.matches.first().map(|m| m.page);
                 let mut s = state.borrow_mut();
+                let target = requested.get().and_then(|wanted| {
+                    outcome
+                        .matches
+                        .iter()
+                        .position(|hit| *hit == wanted)
+                        .map(|i| i + s.matches.len())
+                });
                 s.matches.extend(outcome.matches);
                 let done = outcome.finished.is_some();
                 s.matches_capped = outcome.finished == Some(Ok(true));
-                let jump = if s.active_match.is_none()
+                let missing = done && requested.get().is_some() && target.is_none();
+                let jump = if let Some(index) = target {
+                    requested.set(None);
+                    Some(s.select_match(index, rtl))
+                } else if requested.get().is_some() {
+                    if done {
+                        requested.set(None);
+                    }
+                    None
+                } else if s.active_match.is_none()
                     && !s.matches.is_empty()
                     && (done || !outcome.backward)
                 {
@@ -3613,7 +3797,14 @@ fn bind_session(
                 } else {
                     None
                 };
-                let status = if outcome.finished == Some(Err(())) {
+                let status = if missing {
+                    if rtl {
+                        "تغيّر الملف أو لم تعد النتيجة موجودة"
+                    } else {
+                        "File changed or match no longer available"
+                    }
+                    .to_string()
+                } else if outcome.finished == Some(Err(())) {
                     s.last_query.clear();
                     if rtl {
                         "تعذّر إكمال البحث"
@@ -3854,6 +4045,7 @@ fn bind_session(
         let weak = win.as_weak();
         let last_options = std::cell::Cell::new(SearchOptions::default());
         win.on_find(move |query, back| {
+            requested.set(None);
             let Some(w) = weak.upgrade() else { return -1 };
             let options = SearchOptions {
                 exact: w.get_exact_letters(),
@@ -4120,7 +4312,7 @@ fn bind_session(
                     }
                     // Atomically bump epoch, replace Document snapshot, and clear/cancel render queue!
                     let ver_base = if let Ok(mut q) = queue.lock() {
-                        let ep = q.advance_doc(Arc::clone(s.document()));
+                        let ep = q.advance_doc(Arc::clone(s.screen()));
                         (ep as i32).wrapping_mul(1024)
                     } else {
                         1
@@ -4133,7 +4325,10 @@ fn bind_session(
                     layout::show_sizes(w, s);
                     read::refresh(w);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
-                    w.set_attachments(attached::entries(&s.edit));
+                    s.show_layers(w);
+                    w.set_attachments(attached::entries(s.document()));
+                    w.global::<Attached>()
+                        .set_more(s.document().has_more_embedded_files());
                     links::close(w);
                     bookmarks::forget(w, s.document().outline().len());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
@@ -4637,6 +4832,60 @@ fn bind_session(
                         sync_organizer_ui(&w, &s);
                         w.set_error_text(format!("{err}").into());
                     }
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        let resize = win.global::<PaperResize>();
+        resize.set_problem(Default::default());
+        resize.on_apply(move |request| {
+            let Some(w) = weak.upgrade() else { return };
+            if installing.load(Ordering::SeqCst) || !w.get_can_save() || !writing::make_way(&w) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let ui = w.global::<PaperResize>();
+            let paper = match request.preset {
+                0 => PageSize::A4,
+                1 => PageSize::A3,
+                2 => PageSize::A5,
+                3 => PageSize::Letter,
+                4 => PageSize::Legal,
+                _ => PageSize::Custom(request.wide as f32, request.tall as f32),
+            };
+            let spec = wathaeq_core::ResizeSpec {
+                paper,
+                margins: [request.left, request.top, request.right, request.bottom].map(|v| v as f32),
+                center: request.center,
+                scale: request.scale,
+            };
+            let targets: Vec<_> = if request.all {
+                (0..s.edit.page_count()).collect()
+            } else {
+                s.selected_pages.iter().copied().collect()
+            };
+            match s.edit.resize_pages(&targets, spec) {
+                Ok(()) => {
+                    ui.set_problem(Default::default());
+                    ui.set_open(false);
+                    w.set_error_text(Default::default());
+                    refresh(&w, &mut s);
+                    let done = if w.get_rtl() { "تم تغيير حجم الصفحات" } else { "Pages resized" };
+                    w.set_status(done.into());
+                }
+                Err(err) => {
+                    let message = match (err, w.get_rtl()) {
+                        (Error::EncryptionUnsupported(_), true) => "أنشئ نسخة غير مشفّرة قبل تغيير حجم الورق.",
+                        (Error::EncryptionUnsupported(_), false) => "Make an unencrypted copy before resizing.",
+                        (_, true) => "تعذّر تغيير الحجم. تحقّق من الأبعاد والهوامش أو فعّل ملاءمة المحتوى.",
+                        (_, false) => "Could not resize. Check dimensions and margins or enable scaling to fit.",
+                    };
+                    ui.set_problem(message.into());
                 }
             }
         });
@@ -5167,6 +5416,17 @@ fn read_in_steps(
     limits: Limits,
     mut arrived: impl FnMut(),
 ) -> Result<Vec<u8>> {
+    read_until(path, limits, || {
+        arrived();
+        Ok(())
+    })
+}
+
+fn read_until(
+    path: &std::path::Path,
+    limits: Limits,
+    mut proceed: impl FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     use std::io::Read;
     const STEP: u64 = 256 * 1024;
     let file = std::fs::File::open(path)
@@ -5181,7 +5441,7 @@ fn read_in_steps(
     }
     let mut buf = Vec::new();
     let max_read = (limits.max_input_bytes as u64).saturating_add(1);
-    arrived();
+    proceed()?;
     let mut file = file.take(max_read);
     while (&mut file)
         .take(STEP)
@@ -5189,7 +5449,7 @@ fn read_in_steps(
         .map_err(|e| Error::InvalidPdf(format!("failed to read source file: {e}")))?
         > 0
     {
-        arrived();
+        proceed()?;
         #[cfg(feature = "test-probe")]
         drives::hold(path);
     }

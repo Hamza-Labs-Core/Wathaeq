@@ -12,7 +12,7 @@ Wathaeq is the PDF app of the Maktab suite. You read PDF files, copy their text,
 
 - **Title bar.** The app button, which lists the Maktab apps, **Save**, the title of the document or the name of its file, the saved state, the command field **Search or run a command…**, then **Help**, **Settings** and **Minimize**, **Maximize**, **Close**. In the dark theme, the page button is there too.
 - **Toolbar.** **Sidebar**, the **Reader mode** and **Organize mode** switch, the page number with **Previous page** and **Next page**, the zoom, **Page layout**, **Rotate view**, the search field, **Previous match** and **Next match**, the protection shield, **Copy** and **About Wathaeq**.
-- **Side pane.** **Page thumbnails**, **Outline**, **Attached files** and **Signatures**.
+- **Side pane.** **Page thumbnails**, **Outline**, **Attached files**, **Signatures** and **Layers**.
 - **Status bar.** The PDF version and the page count, or the result of what you did.
 
 Hold the pointer over an icon button to see its name.
