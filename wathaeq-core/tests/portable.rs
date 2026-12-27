@@ -71,7 +71,7 @@ fn issue(key: &PrivateKey, name: &str, serial: u32, usage: KeyUsages) -> Certifi
     let public = SubjectPublicKeyInfo::from_key(&key.to_public_key()).unwrap();
     let mut builder =
         CertificateBuilder::new(profile, SerialNumber::from(serial), validity, public).unwrap();
-    builder.add_extension(KeyUsage(usage.into())).unwrap();
+    builder.add_extension(&KeyUsage(usage.into())).unwrap();
     builder
         .build(&SigningKey::<Sha256>::new(key.clone()))
         .unwrap()
