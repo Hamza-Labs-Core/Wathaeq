@@ -120,6 +120,18 @@ fn saved_folder_search_names_problems_stops_restarts_and_selects_the_exact_hit()
             search.invoke_start();
             finish();
             assert_eq!(search.get_hits(), 4);
+            let names: Vec<_> = rows.iter().map(|r| r.name.to_string()).collect();
+            assert_eq!(
+                names,
+                [
+                    "locked.pdf",
+                    "one.PDF",
+                    "wrong.pdf",
+                    "two.pdf",
+                    "two.pdf",
+                    "two.pdf"
+                ]
+            );
             let index = rows
                 .iter()
                 .enumerate()
@@ -133,6 +145,13 @@ fn saved_folder_search_names_problems_stops_restarts_and_selects_the_exact_hit()
             });
             assert_eq!(tabs.path(), Some(target.clone()));
             assert_eq!(ui.get_current_page(), 2);
+            // A stale viewport from the empty tab must not move the reader back
+            // to page one as the list measures its new rows.
+            settle(ui.window());
+            wait_until("folder match layout", || !ui.get_restoring_place());
+            settle(ui.window());
+            assert_eq!(ui.get_current_page(), 2);
+            assert_eq!(ui.get_selected_result(), 2);
             assert!(ui.invoke_highlights(1, 0).iter().any(|r| r.active));
             search.set_exact(true);
             search.invoke_start();

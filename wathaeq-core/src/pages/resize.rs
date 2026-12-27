@@ -683,11 +683,32 @@ mod tests {
         for (turn, x, y) in [
             (0, 10., 270.),
             (90, 20., 10.),
-            (180, 110., 20.),
+            // The right edge of the PDF is the visual left at 180 degrees.
+            (180, 240. - 10. - 100., 20.),
             (270, 320., 80.),
         ] {
             let p = spec.place(limits, source, turn, 1.).unwrap();
-            assert_eq!((p.x, p.y), (x, y));
+            assert_eq!((p.x, p.y), (x, y), "rotation {turn}");
+
+            // The fixture's BleedBox coincides with its off-origin CropBox. Check
+            // the actual result through the reader's PDF-to-display transform too.
+            let mut edit = EditSession::open(fixture(), limits).unwrap();
+            edit.rotate_pages(&[0], i32::from(turn)).unwrap();
+            edit.resize_pages(&[0], spec).unwrap();
+            let doc = edit.base_document();
+            let page = doc.page_info(0).unwrap();
+            assert_eq!((page.width, page.height, page.rotation), (240., 440., turn));
+            let PdfBox { x0, y0, x1, y1 } = page_boxes(doc, 0).unwrap().bleed.unwrap();
+            let visible = doc
+                .quad_display(0, &[x0, y0, x1, y0, x0, y1, x1, y1])
+                .unwrap();
+            assert_eq!((visible.x, visible.y), (10., 20.), "rotation {turn}");
+            let size = if matches!(turn, 90 | 270) {
+                (200., 100.)
+            } else {
+                (100., 200.)
+            };
+            assert_eq!((visible.w, visible.h), size, "rotation {turn}");
         }
         for size in [
             PageSize::A3,

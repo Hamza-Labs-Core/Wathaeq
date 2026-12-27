@@ -4,6 +4,7 @@ use super::{TabSet, Wanted};
 use crate::{FolderRow, FolderSearch, ReadAloud, ViewerWindow};
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -99,7 +100,7 @@ fn scan(
     stop: Arc<AtomicBool>,
     tx: mpsc::SyncSender<Event>,
 ) {
-    let mut dirs = vec![root];
+    let mut dirs = VecDeque::from([root]);
     let mut files = 0usize;
     let mut problems = 0usize;
     let mut problem = |path, reason| {
@@ -110,7 +111,7 @@ fn scan(
         );
         let _ = tx.send(Event::Problem(path, reason));
     };
-    while let Some(dir) = dirs.pop() {
+    while let Some(dir) = dirs.pop_front() {
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -118,6 +119,9 @@ fn scan(
             problem(dir, 1);
             continue;
         };
+        // read_dir has no defined order. Order just this directory, keeping the
+        // parent files first and queuing child folders in the same name order.
+        let mut ordered = BTreeMap::new();
         for entry in entries {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -126,15 +130,20 @@ fn scan(
                 problem(dir.clone(), 1);
                 continue;
             };
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
+            ordered.insert(entry.path(), entry.file_type());
+        }
+        for (path, kind) in ordered {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(kind) = kind else {
                 problem(path, 1);
                 continue;
             };
             // Never follow directory links or junctions back into a parent.
             if kind.is_dir() {
                 if recursive && !kind.is_symlink() {
-                    dirs.push(path)
+                    dirs.push_back(path);
                 }
                 continue;
             }

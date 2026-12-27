@@ -1590,7 +1590,9 @@ fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
         ui.set_organize_mode(true);
         ui.set_inspector_open(true);
         ui.show().unwrap();
-        ui.window().set_size(LogicalSize::new(1280., 1800.));
+        // Leave room for the whole inspector, even with the update and error
+        // banners above the paper controls and the insert/merge actions.
+        ui.window().set_size(LogicalSize::new(1280., 2400.));
 
         ui.invoke_check_updates();
         wait_until(Duration::from_secs(5), || {
@@ -1604,10 +1606,27 @@ fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
         assert!(ui.get_inline_edit_dirty());
         assert!(ui.get_has_unresolved_inline_edits());
 
+        // Banner changes move the inspector. Without a rendered frame, the first
+        // pointer event lays it out. Do that before looking up the button center.
+        let click_action = |label: &str| {
+            pump();
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(0., 0.),
+            });
+            click(ui.window(), label);
+        };
+        // File reads can finish after the click returns. Require a fresh error
+        // for each failure, so a missed click cannot pass on the previous error.
+        let expect_error = |label: &str| {
+            ui.set_error_text(Default::default());
+            click_action(label);
+            wait_until(Duration::from_secs(5), || !ui.get_error_text().is_empty());
+            assert_eq!(ui.get_merge_sources().row_count(), 0);
+            assert_eq!(ui.get_pages(), 1);
+        };
+
         // Clicking Insert Here fails (missing file) -> MUST keep inline_edit_dirty = true and preserve input!
-        click(ui.window(), "Insert Here");
-        pump();
-        assert!(!ui.get_error_text().is_empty());
+        expect_error("Insert Here");
         assert_eq!(ui.get_insert_source_path().as_str(), bad_path_str);
         assert_eq!(ui.get_insert_page_range().as_str(), "1");
         assert!(
@@ -1616,9 +1635,7 @@ fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
         );
 
         // Clicking Add to the merge queue also fails -> MUST stay dirty and block update handoff!
-        click(ui.window(), "Add to the merge queue");
-        pump();
-        assert!(!ui.get_error_text().is_empty());
+        expect_error("Add to the merge queue");
         assert!(
             ui.get_inline_edit_dirty(),
             "failed Add to merge queue callback must NOT clear inline_edit_dirty"
@@ -1631,9 +1648,7 @@ fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
         let good_path_str = valid_pdf_path.to_string_lossy().to_string();
         ui.set_insert_source_path(good_path_str.clone().into());
         ui.set_insert_page_range("99".into());
-        click(ui.window(), "Insert Here");
-        pump();
-        assert!(!ui.get_error_text().is_empty());
+        expect_error("Insert Here");
         assert!(
             ui.get_inline_edit_dirty(),
             "invalid page range must keep inline_edit_dirty = true"
@@ -1641,8 +1656,10 @@ fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
 
         // 3. Fix range to valid "1" and click Add to merge queue -> succeeds & clears inline_edit_dirty!
         ui.set_insert_page_range("1".into());
-        click(ui.window(), "Add to the merge queue");
-        pump();
+        click_action("Add to the merge queue");
+        wait_until(Duration::from_secs(5), || {
+            ui.get_merge_sources().row_count() == 1
+        });
         assert!(ui.get_error_text().is_empty());
         assert!(
             !ui.get_inline_edit_dirty(),
@@ -1655,8 +1672,8 @@ fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
         // 4. Edit range to "2" -> dirty again -> click Insert Here -> succeeds & clears inline_edit_dirty!
         ui.set_insert_page_range("2".into());
         assert!(ui.get_inline_edit_dirty());
-        click(ui.window(), "Insert Here");
-        pump();
+        click_action("Insert Here");
+        wait_until(Duration::from_secs(5), || ui.get_pages() == 2);
         assert!(ui.get_error_text().is_empty());
         assert!(
             !ui.get_inline_edit_dirty(),
