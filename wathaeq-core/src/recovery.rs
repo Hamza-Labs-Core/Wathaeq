@@ -61,10 +61,11 @@ packed!(enum WatermarkContent {
     1: Image { bytes: bytes },
     2: PdfPage { bytes: bytes, page_index: page },
     3: Svg { bytes: bytes },
+    4: Background { color: color },
 });
 packed!(struct WatermarkConfig {
     content, angle_deg, opacity, scale, tile, placement, pages, show_on_screen, show_on_print,
-    font_bytes,
+    font_bytes, offset_x since 4, offset_y since 4,
 });
 packed!(enum BatesPosition {
     0: TopLeft {}, 1: TopCenter {}, 2: TopRight {}, 3: BottomLeft {}, 4: BottomCenter {},

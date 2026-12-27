@@ -164,6 +164,11 @@ pub enum WatermarkContent {
         /// RGB fill color (`0.0..=1.0`).
         color: [f32; 3],
     },
+    /// Solid fill underneath the entire visible page.
+    Background {
+        /// RGB channels in 0..=1.
+        color: [f32; 3],
+    },
     /// Encoded raster image watermark (PNG, JPEG, WebP, or TIFF).
     Image {
         /// Raw encoded image bytes.
@@ -194,6 +199,10 @@ pub struct WatermarkConfig {
     pub opacity: f32,
     /// Scale multiplier relative to base font size or fitted page size (default `1.0`).
     pub scale: f32,
+    /// Horizontal shift from center as a fraction of visible width, positive right.
+    pub offset_x: f32,
+    /// Vertical shift from center as a fraction of visible height, positive down.
+    pub offset_y: f32,
     /// Repeat the watermark in a grid across the entire visible page.
     pub tile: bool,
     /// Foreground (`Above`) or Background (`Behind`).
@@ -219,6 +228,8 @@ impl Default for WatermarkConfig {
             angle_deg: 45.0,
             opacity: 0.25,
             scale: 1.0,
+            offset_x: 0.,
+            offset_y: 0.,
             tile: false,
             placement: OverlayPlacement::Above,
             pages: None,
@@ -3702,11 +3713,13 @@ pub(crate) fn apply_overlays_to_builder(
                 ]))?;
 
                 enum PreparedWatermarkAsset {
+                    Background,
                     Text,
                     XObj { id: u32, width: f64, height: f64 },
                 }
 
                 let asset = match &cfg.content {
+                    WatermarkContent::Background { .. } => PreparedWatermarkAsset::Background,
                     WatermarkContent::Text { .. } => PreparedWatermarkAsset::Text,
                     WatermarkContent::Image { bytes } => {
                         let dec = decode_image(bytes, limits)?;
@@ -3799,10 +3812,19 @@ pub(crate) fn apply_overlays_to_builder(
                         }
                         pts
                     } else {
-                        vec![(w * 0.5, h * 0.5)]
+                        vec![(
+                            w * (0.5 + f64::from(cfg.offset_x)),
+                            h * (0.5 - f64::from(cfg.offset_y)),
+                        )]
                     };
 
                     match (&cfg.content, &asset) {
+                        (WatermarkContent::Background { color }, _) => {
+                            let [r, g, b] = color.map(|v| v.clamp(0., 1.));
+                            ops.push_str(&format!(
+                                "{r:.5} {g:.5} {b:.5} rg 0 0 {w:.4} {h:.4} re f\n"
+                            ));
+                        }
                         (
                             WatermarkContent::Text {
                                 text,
@@ -3910,7 +3932,11 @@ pub(crate) fn apply_overlays_to_builder(
                         ocg.id,
                         OverlayKind::Watermark,
                         &mut overlay_seq,
-                        cfg.placement,
+                        if matches!(cfg.content, WatermarkContent::Background { .. }) {
+                            OverlayPlacement::Behind
+                        } else {
+                            cfg.placement
+                        },
                         None,
                         base_xref,
                         limits.max_depth,

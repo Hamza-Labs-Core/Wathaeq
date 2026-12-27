@@ -44,6 +44,7 @@ mod sign;
 mod smaller;
 mod tabs;
 mod waiting;
+mod watermark;
 mod writing;
 pub use close::{file_window_closed, is_closing};
 pub use data::data_folder;
@@ -1147,26 +1148,29 @@ impl Session {
         } else {
             Some(self.selected_pages.iter().copied().collect())
         };
-        self.edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Text {
-                text,
-                font_size: 0.0, // Span the page.
-                color: [0.45, 0.45, 0.45],
-            },
-            angle_deg: angle_deg as f32,
-            opacity: opacity.clamp(0.05, 1.0),
-            scale: 1.0,
-            tile,
-            placement: if behind {
-                OverlayPlacement::Behind
-            } else {
-                OverlayPlacement::Above
-            },
-            pages,
-            show_on_screen: true,
-            show_on_print: true,
-            font_bytes: None,
-        }))
+        self.edit
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text,
+                    font_size: 0.0, // Span the page.
+                    color: [0.45, 0.45, 0.45],
+                },
+                angle_deg: angle_deg as f32,
+                opacity: opacity.clamp(0.05, 1.0),
+                offset_x: 0.,
+                offset_y: 0.,
+                scale: 1.0,
+                tile,
+                placement: if behind {
+                    OverlayPlacement::Behind
+                } else {
+                    OverlayPlacement::Above
+                },
+                pages,
+                show_on_screen: true,
+                show_on_print: true,
+                font_bytes: None,
+            }))
     }
 
     /// Apply Bates numbering non-destructively via `EditSession`.
@@ -2971,6 +2975,9 @@ fn bind_session(
     export_sink: Option<ExportPageSink>,
     updater_binding: Rc<update::WindowUpdaterBinding>,
 ) -> std::result::Result<(), slint::PlatformError> {
+    win.set_mark_kind(0);
+    win.set_mark_ready(false);
+    win.set_mark_preview(Image::default());
     let session = state.borrow();
     let installing_flag = Arc::clone(&updater_binding.installing_flag);
     let active_exports = Arc::clone(&updater_binding.active_exports);
@@ -3743,6 +3750,7 @@ fn bind_session(
         Rc::new(move |w: &ViewerWindow, s: &mut Session| {
             match s.sync_live_document() {
                 Ok(true) => {
+                    w.set_mark_ready(false);
                     // The page under a held button may be another one now.
                     if w.invoke_drag_cancel() {
                         s.selection = None;
@@ -4298,6 +4306,7 @@ fn bind_session(
             }
         });
     }
+    watermark::wire(win, &state, &refresh_reader);
     {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);

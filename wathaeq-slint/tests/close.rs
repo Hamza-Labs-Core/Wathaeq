@@ -687,3 +687,46 @@ fn screenshots() {
         }
     });
 }
+
+#[test]
+fn mark_preview_is_non_destructive_in_both_languages_and_themes() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = window(rtl);
+            ui.set_dark(rtl);
+            ui.set_organize_mode(true);
+            ui.set_inspector_open(true);
+            pump();
+            let label = |en, ar| if rtl { ar } else { en };
+            assert!(find(ui.window(), label("Picture", "صورة")).is_some());
+            click(ui.window(), label("Background", "خلفية"));
+            pump();
+            assert_eq!(ui.get_mark_kind(), 2);
+            assert!(find(ui.window(), label("Preview", "معاينة")).is_some());
+            ui.set_mark_color("#FF00".into());
+            ui.invoke_try_mark(true);
+            assert!(!ui.get_dirty());
+            assert!(!ui.get_error_text().is_empty());
+            ui.set_mark_color("#CDE9FF".into());
+            pump();
+            ui.invoke_try_mark(false);
+            assert!(ui.get_mark_ready());
+            assert!(!ui.get_dirty());
+            ui.invoke_try_mark(true);
+            assert!(ui.get_dirty());
+            assert!(!ui.get_mark_ready());
+            let path =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/samples/agreement-en.pdf");
+            ui.invoke_mark_chosen(path.to_str().unwrap().into());
+            assert!(ui.get_mark_pdf());
+            ui.set_mark_page("٠".into());
+            ui.invoke_try_mark(false);
+            assert!(!ui.get_mark_ready());
+            ui.set_mark_page("١".into());
+            pump();
+            ui.invoke_try_mark(false);
+            assert!(ui.get_mark_ready(), "{}", ui.get_error_text());
+            let _ = ui.hide();
+        }
+    });
+}

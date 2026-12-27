@@ -1543,6 +1543,8 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     content,
                     angle_deg: angle,
                     opacity,
+                    offset_x: 0.,
+                    offset_y: 0.,
                     scale: wm_scale,
                     tile,
                     placement: if behind {
