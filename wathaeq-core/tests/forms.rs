@@ -431,11 +431,9 @@ fn author_fill_move_remove_and_recover() {
     assert_eq!(f.fields[f.order[0].0].label, "right");
     assert_eq!(f.scripted, 0);
     assert!(fill(&mut e, "day", text("bad")).is_err());
-    fill(&mut e, "day", text("2027-03-25")).unwrap().unwrap();
-    fill(&mut e, "city", text("B")).unwrap().unwrap();
-    fill(&mut e, "right", FieldValue::On(Some(0)))
-        .unwrap()
-        .unwrap();
+    assert!(fill(&mut e, "day", text("2027-03-25")).unwrap());
+    assert!(fill(&mut e, "city", text("B")).unwrap());
+    assert!(fill(&mut e, "right", FieldValue::On(Some(0))).unwrap());
     e.design_field(0, "left", Move, at(30., 180.), true)
         .unwrap();
     let copy = e.recovery_bytes(None).unwrap();
