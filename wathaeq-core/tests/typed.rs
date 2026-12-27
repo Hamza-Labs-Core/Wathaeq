@@ -51,7 +51,7 @@ fn typed_text_is_appended_read_back_and_changed_later() {
             .unwrap();
         let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
         assert!(saved.starts_with(&base), "the file before is untouched");
-        assert!(has(&saved, "/FreeTextTypeWriter"));
+        assert!(has(&saved, "/FreeTextTypewriter"));
 
         let mut again = open(&saved);
         let found = typed(&again);
@@ -256,4 +256,53 @@ fn typed_text_survives_in_the_copy_of_unsaved_changes() {
             ("New".to_string(), Some(9.0))
         ]
     );
+}
+
+#[test]
+fn callouts_and_stamps_keep_their_appearance_and_intent_when_edited() {
+    use wathaeq_core::NewMark;
+    for (kind, text, tag) in [
+        (MarkKind::Callout, "راجع الفقرة 2", "/FreeTextCallout"),
+        (MarkKind::Stamp, "معتمد", "/Approved"),
+        (MarkKind::Stamp, "Draft", "/Draft"),
+        (MarkKind::Stamp, "نسخة 42", "/Custom"),
+    ] {
+        let mut edit = open(&sample());
+        let quad = place(edit.base_document(), 0, 70., 80., text, 16.);
+        edit.add_label(
+            0,
+            NewMark {
+                kind,
+                quads: vec![quad],
+                text: text.into(),
+                author: "Reviewer".into(),
+                date: DATE.into(),
+                color: RED,
+            },
+            16.,
+        )
+        .unwrap();
+        let bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+        for key in [tag, "/AP", "/Subtype /Form", "/Font"] {
+            assert!(has(&bytes, key), "{key}");
+        }
+        if kind == MarkKind::Callout {
+            assert!(has(&bytes, "/CL") && has(&bytes, "/RD"));
+        }
+        let mut reopened = open(&bytes);
+        let mark = typed(&reopened).remove(0);
+        assert_eq!((mark.kind, mark.text.as_str()), (kind, text));
+        reopened
+            .change_text(mark.id, mark.quads[0], "OK", 16., BLUE, DATE)
+            .unwrap();
+        let saved = reopened.save_bytes(SaveMode::Incremental).unwrap();
+        let after = typed(&open(&saved)).remove(0);
+        assert_eq!(
+            (after.kind, after.text.as_str(), after.color),
+            (kind, "OK", Some(BLUE))
+        );
+        if kind == MarkKind::Callout {
+            assert!(has(&saved[bytes.len()..], "/CL"));
+        }
+    }
 }

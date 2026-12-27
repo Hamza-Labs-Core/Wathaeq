@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{atomic::AtomicBool, Arc, LazyLock};
 use wathaeq_core::{
-    stroke_commands, writer::write_atomic, Document, EditNotice, Error, Limits, MarkId, MarkKind,
-    Quad, Rect, Result, SignPicture,
+    stroke_commands, writer::write_atomic, Document, EditNotice, Error, Limits, MarkId, Quad, Rect,
+    Result, SignPicture,
 };
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -30,9 +30,8 @@ const MAX_PICTURE: u64 = 40 * 1024 * 1024;
 const PREVIEW: f32 = 720.0;
 
 /// Writes typed signatures. It has Arabic and Latin letters.
-static HAND: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
-    Arc::from(&include_bytes!("../assets/fonts/ArefRuqaa-Regular.ttf")[..])
-});
+static HAND: LazyLock<Arc<[u8]>> =
+    LazyLock::new(|| Arc::from(&include_bytes!("../assets/fonts/ArefRuqaa-Regular.ttf")[..]));
 
 impl Session {
     /// Put a signature on `page`, in the middle, around this height of the turned view.
@@ -97,7 +96,7 @@ impl Session {
     /// Page and box in the turned view of the selected comment, when it can be moved.
     pub fn selected_signature(&self) -> Option<(usize, Rect)> {
         let mark = self.selected_mark()?;
-        if !mark.can_move || (mark.kind != MarkKind::Signature && mark.size.is_none()) {
+        if !mark.can_move {
             return None;
         }
         Some((mark.page, *self.view_rects(mark).first()?))
@@ -125,6 +124,9 @@ pub(crate) fn sync(win: &ViewerWindow, session: &Session) {
     let ui = win.global::<Signing>();
     match session.selected_signature() {
         Some((page, r)) => {
+            if let Some(mark) = session.selected_mark() {
+                ui.set_frame_kind(super::markup::kind_id(mark.kind));
+            }
             ui.set_page(page as i32);
             ui.set_box(MarkBox {
                 x: r.x,
@@ -211,11 +213,8 @@ fn preview(art: &SignPicture) -> Option<Image> {
     let drawn = render_checked(&doc, 0, scale, options, &AtomicBool::new(false))
         .ok()
         .filter(|d| !d.partial)?;
-    let shown = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-        &drawn.rgba,
-        drawn.width,
-        drawn.height,
-    );
+    let shown =
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&drawn.rgba, drawn.width, drawn.height);
     Some(Image::from_rgba8(shown))
 }
 
@@ -580,7 +579,10 @@ mod tests {
             assert!(read.unwrap() == art(name));
         }
         // Nothing half written is left beside it.
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

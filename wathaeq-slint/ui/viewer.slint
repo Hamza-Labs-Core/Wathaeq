@@ -979,6 +979,11 @@ export component WathaeqViewer inherits Rectangle {
     private property <bool> dragging: false;
     // The mouse holds it. `follow` watches the pointer then, because the page can scroll away.
     private property <bool> held: false;
+    private property <int> pen-page: -1;
+    private property <float> pen-x;
+    private property <float> pen-y;
+    private property <bool> pen-active: root.pen-page >= 0 && Markup.tool == 7 && root.marking && root.current-page == root.pen-page + 1;
+    changed pen-active => { if !root.pen-active { root.pen-page = -1; } }
     private property <bool> marking: Markup.tool > 0 && !root.update-installing;
     // Drawing a free area, because the drag began away from text.
     private property <bool> boxing: false;
@@ -1061,6 +1066,12 @@ export component WathaeqViewer inherits Rectangle {
         root.extending = shift && !root.marking;
         root.current-page = page + 1;
         if Linking.open { root.boxing = true; return; }
+        if root.marking && Markup.tool >= 7 {
+            root.boxing = true;
+            root.pen-page = -1;
+            if Markup.tool == 7 { Markup.trace(true, root.from-x, root.from-y); }
+            return;
+        }
         root.boxing = root.marking && Markup.tool != 4 && Markup.tool != 6
             && !Markup.on-text(page, root.from-x, root.from-y);
         root.select(page, root.from-x, root.from-y, root.extending);
@@ -1074,6 +1085,7 @@ export component WathaeqViewer inherits Rectangle {
     function drag-to(x: length, y: length) {
         root.drag-x = x;
         root.drag-y = y;
+        if root.dragging && root.boxing && Markup.tool == 7 { Markup.trace(false, root.to-x(), root.to-y()); }
         if !root.near-start() { root.drag-moved = true; }
         if root.drag-past == 0px { root.edge-time = 0ms; }
         root.drag-select();
@@ -1331,6 +1343,22 @@ export component WathaeqViewer inherits Rectangle {
         key-pressed(e) => {
             root.shift-held = e.modifiers.shift;
             root.ctrl-held = e.modifiers.control || e.modifiers.meta;
+            if root.pen-active {
+                let step = e.modifiers.shift ? 1 : 6;
+                if e.text == Key.Escape { root.pen-page = -1; Markup.tool = 0; return accept; }
+                if e.text == Key.Return {
+                    let page = root.pen-page;
+                    root.pen-page = -1;
+                    Markup.free(page, 7, root.pen-x, root.pen-y, root.pen-x, root.pen-y);
+                    return accept;
+                }
+                if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.UpArrow || e.text == Key.DownArrow {
+                    root.pen-x = clamp(root.pen-x + (e.text == Key.LeftArrow ? -step : e.text == Key.RightArrow ? step : 0), 0, root.page-width(root.pen-page));
+                    root.pen-y = clamp(root.pen-y + (e.text == Key.UpArrow ? -step : e.text == Key.DownArrow ? step : 0), 0, root.page-height(root.pen-page));
+                    Markup.trace(false, root.pen-x, root.pen-y);
+                    return accept;
+                }
+            }
             if e.text == Key.F8 {
                 root.speech(e.modifiers.shift ? "stop" : "play");
                 return accept;
@@ -2456,7 +2484,25 @@ export component WathaeqViewer inherits Rectangle {
                         }
 
                         // The area being marked
-                        if root.dragging && root.boxing && root.drag-page == page-idx: Rectangle {
+                        if root.pen-active && root.pen-page == page-idx: Rectangle {
+                            x: root.pen-x * root.scale * 1px - 3px;
+                            y: root.pen-y * root.scale * 1px - 3px;
+                            width: 6px;
+                            height: 6px;
+                            background: Tokens.focus;
+                        }
+                        if (root.dragging && root.boxing && root.drag-page == page-idx && Markup.tool == 7) || (root.pen-active && root.pen-page == page-idx): Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-width: self.width / 1px / root.scale;
+                            viewbox-height: self.height / 1px / root.scale;
+                            commands: Markup.trail;
+                            stroke: Markup.colors[Markup.chosen[7]];
+                            stroke-width: [1, 2, 4, 8][Markup.thickness] * root.scale * 1px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                        }
+                        if root.dragging && root.boxing && root.drag-page == page-idx && Markup.tool != 7: Rectangle {
                             x: min(root.from-x, root.to-x()) * root.scale * 1px;
                             y: min(root.from-y, root.to-y()) * root.scale * 1px;
                             width: abs(root.to-x() - root.from-x) * root.scale * 1px;
@@ -2924,6 +2970,13 @@ export component WathaeqViewer inherits Rectangle {
                 height: parent.height;
                 rtl: root.rtl;
                 enabled: !root.update-installing;
+                pen-keys => {
+                    root.pen-page = max(0, root.current-page - 1);
+                    root.pen-x = root.page-width(root.pen-page) / 2;
+                    root.pen-y = root.middle-of(root.pen-page);
+                    Markup.trace(true, root.pen-x, root.pen-y);
+                    keys.focus();
+                }
                 done => { keys.focus(); }
             }
 

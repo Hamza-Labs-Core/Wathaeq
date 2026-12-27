@@ -39,6 +39,17 @@ You can still change the text after you save the file and open it again. Arabic 
 
 This text lies on top of the page. The text that was already in the file does not change.
 
+## Draw, add shapes and stamp a page
+
+In **Comments**, open **Draw and stamp**. Pick a color in the bar. For a pen or shape, choose the width and opacity. Rectangles and ovals can also have a fill color.
+
+- Drag the **Ink pen** to draw one stroke. Select it and press <kbd>Delete</kbd> to erase the stroke. Use **Undo** or **Redo** to reverse or restore the change.
+- Drag a **Line** or **Arrow** from its start to its end. For a **Rectangle** or **Oval**, drag between opposite corners.
+- Choose **Callout**, enter the text and click the page. Drag to set the box width. The bent leader moves with the box.
+- Choose **Stamp** and pick Approved, Draft, Confidential, Final, Reviewed or Void in the language of the window. Choose **Custom text** for your own Arabic or English label. Click to place it.
+
+With the keyboard, use <kbd>Tab</kbd> to reach the controls. Choose **Place at center** or, for the pen, **Draw with keys**. Draw with the arrow keys and press <kbd>Enter</kbd> to finish or <kbd>Esc</kbd> to cancel. Once placed, move the mark with the arrow keys, hold <kbd>Shift</kbd> for smaller steps and resize with <kbd>+</kbd> or <kbd>-</kbd>. Press <kbd>Enter</kbd> to edit a callout or stamp. Save the PDF to share the marks and their embedded appearances.
+
 ## Change or delete a comment
 
 - Click a comment on the page or in the list to select it.
@@ -74,17 +85,17 @@ Comments are saved the same way as other changes. See [Save](10-save.md). Other 
 
 ## Edit page content
 
-On the page you want, press **Ctrl+K** and run **Edit page content**. Use **Tab** to reach **Next item**. Items follow the order in which the PDF draws them. The panel gives the item number and the total.
+On the page you want, press <kbd>Ctrl+K</kbd> and run **Edit page content**. Use <kbd>Tab</kbd> to reach **Next item**. Items follow the order in which the PDF draws them. The panel gives the item number and the total.
 
-- For text, edit the whole field and press **Enter**. Arabic letters join automatically. The panel tells you when a substitute font was used. Check that longer text fits.
-- For a picture, choose **Replace picture** and select a PNG, JPEG, WebP or TIFF. The new picture fills the old frame. To move it, enter two percentages separated by a space and press **Enter**. For example, `10 -5` moves it right by a tenth of its width and down by a twentieth of its height along the picture’s axes.
-- **Remove** takes this occurrence off the page. Press **Esc** to close, check the result, then undo or save. For confidential information use [Black out](20-black-out.md). Removing an item can leave the original data in the file.
+- For text, edit the whole field and press <kbd>Enter</kbd>. Arabic letters join automatically. The panel tells you when a substitute font was used. Check that longer text fits.
+- For a picture, choose **Replace picture** and select a PNG, JPEG, WebP or TIFF. The new picture fills the old frame. To move it, enter two percentages separated by a space and press <kbd>Enter</kbd>. For example, `10 -5` moves it right by a tenth of its width and down by a twentieth of its height along the picture’s axes.
+- **Remove** takes this occurrence off the page. Press <kbd>Esc</kbd> to close, check the result, then undo or save. For confidential information use [Black out](20-black-out.md). Removing an item can leave the original data in the file.
 
 The editor lists simple, separate text runs and individual picture references. It skips complex fonts and layouts, pictures inside groups and text within scans.
 
 ## Find and share comments
 
-Open **Comments** and use **Tab** to reach **Find text or author**. Use @ before a name to search authors only, or enter part of a comment, then choose a kind. Use the arrow keys and **Enter** to sort by page, author, kind or newest first. Clear the search and choose **All kinds** to restore the list.
+Open **Comments** and use <kbd>Tab</kbd> to reach **Find text or author**. Use @ before a name to search authors only, or enter part of a comment, then choose a kind. Use the arrow keys and <kbd>Enter</kbd> to sort by page, author, kind or newest first. Clear the search and choose **All kinds** to restore the list.
 
 - **Save summary** writes the visible list in its current order to an HTML file. Open it in a browser to print it. Check names and text before sharing.
 - **Export comments** saves visible top-level notes, highlights, underlines and strikethroughs. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Replies, review decisions, text boxes, signatures and drawings are not transferred. Use the summary to read replies.
