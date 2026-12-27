@@ -2,6 +2,15 @@
 
 Export writes each page as a picture file. The PDF does not change. The pictures show your changes, even if you have not saved them.
 
+## Copy or save part of one page
+
+1. In **Organize mode**, select one page and open **Inspector**. Under **Visual Page Crop**, the preview shows the first selected page.
+2. Choose **Draw picture frame** and drag across the preview. Drag the corners to resize the frame or the middle to move it.
+3. With the keyboard, press <kbd>Tab</kbd> to reach the frame. The arrow keys move it. Hold <kbd>Shift</kbd> and use the arrows to move its right and bottom edges. The four margins are announced as percentages.
+4. Choose **Copy picture** to paste it into another app, or **Save PNG** to write a new file beside the PDF. The status bar gives its name.
+
+The picture uses the original colors at 300 dpi, even on dark paper or at low zoom. The PDF stays unchanged. **Apply Visual Crop** changes the document, so skip it when making a picture.
+
 ## Export
 
 1. In **Organize mode**, open the inspector with **Inspector**.

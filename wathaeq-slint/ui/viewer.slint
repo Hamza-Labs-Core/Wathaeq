@@ -451,6 +451,10 @@ export component WathaeqViewer inherits Rectangle {
     callback organize-merge-move(int, int);
     callback organize-merge-remove(int);
     callback organize-merge-apply();
+    callback picture(bool);
+    in property <bool> picture-busy;
+    in property <bool> can-copy-picture;
+    in property <bool> can-save-picture;
     callback organize-crop-margins(float);
     callback organize-crop-rect(float, float, float, float);
     callback organize-set-labels(int, string);
@@ -3442,7 +3446,54 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
+                        picture-help := Text {
+                            text: root.rtl ? "حرّك الإطار بالأسهم وغيّر حجمه مع Shift." : "Arrows move the frame. Shift + arrows resize it.";
+                            wrap: word-wrap;
+                            font-size: 11px;
+                            color: root.ink-secondary;
+                            horizontal-alignment: root.rtl ? right : left;
+                        }
+                        IconLabelButton {
+                            icon: EditIcons.edit;
+                            enabled: !root.update-installing;
+                            label: root.rtl ? "ارسم إطارًا للصورة" : "Draw picture frame";
+                            clicked => {
+                                crop-stage.drawing = true;
+                                frame-keys.focus();
+                            }
+                        }
                         crop-stage := Rectangle {
+                            property <bool> drawing: false;
+                            frame-keys := FocusScope {
+                                enabled: !root.update-installing;
+                                accessible-role: groupbox;
+                                accessible-label: (root.rtl ? "إطار الصورة، الصفحة " : "Picture frame, page ") + (root.preview-page-index + 1);
+                                accessible-description: picture-help.text;
+                                accessible-value: margins.text;
+                                changed has-focus => {
+                                    if self.has-focus { inspector.show(crop-stage.y); }
+                                    else { crop-stage.drawing = false; }
+                                }
+                                key-pressed(e) => {
+                                    if e.text == Key.Escape { crop-stage.drawing = false; return accept; }
+                                    let dx = e.text == Key.LeftArrow ? -0.01 : e.text == Key.RightArrow ? 0.01 : 0.0;
+                                    let dy = e.text == Key.UpArrow ? -0.01 : e.text == Key.DownArrow ? 0.01 : 0.0;
+                                    if dx == 0 && dy == 0 { return reject; }
+                                    crop-stage.drawing = false;
+                                    if e.modifiers.shift {
+                                        root.crop-right = clamp(root.crop-right + dx, root.crop-left + 0.05, 1.0);
+                                        root.crop-bottom = clamp(root.crop-bottom + dy, root.crop-top + 0.05, 1.0);
+                                    } else {
+                                        let x-step = clamp(dx, -root.crop-left, 1.0 - root.crop-right);
+                                        let y-step = clamp(dy, -root.crop-top, 1.0 - root.crop-bottom);
+                                        root.crop-left += x-step;
+                                        root.crop-right += x-step;
+                                        root.crop-top += y-step;
+                                        root.crop-bottom += y-step;
+                                    }
+                                    return accept;
+                                }
+                            }
                             height: 200px;
                             border-radius: 5px;
                             background: root.bg-thumb;
@@ -3660,8 +3711,34 @@ export component WathaeqViewer inherits Rectangle {
                                     }
                                 }
                             }
+                            if crop-stage.drawing: TouchArea {
+                                mouse-cursor: crosshair;
+                                moved => {
+                                    if self.pressed && !root.update-installing {
+                                        let x0 = self.pressed-x / self.width;
+                                        let y0 = self.pressed-y / self.height;
+                                        let x1 = clamp(self.mouse-x / self.width, 0.0, 1.0);
+                                        let y1 = clamp(self.mouse-y / self.height, 0.0, 1.0);
+                                        root.crop-left = min(0.95, min(x0, x1));
+                                        root.crop-top = min(0.95, min(y0, y1));
+                                        root.crop-right = max(root.crop-left + 0.05, max(x0, x1));
+                                        root.crop-bottom = max(root.crop-top + 0.05, max(y0, y1));
+                                    }
+                                }
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                        crop-stage.drawing = false;
+                                    }
+                                }
+                            }
+                            if frame-keys.has-focus: Rectangle {
+                                border-width: 2px;
+                                border-color: root.accent-blue;
+                            }
                         }
-                        Text {
+                        margins := Text {
+                            accessible-role: text;
+                            accessible-live-region: polite;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: (root.rtl ? "يسار " : "Left ") + Math.round(root.crop-left * 100)
                                 + (root.rtl ? "% · أعلى " : "% · Top ") + Math.round(root.crop-top * 100)
@@ -3670,6 +3747,18 @@ export component WathaeqViewer inherits Rectangle {
                                 + Math.round((1.0 - root.crop-bottom) * 100) + "%";
                             font-size: 10px;
                             color: root.ink-muted;
+                        }
+                        if root.can-copy-picture: IconLabelButton {
+                            icon: EditIcons.copy;
+                            enabled: !root.update-installing && !root.picture-busy;
+                            label: root.rtl ? "نسخ الصورة" : "Copy picture";
+                            clicked => { root.picture(false); }
+                        }
+                        if root.can-save-picture: IconLabelButton {
+                            icon: AppIcons.save;
+                            enabled: !root.update-installing && !root.picture-busy;
+                            label: root.rtl ? "حفظ بصيغة PNG" : "Save PNG";
+                            clicked => { root.picture(true); }
                         }
                         Across {
                             alignment: start;
@@ -4256,6 +4345,8 @@ export component WathaeqViewer inherits Rectangle {
             background: root.bg-toolbar;
 
             status-words := Text {
+                accessible-role: text;
+                accessible-live-region: polite;
                 x: Tokens.rtl ? status-side.width + 24px : 12px;
                 y: (status-bar.height - self.height) / 2;
                 width: max(1px, status-bar.width - status-side.width - 36px);
