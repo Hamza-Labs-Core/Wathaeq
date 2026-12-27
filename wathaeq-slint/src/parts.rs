@@ -432,7 +432,11 @@ impl Cutter {
         s.sync_live_document().map_err(|err| Some(not_made(&err)))?;
         let count = s.doc.page_count();
         let selected = s.selected_pages.iter().copied().filter(|p| *p < count);
-        Ok((path, Arc::clone(&s.doc), selected.collect()))
+        Ok((
+            path,
+            s.output_document().map_err(|err| Some(not_made(&err)))?,
+            selected.collect(),
+        ))
     }
 
     /// Do the work beside the window, which stays usable. `typed` is what the files are made of,

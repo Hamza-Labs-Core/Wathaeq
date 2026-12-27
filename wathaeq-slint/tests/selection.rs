@@ -48,7 +48,7 @@ fn a_drag_goes_on_over_the_next_pages_and_back() {
         assert_eq!(shown(&ui), [1, 0, 1, 0]);
         ui.invoke_copy();
         assert_eq!(*copied.borrow(), "first page\nthird page");
-        assert!(ui.get_status().contains('3'), "{}", ui.get_status());
+        assert!(ui.get_status().contains('2'), "{}", ui.get_status());
 
         // Coming back, the later pages are let go.
         ui.invoke_select(0, 399., 45., true);
@@ -81,7 +81,7 @@ fn select_all_takes_the_page_and_then_the_document() {
         ui.invoke_copy();
         assert_eq!(*copied.borrow(), "two");
         ui.invoke_select_all(1);
-        assert_eq!(shown(&ui), [1; 7]);
+        wait_until("all seven pages", || shown(&ui) == [1; 7]);
         // So many pages are read beside the window.
         ui.invoke_copy();
         wait_until("the copied text", || copied.borrow().contains("seven"));
@@ -208,9 +208,9 @@ fn select_all_on_a_page_without_text_takes_the_document() {
     on_ui_thread(|| {
         let (ui, _) = window(&["", "two", "three"]);
         ui.invoke_select_all(0);
-        assert_eq!(shown(&ui), [0, 1, 1]);
+        wait_until("the two pages with text", || shown(&ui) == [0, 1, 1]);
         ui.invoke_select_all(0);
-        assert_eq!(shown(&ui), [0, 1, 1]);
+        wait_until("the two pages with text", || shown(&ui) == [0, 1, 1]);
     });
 }
 
@@ -296,7 +296,7 @@ fn a_highlight_over_two_pages_is_one_step_to_undo() {
         ui.invoke_select_far(0, 399., 300. + GAP + 45., 1., GAP);
         let marks = ui.global::<Markup>();
         marks.invoke_press(1);
-        assert_eq!(marks.get_cards().row_count(), 2);
+        wait_until("both highlights", || marks.get_cards().row_count() == 2);
         assert_eq!(shown(&ui), [0, 0]);
         ui.invoke_organize_undo();
         assert_eq!(marks.get_cards().row_count(), 0);
@@ -436,6 +436,7 @@ fn a_drag_with_a_highlight_tool_scrolls_and_an_area_stays_on_its_page() {
         move_to(&ui, at);
         wheel(&ui, at, -200., 5);
         let_go(&ui, at);
+        wait_until("four highlights", || marks.get_cards().row_count() == 4);
         let cards = marks.get_cards();
         assert_eq!(cards.row_count(), 4);
         assert_eq!(cards.row_data(3).unwrap().page, 3);
@@ -585,5 +586,62 @@ fn the_edge_scrolls_by_the_time_that_went_by() {
             assert!((least..=170.).contains(&step), "{step} after {wait} ms");
         }
         let_go(&ui, (x, 5000.));
+    });
+}
+
+#[test]
+fn only_pages_with_copied_letters_count() {
+    on_ui_thread(|| {
+        let (ui, copied) = window(&["", "one", ""]);
+        ui.invoke_select_document();
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "one");
+        assert_eq!(ui.get_status(), "Copied the text of 1 page.");
+    });
+}
+
+#[test]
+fn a_hundred_pages_are_prepared_after_returning_to_the_window() {
+    on_ui_thread(|| {
+        // The rendering sample uses Identity-H glyph IDs without a ToUnicode map.
+        // Give every page selectable Helvetica text, including the first page.
+        let lines = "(Each line of this page contributes to the selected text.) Tj T* ".repeat(20);
+        let body = format!("BT /F1 10 Tf 30 225 Td 11 TL {lines} ET");
+        let (ui, _) = window_of(cropped(&["Selected words"; 100], "", &body));
+        assert_eq!(ui.get_pages(), 100);
+        ui.invoke_select_document();
+        let marks = ui.global::<Markup>();
+        let start = std::time::Instant::now();
+        marks.invoke_press(1);
+        eprintln!(
+            "SELECTION_CHANGE pages=100 dispatch_us={}",
+            start.elapsed().as_micros()
+        );
+        assert_eq!(marks.get_cards().row_count(), 0);
+        // A batch is published in one step. Report errors or missing pages directly.
+        wait_until("the highlight batch", || {
+            marks.get_cards().row_count() != 0 || !ui.get_error_text().is_empty()
+        });
+        assert_eq!(ui.get_error_text(), "");
+        let cards = marks.get_cards();
+        assert_eq!(cards.row_count(), 100);
+        for (page, card) in cards.iter().enumerate() {
+            assert_eq!(card.page, page as i32);
+            assert!(card.excerpt.contains("Each line"), "page {page}");
+        }
+        ui.invoke_organize_undo();
+        assert_eq!(marks.get_cards().row_count(), 0);
+    });
+}
+
+#[test]
+fn select_all_loads_a_distant_page_progressively() {
+    on_ui_thread(|| {
+        let (ui, _) = window(&["selected words"; 100]);
+        ui.invoke_select_document();
+        assert_eq!(ui.invoke_highlights(90, 0).row_count(), 0);
+        wait_until("visible selection", || {
+            ui.invoke_highlights(90, 0).row_count() == 1
+        });
     });
 }

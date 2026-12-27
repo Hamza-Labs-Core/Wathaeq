@@ -910,6 +910,7 @@ fn time_to_change_a_header_over_marks() {
         assert_eq!(red.get_count(), pages as i32);
         let with: Vec<_> = (5..10).map(|i| change(format!("Name {i}"))).collect();
         assert_eq!(red.get_lost(), 0);
+        assert_eq!(red.get_count(), pages as i32);
         eprintln!("HEADER_CHANGE marked={pages} ms={with:?} without_marks_ms={without:?}");
         let _ = ui.hide();
     });
@@ -1364,7 +1365,7 @@ fn another_button_during_a_drag_lets_go_of_the_mark_and_the_selection() {
         hold(&ui, start);
         move_to(&ui, end);
         let_go(&ui, end);
-        assert!(black.get_count() > 0);
+        wait_until("the dragged marks", || black.get_count() > 0);
     });
 }
 
@@ -1468,6 +1469,7 @@ fn page_down_takes_the_tool_along_to_the_pointer() {
         assert_eq!(chosen(&ui), [1, 1, 1, 0, 0, 0]);
         let_go(&ui, at);
         let black = ui.global::<Redacting>();
+        wait_until("three marked pages", || black.get_count() == 3);
         let marked: Vec<_> = (0..6)
             .map(|p| black.invoke_boxes(p, 0).row_count())
             .collect();
@@ -1566,6 +1568,7 @@ fn a_scrolled_drag_blacks_out_the_lines_it_shows() {
         let shown: Vec<_> = (0..6).map(|p| ui.invoke_highlights(p, 0)).collect();
         let_go(&ui, at);
         settle(ui.window());
+        wait_until("the scrolled marks", || black.get_count() == 3);
         for (page, shown) in shown.iter().enumerate() {
             let boxes = black.invoke_boxes(page as i32, 0);
             assert_eq!(boxes.row_count(), shown.row_count(), "page {page}");

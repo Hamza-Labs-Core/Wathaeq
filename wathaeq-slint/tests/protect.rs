@@ -405,3 +405,22 @@ fn screenshots() {
         }
     });
 }
+
+#[test]
+fn clicking_an_eye_from_another_field_hides_again_on_tab() {
+    on_ui_thread(|| {
+        let (ui, _) = open(false);
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        type_text(ui.window(), &word(1));
+        key(ui.window(), Key::Tab);
+        key(ui.window(), Key::Tab);
+        settle(ui.window());
+        click(ui.window(), "Show the password");
+        settle(ui.window());
+        assert!(find(ui.window(), "Hide the password").is_some());
+        key(ui.window(), Key::Tab);
+        settle(ui.window());
+        assert!(find(ui.window(), "Hide the password").is_none());
+    });
+}

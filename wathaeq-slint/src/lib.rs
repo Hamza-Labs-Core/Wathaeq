@@ -474,6 +474,7 @@ pub struct Session {
     paper: i32,
     page_cache: LruCache,
     thumb_cache: LruCache,
+    recent: RefCell<selection::Recent>,
     selection: Option<selection::Span>,
     selection_anchor: Option<(usize, usize)>,
     matches: Vec<SearchMatch>,
@@ -495,7 +496,9 @@ pub struct Session {
     /// Locks copies of unsaved changes as the file is locked.
     lock: Option<wathaeq_core::Protection>,
     /// The next change is only one of the outline.
-    only_titles: bool,
+    title_view: Option<Arc<Document>>,
+    /// The reader outline is newer than the underlying PDF objects.
+    projected_titles: bool,
     /// What waits in the panels for this file, while another tab shows.
     aside: aside::Aside,
 }
@@ -584,6 +587,7 @@ impl Session {
             paper: 0,
             page_cache: LruCache::new(PAGE_CACHE_BYTES),
             thumb_cache: LruCache::new(THUMB_CACHE_BYTES),
+            recent: RefCell::default(),
             selection: None,
             selection_anchor: None,
             matches: Vec::new(),
@@ -600,7 +604,8 @@ impl Session {
             forms: forms::FormState::default(),
             marked,
             lock: None,
-            only_titles: false,
+            title_view: None,
+            projected_titles: false,
             aside: aside::Aside::default(),
         };
         session.note_opened();
@@ -612,14 +617,22 @@ impl Session {
     ///
     /// Returns `Ok(true)` if `self.doc` was refreshed and caches were invalidated.
     pub fn sync_live_document(&mut self) -> Result<bool> {
-        let only_titles = std::mem::take(&mut self.only_titles);
+        let view = self.title_view.take();
         let rev = self.edit.revision();
         if rev == self.doc_revision {
             return Ok(false);
         }
-        let new_doc = self.edit.live_document()?;
+        let only_titles = view.is_some();
+        let new_doc = match view {
+            Some(doc) => doc,
+            None => self.edit.live_document()?,
+        };
         let new_count = new_doc.page_count();
         let old_doc = std::mem::replace(&mut self.doc, new_doc);
+        self.projected_titles = only_titles;
+        if !only_titles {
+            *self.recent.get_mut() = Default::default();
+        }
         self.doc_revision = rev;
         let only_comments = self.note_live_change();
         if only_titles {
@@ -1312,7 +1325,16 @@ impl Session {
         )
     }
 
-    /// Access the underlying `Document`.
+    /// Consumers that copy raw PDF objects need the current outline in the PDF too.
+    fn output_document(&self) -> Result<Arc<Document>> {
+        if self.projected_titles {
+            self.edit.live_document()
+        } else {
+            Ok(Arc::clone(&self.doc))
+        }
+    }
+
+    /// Access the reader snapshot. Its outline may include edits pending serialization.
     pub fn document(&self) -> &Arc<Document> {
         &self.doc
     }
@@ -1483,7 +1505,7 @@ impl Session {
             return;
         };
         let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
-        let Ok(pt) = self.doc.page_text(page) else {
+        let Ok(pt) = self.selection_text(page) else {
             return;
         };
         let byte = match pt.hit(x, y) {
@@ -1515,7 +1537,7 @@ impl Session {
             self.select_document();
             return;
         }
-        let Ok(pt) = self.doc.page_text(page) else {
+        let Ok(pt) = self.selection_text(page) else {
             self.selection = None;
             self.selection_anchor = None;
             return;
@@ -1660,7 +1682,7 @@ impl Session {
         let Ok(info) = self.doc.page_info(page) else {
             return Vec::new();
         };
-        let Ok(pt) = self.doc.page_text(page) else {
+        let Ok(pt) = self.selection_text(page) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -1681,7 +1703,7 @@ impl Session {
             }
         }
 
-        let selected = self.selection.map(|s| s.shown(&self.doc, page, pt));
+        let selected = self.selection.map(|s| s.shown(&self.doc, page, &pt));
         for range in selected.into_iter().flatten() {
             for r in pt.selection_rects(range) {
                 let vr = page_rect_to_view(info, self.options.rotation, r);
@@ -3704,7 +3726,21 @@ fn bind_session(
     // Wire `highlights` (returns immediately with zero extraction when unused)
     {
         let state = Rc::clone(&state);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (queue, weak) = (Rc::new(selection::Viewport::default()), win.as_weak());
         win.on_highlights(move |page, _mark| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let page = page.max(0) as usize;
+                let s = state.borrow();
+                if s.selection
+                    .is_some_and(|span| span.to.1 == usize::MAX && span.pages().contains(&page))
+                    && s.recent.borrow_mut().lookup(page).is_none()
+                {
+                    queue.request(&weak, &state, page);
+                    return Default::default();
+                }
+            }
             let boxes = state.borrow().highlights_for_page(page.max(0) as usize);
             Rc::new(VecModel::from(boxes)).into()
         });

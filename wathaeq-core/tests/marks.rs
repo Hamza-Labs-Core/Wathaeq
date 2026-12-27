@@ -887,3 +887,19 @@ fn adobe_namespace_and_bad_batches() {
     assert_eq!(target.marks().0[0].text, "A & B");
     assert_eq!(target.marks().0[0].author, "ليلى");
 }
+
+#[test]
+fn refused_batch_preserves_the_previous_redo_branch() {
+    let mut edit = open(&simple());
+    let doc = edit.live_document().unwrap();
+    let make = || mark(&doc, 0, MarkKind::Highlight, WORD);
+    let original = edit.add_mark(0, make()).unwrap();
+    let revision = edit.revision();
+    assert!(edit.undo());
+    assert!(edit.add_marks(vec![(0, make()), (1, make())]).is_err());
+    assert!(!edit.is_dirty() && edit.marks().0.is_empty());
+    assert!(edit.redo());
+    assert_eq!(edit.revision(), revision);
+    assert_eq!(edit.marks().0[0].id, original);
+    assert!(!edit.redo());
+}

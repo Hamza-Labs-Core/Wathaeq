@@ -34,9 +34,9 @@ fn destination(text: &str) -> Option<LinkTarget> {
 fn areas(s: &Session, page: usize, text: &str) -> Option<Vec<Rect>> {
     if text.trim().is_empty() {
         let span = s.selection?;
-        let words = s.doc.page_text(page).ok()?;
+        let words = s.selection_text(page).ok()?;
         let boxes: Vec<_> = span
-            .shown(&s.doc, page, words)
+            .shown(&s.doc, page, &words)
             .into_iter()
             .flat_map(|r| words.selection_rects(r))
             .filter(|r| r.w > 0. && r.h > 0.)

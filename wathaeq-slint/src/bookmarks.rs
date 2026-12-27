@@ -86,7 +86,7 @@ impl Session {
             name.extend(word.chars().take(FROM_TEXT));
         }
         let (page, byte) = self.selection?.from;
-        let words = self.doc.page_text(page).ok()?;
+        let words = self.selection_text(page).ok()?;
         let first = words.glyphs.iter().find(|g| g.byte_end > byte);
         let at = first.and_then(|g| self.on_page(page, 0.0, g.rect.y));
         (!name.is_empty()).then_some((name, page, at))
@@ -136,7 +136,9 @@ impl Pane {
             }
         };
         let closed = std::mem::take(&mut s.collapsed_outline);
-        s.only_titles = shown;
+        if shown {
+            s.title_view = s.edit.bookmark_view(&s.doc, |i| moved(i, new));
+        }
         (self.refresh)(win, &mut s);
         s.collapsed_outline = closed.into_iter().filter_map(|i| moved(i, new)).collect();
         let count = s.doc.outline().len();

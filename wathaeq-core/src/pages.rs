@@ -1991,12 +1991,10 @@ impl EditSession {
         self.next_revision = self.next_revision.saturating_add(1);
     }
 
-    /// Make the last two edits one step for undo.
-    pub(crate) fn join_last_edits(&mut self) {
-        if self.undo_stack.len() > 1 {
-            self.undo_stack.pop();
-            self.undo_revs.pop();
-        }
+    /// A staging session never needs to keep its intermediate page snapshots.
+    pub(crate) fn discard_history(&mut self) {
+        self.undo_stack.clear();
+        self.undo_revs.clear();
     }
 
     /// A number that stays with this page when pages are moved, added or deleted.

@@ -1418,23 +1418,22 @@ impl EditSession {
 
     /// Add marks to several pages as one undoable edit. When one of them is refused, none is added.
     pub fn add_marks(&mut self, marks: Vec<(usize, NewMark)>) -> Result<Vec<MarkId>> {
+        if marks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Stage even source repairs and isolated pages away from both history stacks.
+        let mut staged = self.with_marks(Arc::clone(&self.current.marks));
         let mut ids = Vec::with_capacity(marks.len());
         for (index, mark) in marks {
-            match self.add_mark(index, mark) {
-                Ok(id) => {
-                    if !ids.is_empty() {
-                        self.join_last_edits();
-                    }
-                    ids.push(id);
-                }
-                Err(err) => {
-                    if !ids.is_empty() {
-                        self.undo();
-                    }
-                    return Err(err);
-                }
-            }
+            ids.push(staged.add_mark(index, mark)?);
+            staged.discard_history();
         }
+        self.push_undo_checkpoint();
+        self.sources = staged.sources;
+        self.base_bytes = staged.base_bytes;
+        self.current = staged.current;
+        self.next_mark_id = staged.next_mark_id;
+        self.repaired = staged.repaired;
         Ok(ids)
     }
 
