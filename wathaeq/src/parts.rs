@@ -78,6 +78,33 @@ impl PartsWriter for BesideSource {
         })
     }
 
+    fn choose_clean_copy(
+        &self,
+        win: &wathaeq_slint::ViewerWindow,
+        source: &Path,
+        then: wathaeq_slint::Chosen,
+    ) {
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let asking = crate::asking::for_place(win);
+        let dialog = crate::attached::dialog(win, source, "Save a new PDF", "حفظ ملف PDF جديد")
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(format!("{stem}-clean.pdf"))
+            .save_file();
+        let _ = slint::spawn_local(async move {
+            let chosen = dialog.await;
+            drop(asking);
+            then(chosen.map(|f| f.path().to_path_buf()));
+        });
+    }
+
+    fn write_clean_copy(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(app) = default_managed_install_dir() {
+            wathaeq_slint::update::validate_output_path_outside_install_dir(path, &app, false)
+                .map_err(|_| std::io::Error::from(ErrorKind::PermissionDenied))?;
+        }
+        wathaeq_core::write_atomic_create_new(path, bytes)
+    }
+
     fn text(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         first_free(source, "text.txt", |path| {
             edited_copy::create_new(path, bytes)
@@ -176,6 +203,14 @@ mod tests {
             assert_eq!(writer.flattened(&source, &bytes).unwrap(), dir.join(name));
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
         }
+
+        std::fs::write(&source, b"original").unwrap();
+        assert!(writer.write_clean_copy(&source, b"sanitized").is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        let clean = dir.join("نسخة.pdf");
+        writer.write_clean_copy(&clean, b"sanitized").unwrap();
+        assert!(writer.write_clean_copy(&clean, b"later").is_err());
+        assert_eq!(std::fs::read(clean).unwrap(), b"sanitized");
 
         let first = writer.folder(&source).unwrap();
         assert_eq!(first, dir.join("عقد 2-parts"));

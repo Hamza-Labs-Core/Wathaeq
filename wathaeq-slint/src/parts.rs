@@ -32,6 +32,13 @@ pub trait PartsWriter: Send + Sync {
     fn flattened(&self, _source: &Path, _bytes: &[u8]) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    /// Ask for a new destination. Cancelling leaves the source alone.
+    fn choose_clean_copy(&self, _win: &ViewerWindow, _source: &Path, then: super::Chosen) {
+        then(None);
+    }
+    fn write_clean_copy(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Save UTF-8 text under a fresh name.
     fn text(&self, _source: &Path, _bytes: &[u8]) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
@@ -634,6 +641,7 @@ impl TabSet {
     pub fn set_parts_writer(self: &Rc<Self>, writer: Arc<dyn PartsWriter>) {
         let Some(win) = self.window() else { return };
         super::redact::set_writer(self, &win, Arc::clone(&writer));
+        super::sanitize::bind(self, &win, Arc::clone(&writer));
         super::smaller::set_writer(self, &win, Arc::clone(&writer));
         let cutter = Rc::new(Cutter {
             tabs: Rc::downgrade(self),

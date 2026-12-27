@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Making a copy of the file that takes less room.
 import { Tokens, IconButton, IconLabelButton, Icon, AppIcons } from "@maktab-kit/kit.slint";
-import { Across } from "across.slint";
+import { Across, TickLine } from "across.slint";
 
 export global Shrinking {
     // New files can be written from here.
@@ -157,6 +157,123 @@ export component FlattenPanel inherits VerticalLayout {
             icon: AppIcons.close;
             text: Tokens.rtl ? "إيقاف" : "Stop";
             clicked => { Shrinking.cancel(); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+}
+
+export global Cleaning {
+    in property <string> document-key;
+    in property <string> message;
+    in property <bool> busy;
+    in property <bool> ready;
+    in-out property <int> wanted;
+    callback inspect();
+    callback save();
+    in property <bool> has-metadata;
+    in-out property <bool> remove-metadata;
+    in property <bool> has-comments;
+    in-out property <bool> remove-comments;
+    in property <bool> has-files;
+    in-out property <bool> remove-files;
+    in property <bool> has-forms;
+    in-out property <bool> remove-forms;
+    in property <bool> has-layers;
+    in-out property <bool> remove-layers;
+    in property <bool> has-bookmarks;
+    in-out property <bool> remove-bookmarks;
+    in property <bool> has-structure;
+    in-out property <bool> remove-structure;
+}
+
+export component CleaningPanel inherits VerticalLayout {
+    in property <bool> enabled: true;
+    callback reveal();
+    spacing: 10px;
+    private property <int> wanted: Cleaning.wanted;
+    function take() {
+        if self.wanted != 0 {
+            Cleaning.wanted = 0;
+            self.reveal();
+            inspect.focus-button();
+        }
+    }
+    changed wanted => { self.take(); }
+    init => { self.take(); }
+    Across {
+        alignment: start;
+        inspect := IconLabelButton {
+            icon: AppIcons.warning;
+            enabled: root.enabled && !Cleaning.busy;
+            label: Tokens.rtl ? "إزالة المعلومات المخفية…" : "Remove Hidden Information…";
+            clicked => { Cleaning.inspect(); }
+        }
+    }
+    if Cleaning.message != "": FocusScope {
+        height: answer.preferred-height;
+        accessible-role: groupbox;
+        accessible-label: Cleaning.message;
+        init => { self.focus(); }
+        answer := Words {
+            width: parent.width;
+            text: Cleaning.message;
+        }
+    }
+    if Cleaning.busy: Words {
+        text: Tokens.rtl ? "جارٍ العمل…" : "Working…";
+    }
+    if Cleaning.ready: Words {
+        text: Tokens.rtl ? "اختر ما تريد إزالته. تُحذف الإصدارات السابقة والبيانات غير المستخدمة دائمًا. لن تحتفظ النسخة بصحة التوقيعات الرقمية." : "Choose what to remove. The copy always drops previous revisions and unused data. Digital signatures will no longer be valid.";
+    }
+    if Cleaning.ready && Cleaning.has-metadata: TickLine {
+        text: Tokens.rtl ? "الخصائص والبيانات الخاصة" : "Properties and private data";
+        checked <=> Cleaning.remove-metadata;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready && Cleaning.has-comments: TickLine {
+        text: Tokens.rtl ? "التعليقات والعلامات" : "Comments and markup";
+        checked <=> Cleaning.remove-comments;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready && Cleaning.has-files: TickLine {
+        text: Tokens.rtl ? "الملفات المرفقة" : "Attached files";
+        checked <=> Cleaning.remove-files;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready && Cleaning.has-forms: TickLine {
+        text: Tokens.rtl ? "حقول النماذج والإجراءات والبرامج النصية" : "Form fields, actions and scripts";
+        checked <=> Cleaning.remove-forms;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready && Cleaning.has-layers: TickLine {
+        text: Tokens.rtl ? "الطبقات المخفية" : "Hidden layers";
+        checked <=> Cleaning.remove-layers;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready && Cleaning.has-bookmarks: TickLine {
+        text: Tokens.rtl ? "الإشارات المرجعية" : "Bookmarks";
+        checked <=> Cleaning.remove-bookmarks;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready && Cleaning.has-structure: TickLine {
+        text: Tokens.rtl ? "بنية القراءة وتسلسل المقالات" : "Reading structure and article threads";
+        checked <=> Cleaning.remove-structure;
+        enabled: !Cleaning.busy;
+        reveal => { root.reveal(); }
+    }
+    if Cleaning.ready: Across {
+        alignment: start;
+        IconLabelButton {
+            icon: AppIcons.warning;
+            enabled: root.enabled && !Cleaning.busy;
+            label: Tokens.rtl ? "حفظ نسخة جديدة…" : "Save New Copy…";
+            clicked => { Cleaning.save(); }
         }
     }
     Rectangle { height: 1px; background: Tokens.border-card; }
