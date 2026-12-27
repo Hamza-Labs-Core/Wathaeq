@@ -24,6 +24,7 @@ use std::sync::{atomic::Ordering, mpsc, Arc};
 use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
 
+mod create;
 mod disk;
 mod many;
 pub(crate) mod reading;
@@ -70,6 +71,7 @@ struct View {
 }
 
 struct Tab {
+    untitled: bool,
     path: PathBuf,
     /// The one name of the file, whichever way it was reached, from when its drive answered. The
     /// drive is not asked again: it can be gone by now, and the window would wait for it.
@@ -97,6 +99,7 @@ impl Tab {
     fn new(path: PathBuf, held: Held) -> Self {
         Self {
             path,
+            untitled: false,
             real: None,
             saved: None,
             held,
@@ -183,6 +186,8 @@ pub struct TabSet {
     turn: Cell<u64>,
     /// The wait for the file of a tab that was clicked.
     choosing: RefCell<Option<Rc<Wait>>>,
+    pictures: RefCell<Vec<PathBuf>>,
+    serial: Cell<u64>,
 }
 
 /// Whether a file shows once its drive has answered.
@@ -224,11 +229,14 @@ impl TabSet {
             ask: RefCell::new(Arc::new(disk::ask)),
             turn: Cell::new(0),
             choosing: RefCell::default(),
+            pictures: RefCell::default(),
+            serial: Cell::new(0),
         });
         *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
         waiting::bind(win);
         let ui = win.global::<Tabs>();
         ui.set_available(true);
+        set.bind_creation(win);
         ui.set_items(Rc::clone(&set.items).into());
         let s = Rc::clone(&set);
         ui.on_select(move |i| {
@@ -609,21 +617,32 @@ impl TabSet {
         }
         let current = self.current.get();
         let files = self.tabs.borrow();
-        let files = files.iter().enumerate().map(|(i, tab)| {
-            let file = tab.saved.as_ref().unwrap_or(&tab.path);
-            let place = match &tab.back {
-                Some(back) => back,
-                None if Some(i) == current => &window,
-                None => &tab.place,
-            };
-            let file = std::path::absolute(file).unwrap_or_else(|_| file.clone());
-            (file, place.clone())
-        });
-        let files = files.collect();
+        let wanted = self.asked_from.get().or(current).unwrap_or(0);
+        let selected = files
+            .iter()
+            .take(wanted)
+            .filter(|tab| !tab.untitled)
+            .count();
+        let files = files
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| !tab.untitled)
+            .map(|(i, tab)| {
+                let file = tab.saved.as_ref().unwrap_or(&tab.path);
+                let place = match &tab.back {
+                    Some(back) => back,
+                    None if Some(i) == current => &window,
+                    None => &tab.place,
+                };
+                let file = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+                (file, place.clone())
+            });
+        let files: Vec<_> = files.collect();
+        let selected = selected.min(files.len().saturating_sub(1));
         Left {
             window,
             files,
-            current: self.asked_from.get().or(current).unwrap_or(0),
+            current: selected,
         }
     }
 
@@ -1210,6 +1229,12 @@ impl TabSet {
                 let tab = &mut self.tabs.borrow_mut()[i];
                 // After Save As the tab is the saved file, whatever name the next save has to take.
                 if save_target().is_some() || tab.saved.as_ref() == Some(&tab.path) {
+                    if tab.untitled {
+                        tab.untitled = false;
+                        if let Some(win) = self.window() {
+                            win.global::<Tabs>().set_untitled(false);
+                        }
+                    }
                     tab.path = file.clone();
                     tab.real = real;
                 }
@@ -1398,6 +1423,7 @@ impl TabSet {
         markup::sync_rows(&self.items, rows);
         let current = self.current.get().map_or(-1, |i| i as i32);
         win.global::<Tabs>().set_current(current);
+        win.global::<Tabs>().set_untitled(self.untitled());
         if !self.closing.get() {
             self.store();
         }
@@ -1411,11 +1437,17 @@ impl TabSet {
             return;
         }
         let tabs = self.tabs.borrow();
+        let current = tabs
+            .iter()
+            .take(self.current.get().unwrap_or(0))
+            .filter(|tab| !tab.untitled)
+            .count();
         let paths: Vec<PathBuf> = tabs
             .iter()
+            .filter(|tab| !tab.untitled)
             .map(|t| std::path::absolute(&t.path).unwrap_or_else(|_| t.path.clone()))
             .collect();
-        (self.remember)(Some((&paths, self.current.get().unwrap_or(0))));
+        (self.remember)(Some((&paths, current.min(paths.len().saturating_sub(1)))));
     }
 
     /// The current file was changed, saved or undone.

@@ -66,6 +66,8 @@ pub(crate) fn show_sizes(win: &ViewerWindow, session: &Session) {
 /// Wire the page layout of `win` to a session that was just opened in it.
 pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
     let ui = win.global::<PageLayout>();
+    let book = Rc::clone(state);
+    win.on_book_from_right(move || book.borrow().doc.reads_from_right());
     let read = move |win: &ViewerWindow, session: &mut Session| {
         // Asked once two pages are wanted, because it can take reading a few pages.
         if !std::mem::replace(&mut session.asked_direction, true) {

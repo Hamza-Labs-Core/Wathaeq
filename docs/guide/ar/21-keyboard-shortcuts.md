@@ -82,6 +82,7 @@
 
 | المفاتيح | الإجراء |
 | --- | --- |
+| <kbd>Ctrl+N</kbd> | إنشاء ملف PDF فارغ |
 | <kbd>Ctrl+O</kbd> | فتح ملف |
 | <kbd>Ctrl+Tab</kbd>، <kbd>Ctrl+Shift+Tab</kbd> | الملف المفتوح التالي أو السابق |
 | <kbd>Ctrl+W</kbd> | إغلاق هذا الملف |

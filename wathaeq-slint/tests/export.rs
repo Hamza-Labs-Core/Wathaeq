@@ -228,6 +228,24 @@ fn written(disk: &Disk) -> Vec<(usize, bool)> {
 }
 
 #[test]
+fn picture_saves_only_the_preview_without_replacing_or_cropping() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, disk) = two_pages(rtl);
+            ui.set_crop_left(0.25);
+            ui.set_crop_right(0.75);
+            ui.invoke_picture(true);
+            wait_until("picture", || !ui.get_picture_busy());
+            assert_eq!(written(&disk), vec![(0, false)]);
+            assert_eq!(*disk.arabic.lock().unwrap(), vec![rtl]);
+            assert!(ui.get_status().contains("page-1.png"));
+            assert_eq!(ui.get_selected_count(), 2);
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
 fn an_export_that_replaces_nothing_asks_nothing() {
     on_ui_thread(|| {
         let (ui, disk) = two_pages(false);

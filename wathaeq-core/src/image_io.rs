@@ -520,6 +520,32 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
 // JPEG inspector (lossless PDF /DCTDecode passthrough) & Baseline JFIF encoder
 // ============================================================================
 
+/// Only interpret APP markers before the compressed scan data.
+pub(crate) fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut tail = bytes.strip_prefix(b"\xff\xd8").unwrap_or_default();
+    std::iter::from_fn(move || loop {
+        tail = tail.strip_prefix(&[0xff])?;
+        while tail.first() == Some(&0xff) {
+            tail = &tail[1..];
+        }
+        let marker = *tail.first()?;
+        tail = &tail[1..];
+        match marker {
+            0xd9 | 0xda => return None,
+            0x01 | 0xd0..=0xd7 => continue,
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes(tail.get(..2)?.try_into().ok()?));
+        let body = tail.get(2..len)?;
+        tail = tail.get(len..)?;
+        return Some((marker, body));
+    })
+}
+
+pub(crate) fn adobe_jpeg(bytes: &[u8]) -> bool {
+    jpeg_segments(bytes).any(|(marker, body)| marker == 0xee && body.starts_with(b"Adobe"))
+}
+
 fn decode_jpeg_info(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err(Error::InvalidPdf("invalid JPEG SOI header".to_string()));
@@ -2073,6 +2099,54 @@ fn read_u32_endian(bytes: &[u8], off: usize, le: bool) -> Result<u32> {
     } else {
         u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
     })
+}
+
+/// TIFF and EXIF store resolution as two rational numbers in the first directory.
+pub(crate) fn tiff_density(bytes: &[u8]) -> Option<(f32, f32)> {
+    let le = match bytes.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let short = |data: &[u8], off| read_u16_endian(data, off, le).ok();
+    let long = |data: &[u8], off| read_u32_endian(data, off, le).ok();
+    if short(bytes, 2)? != 42 {
+        return None;
+    }
+    let table = bytes.get(long(bytes, 4)? as usize..)?;
+    let count = usize::from(short(table, 0)?);
+    let entries = table.get(2..2 + 12 * count)?;
+    let (mut x, mut y, mut factor) = (None, None, 1.);
+    for entry in entries.as_chunks::<12>().0.iter() {
+        if long(entry, 4)? != 1 {
+            continue;
+        }
+        match (short(entry, 0)?, short(entry, 2)?) {
+            (tag @ (282 | 283), 5) => {
+                let pair = bytes.get(long(entry, 8)? as usize..)?;
+                let denominator = long(pair, 4)?;
+                if denominator == 0 {
+                    return None;
+                }
+                let value = long(pair, 0)? as f32 / denominator as f32;
+                if tag == 282 {
+                    x = Some(value);
+                } else {
+                    y = Some(value);
+                }
+            }
+            (296, 3) => {
+                factor = match short(entry, 8)? {
+                    2 => 1.,
+                    3 => 2.54,
+                    _ => return None,
+                }
+            }
+            _ => {}
+        }
+    }
+    let (x, y) = (x? * factor, y? * factor);
+    (x > 0. && y > 0.).then_some((x, y))
 }
 
 fn read_tiff_u32_array(

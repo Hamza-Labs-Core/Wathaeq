@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The standalone Wathaeq window: the Maktab title bar above the embeddable
 // `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
+import { NewDocument } from "new-document.slint";
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
     SearchRow,
@@ -200,7 +201,7 @@ export component ViewerWindow inherits Window {
     // (or active IME composition), because Slint 1.19.1 focus transfer drops
     // uncommitted desktop IME preedit instead of committing it.
     public function focus-update-banner() -> bool {
-        if !update-banner.shown
+        if root.presenting || !update-banner.shown
             || (root.update-installing && root.update-phase != UpdatePhase.waiting)
             || root.inline-editor-focused
             || TextInputInterface.text-input-focused
@@ -214,7 +215,7 @@ export component ViewerWindow inherits Window {
     // Restore keyboard focus to the document viewer unless an update install is freezing edits.
     public function focus-viewer() {
         // The document rests behind the print window.
-        if root.update-installing || PrintState.open { return; }
+        if root.presenting || root.update-installing || PrintState.open { return; }
         view.focus();
     }
 
@@ -309,6 +310,7 @@ export component ViewerWindow inherits Window {
         if e.modifiers.shift {
             return (e.text == "s" || e.text == "S" || e.text == "س") && Tabs.can-save-as && Tabs.run("save-as");
         }
+        if e.text == "n" || e.text == "N" || e.text == "ى" { return Tabs.run("new-blank"); }
         if e.text == "o" || e.text == "خ" { return Tabs.run("open"); }
         if e.text == "w" || e.text == "ص" { return Tabs.run("close-tab"); }
         return false;
@@ -322,6 +324,7 @@ export component ViewerWindow inherits Window {
     // Run one of the viewer's existing commands by its name (see `WathaeqViewer.run-command`).
     public function run-command(id: string) {
         if PrintState.open && id != "theme" && id != "language" { return; }
+        if id == "present" { root.present(); return; }
         if root.update-installing || !Tabs.run(id) { view.run-command(id); }
     }
 
@@ -513,6 +516,10 @@ export component ViewerWindow inherits Window {
     callback organize-merge-move <=> view.organize-merge-move;
     callback organize-merge-remove <=> view.organize-merge-remove;
     callback organize-merge-apply <=> view.organize-merge-apply;
+    callback picture <=> view.picture;
+    in property <bool> picture-busy <=> view.picture-busy;
+    in property <bool> can-copy-picture <=> view.can-copy-picture;
+    in property <bool> can-save-picture <=> view.can-save-picture;
     callback organize-crop-margins <=> view.organize-crop-margins;
     callback organize-crop-rect <=> view.organize-crop-rect;
     callback organize-set-labels <=> view.organize-set-labels;
@@ -528,6 +535,44 @@ export component ViewerWindow inherits Window {
     // Host hook invoked when the user clicks Export Images `(format, dpi, transparent, grayscale)`.
     callback export-images-requested(int, int, bool, bool);
 
+    // Presentation owns the keyboard and the native window, but leaves the reader's
+    // layout and zoom intact. Book direction is independent of interface language.
+    out property <bool> presenting: false;
+    private property <bool> presentation-rtl;
+    private property <bool> blank-slide;
+    callback book-from-right() -> bool;
+    public function present() {
+        if root.presenting || root.pages <= 0 || root.password-required || root.organize-mode
+            || root.update-installing || PrintState.open || CloseQuestion.asks || ExportQuestion.open
+            || root.inline-editor-focused || TextInputInterface.text-input-focused { return; }
+        root.presentation-rtl = root.book-from-right();
+        root.blank-slide = false;
+        root.presenting = true;
+        root.full-screen = true;
+        stage.focus();
+    }
+    public function end-presentation() {
+        if !root.presenting { return; }
+        root.presenting = false;
+        root.full-screen = false;
+        view.jump(root.current-page - 1, 0);
+        root.focus-viewer();
+    }
+    changed presenting => { view.report(); }
+    changed full-screen => {
+        if !root.full-screen { root.end-presentation(); }
+    }
+    private property <bool> interrupt-show: root.pages <= 0 || root.password-required
+        || root.update-installing || CloseQuestion.asks || PrintState.open;
+    changed interrupt-show => {
+        if root.interrupt-show { root.end-presentation(); }
+    }
+    function show-page(number: int) {
+        root.blank-slide = false;
+        root.current-page = clamp(number, 1, root.pages);
+        view.report();
+    }
+
     forward-focus: view;
 
     // Saved or undone while the question was open: nothing is left to ask about.
@@ -539,6 +584,7 @@ export component ViewerWindow inherits Window {
     // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
     // constrain the window. Ctrl+K opens the command field wherever focus is.
     keys := ChromeKeys {
+        visible: !root.presenting;
         // A click on an empty place must not take the keyboard from the viewer, which has the
         // keys to save, find and undo.
         focus-on-click: false;
@@ -563,7 +609,7 @@ export component ViewerWindow inherits Window {
             chrome(action) => { root.chrome(action); }
             command(id) => {
                 root.command(id);
-                if !root.update-installing && !PrintState.open {
+                if !root.presenting && !root.update-installing && !PrintState.open {
                     view.focus();
                 }
             }
@@ -724,6 +770,12 @@ export component ViewerWindow inherits Window {
                 if root.inline-editor-focused || TextInputInterface.text-input-focused {
                     return reject;
                 }
+                if !e.modifiers.alt && !e.modifiers.meta && !e.modifiers.shift
+                    && ((!e.modifiers.control && e.text == Key.F5)
+                        || (e.modifiers.control && (e.text == "l" || e.text == "L" || e.text == "م"))) {
+                    root.present();
+                    return accept;
+                }
                 if e.text == Key.F6 && root.focus-update-banner() {
                     return accept;
                 }
@@ -739,6 +791,7 @@ export component ViewerWindow inherits Window {
                 standalone: true;
                 can-open: Tabs.available;
                 open-file => { Tabs.pick(); }
+                new-file(pictures) => { Tabs.start(pictures); }
                 choose-files(range, at) => { Tabs.pick-pages(range, at); }
                 can-save-as: Tabs.can-save-as && root.can-save;
                 save-as => { Tabs.save-as(); }
@@ -842,6 +895,57 @@ export component ViewerWindow inherits Window {
         width: 100%;
         height: 100%;
     }
+    stage := FocusScope {
+        visible: root.presenting;
+        width: root.width;
+        height: root.height;
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.end-presentation(); return accept; }
+            if e.text == Key.Home { root.show-page(1); }
+            else if e.text == Key.End { root.show-page(root.pages); }
+            else if e.text == Key.PageDown || e.text == Key.DownArrow
+                || (e.text == " " && !e.modifiers.shift)
+                || e.text == (root.presentation-rtl ? Key.LeftArrow : Key.RightArrow) {
+                root.show-page(root.current-page + 1);
+            } else if e.text == Key.PageUp || e.text == Key.UpArrow || e.text == " "
+                || e.text == (root.presentation-rtl ? Key.RightArrow : Key.LeftArrow) {
+                root.show-page(root.current-page - 1);
+            } else if !e.repeat && (e.text == "." || e.text == "b" || e.text == "B" || e.text == "لا") {
+                root.blank-slide = !root.blank-slide;
+            }
+            return accept;
+        }
+        Rectangle {
+            background: root.blank-slide ? #000 : Tokens.canvas;
+            if root.presenting && !root.blank-slide && root.current-page > 0
+                && root.current-page <= root.sizes.length: Image {
+                private property <int> idx: root.current-page - 1;
+                private property <float> fit: min(stage.width / 1px / max(1, root.sizes[idx].w),
+                    stage.height / 1px / max(1, root.sizes[idx].h));
+                width: root.sizes[idx].w * fit * 1px;
+                height: root.sizes[idx].h * fit * 1px;
+                x: (stage.width - self.width) / 2;
+                y: (stage.height - self.height) / 2;
+                source: root.raster(idx, fit * (1px / 1phx), false,
+                    2 * idx < root.versions.length ? root.versions[2 * idx] : 0);
+                image-fit: fill;
+                accessible-role: image;
+                accessible-live-region: polite;
+                accessible-label: root.rtl ? "الصفحة " + root.current-page + " من " + root.pages
+                    : "Page " + root.current-page + " of " + root.pages;
+            }
+            TouchArea {
+                clicked => { root.show-page(root.current-page + 1); }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.right {
+                        root.show-page(root.current-page - 1);
+                    }
+                }
+            }
+        }
+    }
+
     // Over everything.
     unsaved := UnsavedDialog {
         occasion: CloseQuestion.updating ? UnsavedOccasion.update
@@ -860,6 +964,20 @@ export component ViewerWindow inherits Window {
         height: 100%;
     }
 
+
+    private property <bool> creating: Tabs.creating;
+    changed creating => {
+        if root.creating { new-popup.show(); }
+        else { new-popup.close(); root.focus-viewer(); }
+    }
+    new-popup := PopupWindow {
+        close-policy: no-auto-close;
+        width: min(440px, root.width);
+        height: Tabs.pictures ? 390px : 290px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        NewDocument { width: 100%; height: 100%; }
+    }
 
     about-popup := PopupWindow {
         width: 380px;

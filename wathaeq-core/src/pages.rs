@@ -1874,6 +1874,12 @@ impl EditSession {
         self.revision
     }
 
+    /// Treat the initial revision of a newly created document as unsaved, without adding an undo step.
+    pub fn mark_new(&mut self) {
+        self.saved_revision = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1);
+    }
+
     /// True if there are unsaved changes relative to the last `mark_saved()` / initial open.
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision || self.protection != self.saved_protection
