@@ -79,6 +79,8 @@ use wathaeq_slint::{
 const APP: &str = "Wathaeq · وثائق";
 
 const USAGE: &str = "Usage:
+  wathaeq verify-cert input.pdf [--ca roots.pem] [--lang=ar]
+  wathaeq sign-cert input.pdf --cert chain.pem --key private.pem --output new.pdf [--reason text] [--location text] [--visible]
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
   wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
@@ -862,6 +864,138 @@ fn require_single_input<'a>(subcmd: &str, inputs: &'a [PathBuf]) -> Result<&'a P
             "{subcmd} accepts exactly 1 input PDF, got {}",
             inputs.len()
         )),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SignatureFailure {
+    Usage,
+    Input,
+    Verify,
+    Sign,
+    Save,
+}
+
+impl SignatureFailure {
+    fn message(&self, ar: bool) -> &'static str {
+        let language = usize::from(ar);
+        match self {
+            Self::Usage => USAGE,
+            Self::Input => ["Cannot read the input PDF.", "تعذرت قراءة ملف PDF."][language],
+            Self::Verify => [
+                "Cannot check the PDF. Check the revision history and CA bundle.",
+                "تعذر الفحص. تحقق من سجل النسخ وملف الشهادات الموثوقة.",
+            ][language],
+            Self::Sign => [
+                "Cannot sign. Check the PDF, certificate and matching PKCS#8 PEM file.",
+                "تعذر التوقيع. تحقق من المستند والشهادة وملف PKCS#8 PEM المطابق.",
+            ][language],
+            Self::Save => [
+                "Cannot save. Choose a new writable filename.",
+                "تعذر الحفظ. اختر اسمًا جديدًا في مجلد قابل للكتابة.",
+            ][language],
+        }
+    }
+}
+
+// Keep signing inputs and backend errors out of the generic CLI output path.
+fn certificate_command(signing: bool, rest: Vec<String>, ar: bool) -> Result<(), SignatureFailure> {
+    use wathaeq_core::signature::certificate;
+    use SignatureFailure::*;
+    let mut args = rest.into_iter();
+    let input = args.next().filter(|x| !x.starts_with('-')).ok_or(Usage)?;
+    let mut values = std::collections::BTreeMap::new();
+    let mut visible = false;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--lang=ar" | "--lang=en" => {}
+            "--visible" if signing => visible = true,
+            "--ca" if !signing => {
+                if values
+                    .insert(flag, next_flag_val(&mut args, "--ca").map_err(|_| Usage)?)
+                    .is_some()
+                {
+                    return Err(Usage);
+                }
+            }
+            "--output" | "--cert" | "--key" | "--reason" | "--location" if signing => {
+                let value = next_flag_val(&mut args, &flag).map_err(|_| Usage)?;
+                if values.insert(flag, value).is_some() {
+                    return Err(Usage);
+                }
+            }
+            _ => return Err(Usage),
+        }
+    }
+    let path = |f: &str| values.get(f).map(Path::new);
+    if signing
+        && ["--output", "--cert", "--key"]
+            .iter()
+            .any(|f| path(f).is_none())
+    {
+        return Err(Usage);
+    }
+    let pdf =
+        read_bounded(Path::new(&input), Limits::standalone().max_input_bytes).map_err(|_| Input)?;
+    if !signing {
+        let report = certificate::check(&pdf, path("--ca"), ar).map_err(|_| Verify)?;
+        println!("{report}");
+        return Ok(());
+    }
+    let result = certificate::sign(
+        pdf,
+        path("--cert").ok_or(Usage)?,
+        path("--key").ok_or(Usage)?,
+        values.get("--reason").map_or("", String::as_str),
+        values.get("--location").map_or("", String::as_str),
+        visible,
+    )
+    .map_err(|_| Sign)?;
+    wathaeq_core::write_atomic_create_new(path("--output").ok_or(Usage)?, &result)
+        .map_err(|_| Save)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn certificate_cli_rejects_missing_or_ambiguous_options() {
+    for (command, args) in [
+        ("sign-cert", "x.pdf --cert leaf.pem"),
+        ("verify-cert", "x.pdf --ca a --ca b"),
+        ("verify-cert", "x.pdf --key file"),
+        ("sign-cert", "x.pdf --visible"),
+    ] {
+        assert_eq!(
+            certificate_command(
+                command == "sign-cert",
+                args.split_whitespace().map(String::from).collect(),
+                false
+            ),
+            Err(SignatureFailure::Usage)
+        );
+    }
+}
+
+#[test]
+fn signing_diagnostics_do_not_echo_arguments() {
+    let marker = format!("unavailable-{}", std::process::id());
+    let failure = certificate_command(
+        true,
+        vec![
+            marker.clone(),
+            "--cert".into(),
+            marker.clone(),
+            "--key".into(),
+            marker.clone(),
+            "--output".into(),
+            marker.clone(),
+        ],
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(failure, SignatureFailure::Input);
+    for ar in [false, true] {
+        assert!(!failure.message(ar).contains(&marker));
     }
 }
 
@@ -1997,6 +2131,32 @@ fn export_sink(
 fn run() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first() {
+        if matches!(first.as_str(), "sign-cert" | "verify-cert") {
+            let signing = first == "sign-cert";
+            let ar = raw_args
+                .iter()
+                .rev()
+                .find(|arg| matches!(arg.as_str(), "--lang=ar" | "--lang=en"))
+                .is_some_and(|arg| arg == "--lang=ar");
+            return match certificate_command(signing, raw_args.into_iter().skip(1).collect(), ar) {
+                Ok(()) => {
+                    tracing::info!("PDF signature operation completed");
+                    if signing {
+                        if ar {
+                            println!("حُفظت نسخة موقعة");
+                        } else {
+                            println!("Signed copy saved");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(failure) => {
+                    tracing::warn!("PDF signature operation failed");
+                    eprintln!("{}", failure.message(ar));
+                    ExitCode::from(1)
+                }
+            };
+        }
         if SUBCOMMANDS.contains(&first.as_str()) {
             let subcmd = first.clone();
             let rest = raw_args.into_iter().skip(1).collect();

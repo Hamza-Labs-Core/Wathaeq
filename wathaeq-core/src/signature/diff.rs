@@ -888,6 +888,7 @@ pub(super) fn analyze(
                 }
             }
             candidates.push(Candidate {
+                legacy: named(sig, b"SubFilter", b"adbe.pkcs7.sha1"),
                 revision,
                 token: entry.token.clone(),
                 gap: history.signatures[&off].clone(),

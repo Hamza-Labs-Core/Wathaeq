@@ -1135,3 +1135,137 @@ fn overflowing_widget_number_is_rejected_on_import() {
         Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("non-finite")
     ));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn offline_signatures_round_trip_and_reject_changes() {
+    use certificate::*;
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let pem = dir.path().join("leaf.pem");
+    let private = dir.path().join("private.pem");
+    let openssl = |args: &[&str]| {
+        assert!(Command::new("openssl")
+            .current_dir(dir.path())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=Local Root",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-keyout",
+        "root.pem",
+        "-out",
+        "ca.pem",
+    ]);
+    for algorithm in ["rsa:2048", "ec"] {
+        let mut cmd = Command::new("openssl");
+        cmd.args(["req", "-x509", "-nodes", "-newkey", algorithm]);
+        if algorithm == "ec" {
+            cmd.args(["-pkeyopt", "ec_paramgen_curve:P-256"]);
+        }
+        assert!(cmd
+            .args([
+                "-subj",
+                "/CN=Offline",
+                "-days",
+                "2",
+                "-addext",
+                "basicConstraints=CA:FALSE",
+                "-keyout"
+            ])
+            .arg(&private)
+            .arg("-out")
+            .arg(&pem)
+            .status()
+            .unwrap()
+            .success());
+        let mut pdf = sign(
+            fixture(false, 0, "", ""),
+            &pem,
+            &private,
+            "review",
+            "here",
+            false,
+        )
+        .unwrap();
+        let report = check(&pdf, None, false).unwrap();
+        assert!(report.contains("Digest and signature passed"));
+        assert!(report.contains("Self-issued"));
+        assert!(!report.contains("Valid"));
+        assert!(check(&pdf, None, true).unwrap().contains("ذاتية"));
+        openssl(&[
+            "req",
+            "-new",
+            "-key",
+            "private.pem",
+            "-subj",
+            "/CN=Leaf",
+            "-out",
+            "request.csr",
+        ]);
+        std::fs::write(
+            dir.path().join("leaf.cnf"),
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n",
+        )
+        .unwrap();
+        openssl(&[
+            "x509",
+            "-req",
+            "-extfile",
+            "leaf.cnf",
+            "-in",
+            "request.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "root.pem",
+            "-set_serial",
+            "2",
+            "-days",
+            "1",
+            "-out",
+            "leaf.pem",
+        ]);
+        let issued = sign(
+            fixture(false, 0, "", ""),
+            &pem,
+            &private,
+            "review",
+            "here",
+            true,
+        )
+        .unwrap();
+        assert!(check(&issued, None, false)
+            .unwrap()
+            .contains("Unknown issuer"));
+        assert!(check(&issued, Some(&dir.path().join("ca.pem")), false)
+            .unwrap()
+            .contains("Trusted local chain"));
+        assert!(sign(
+            fixture(false, 0, "", ""),
+            &pem,
+            &dir.path().join("root.pem"),
+            "",
+            "",
+            false
+        )
+        .is_err());
+        let pos = pdf.windows(4).position(|w| w == b"0000").unwrap();
+        pdf[pos] = b'F';
+        assert!(check(&pdf, None, false)
+            .unwrap()
+            .contains("Digest mismatch"));
+    }
+}

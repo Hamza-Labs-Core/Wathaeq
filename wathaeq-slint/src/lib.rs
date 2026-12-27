@@ -3024,6 +3024,64 @@ fn window_locked_inner(
     Ok(win)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn certificate_action(
+    action: i32,
+    pdf: Vec<u8>,
+    reason: &str,
+    location: &str,
+    visible: bool,
+    ar: bool,
+) -> Option<std::result::Result<String, String>> {
+    use wathaeq_core::signature::certificate;
+    let a = usize::from(ar);
+    let pick = |labels: [&str; 2]| {
+        rfd::FileDialog::new()
+            .set_title(labels[a])
+            .add_filter("PEM", &["pem", "crt", "key"])
+            .pick_file()
+    };
+    if action != 2 {
+        let ca = if action == 1 {
+            Some(pick(["Trusted CA bundle", "شهادات الجذور الموثوقة"])?)
+        } else {
+            None
+        };
+        return Some(certificate::check(&pdf, ca.as_deref(), ar));
+    }
+    let cert = pick(["Signer certificate chain (PEM)", "سلسلة شهادة الموقّع (PEM)"])?;
+    let private = pick([
+        "Unencrypted PKCS#8 PEM private key",
+        "المفتاح الخاص غير المشفر (PKCS#8 PEM)",
+    ])?;
+    let dest = rfd::FileDialog::new()
+        .set_title(
+            [
+                "Save signed copy to a new file",
+                "حفظ النسخة الموقعة في ملف جديد",
+            ][a],
+        )
+        .add_filter("PDF", &["pdf"])
+        .set_file_name("signed.pdf")
+        .save_file()?;
+    Some(
+        certificate::sign(pdf, &cert, &private, reason, location, visible).and_then(|data| {
+            wathaeq_core::write_atomic_create_new(&dest, &data).map_err(|_| {
+                [
+                    "Cannot save. Choose a new writable filename.",
+                    "تعذر الحفظ. اختر اسمًا جديدًا في مجلد قابل للكتابة.",
+                ][a]
+                    .to_string()
+            })?;
+            Ok([
+                "Signed copy saved. Open it to check the signature.",
+                "حُفظت نسخة موقعة. افتحها لفحص التوقيع.",
+            ][a]
+                .into())
+        }),
+    )
+}
+
 /// Populate `win` properties and wire all background render/search/interaction callbacks for `session`.
 fn bind_session_inner(
     win: &ViewerWindow,
@@ -3093,6 +3151,39 @@ fn bind_session(
         })
         .collect();
     win.set_signatures(Rc::new(VecModel::from(sig_entries)).into());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        win.set_certificate_enabled(true);
+        win.set_certificate_report("".into());
+        let weak = win.as_weak();
+        let source = Rc::clone(&state);
+        win.on_certificate_action(move |action, reason, location, visible| {
+            let Some(w) = weak.upgrade() else { return };
+            let ar = w.get_rtl();
+            let a = usize::from(ar);
+            let pdf = {
+                let s = source.borrow();
+                if s.edit.is_dirty() || s.edit.revision() != 0 || s.edit.requires_decrypt_consent()
+                {
+                    let message = [
+                        "Open a saved, unencrypted PDF before checking or signing.",
+                        "افتح ملفًا محفوظًا وغير مشفر قبل الفحص أو التوقيع.",
+                    ][a];
+                    w.set_certificate_report(message.into());
+                    w.set_status(message.into());
+                    return;
+                }
+                s.document().raw_pdf().data().as_ref().to_vec()
+            };
+            let result =
+                certificate_action(action, pdf, reason.as_str(), location.as_str(), visible, ar);
+            if let Some(result) = result {
+                let message = result.unwrap_or_else(|e| e);
+                w.set_status(message.lines().next().unwrap_or_default().into());
+                w.set_certificate_report(message.into());
+            }
+        });
+    }
 
     let (sec_alert, sec_label, sec_summary) = session.security_display(rtl);
     win.set_security_alert(sec_alert);

@@ -361,6 +361,9 @@ export component ViewerWindow inherits Window {
     in property <[int]> marks <=> view.marks;
     in property <[OutlineEntry]> outline <=> view.outline;
     in property <[AttachmentEntry]> attachments <=> view.attachments;
+    callback certificate-action <=> view.certificate-action;
+    in property <string> certificate-report <=> view.certificate-report;
+    in property <bool> certificate-enabled <=> view.certificate-enabled;
     in property <[SignatureEntry]> signatures <=> view.signatures;
     in property <[OrganizerCard]> organizer-cards <=> view.organizer-cards;
     in-out property <bool> organize-mode <=> view.organize-mode;
