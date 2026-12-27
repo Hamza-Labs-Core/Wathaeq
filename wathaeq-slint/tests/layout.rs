@@ -30,7 +30,10 @@ fn sheet(ui: &ViewerWindow, page: usize) -> Option<(f32, f32, f32, f32)> {
     ItemRc::new_root(WindowInner::from_pub(ui.window()).component()).visit_descendants(|item| {
         let named = item
             .accessible_string_property(AccessibleStringProperty::Label)
-            .and_then(|l| l.strip_prefix(&label).map(|rest| rest.is_empty() || rest.starts_with(',')))
+            .and_then(|l| {
+                l.strip_prefix(&label)
+                    .map(|rest| rest.is_empty() || rest.starts_with(','))
+            })
             .unwrap_or(false);
         if named && item.is_visible() {
             let g = item.geometry();
@@ -395,7 +398,27 @@ fn horizontal_arrows_follow_the_book_and_live_page_names_follow_the_interface() 
             (true, "/ViewerPreferences << /Direction /L2R >>", false),
         ] {
             let rtl = !from_right;
-            let (ui, _) = common::window(sample_book::bytes(arabic, 3, prefs), "Book.pdf", rtl);
+            // The illustrated book uses shaped glyph IDs without a ToUnicode map.
+            // For text inference use the same Unicode samples as the core reading tests.
+            let book = if prefs.is_empty() {
+                let lang = if arabic { "ar" } else { "en" };
+                let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../docs/samples/agreement-{lang}.pdf"));
+                let mut session =
+                    wathaeq_slint::Session::open(std::fs::read(path).unwrap()).unwrap();
+                session.organize_insert_blank().unwrap();
+                session.organize_insert_blank().unwrap();
+                session.sync_live_document().unwrap();
+                session
+            } else {
+                wathaeq_slint::Session::open(sample_book::bytes(arabic, 3, prefs)).unwrap()
+            };
+            assert_eq!(
+                book.document().reads_from_right(),
+                from_right,
+                "arabic={arabic}, prefs={prefs:?}"
+            );
+            let (ui, _) = common::window_of(book, rtl);
             ui.set_dark(rtl);
             ui.invoke_focus_viewer();
             settle(ui.window());
@@ -409,7 +432,11 @@ fn horizontal_arrows_follow_the_book_and_live_page_names_follow_the_interface() 
             for (button, expected) in [(next, 2), (previous, 1)] {
                 key(ui.window(), button);
                 settle(ui.window());
-                assert_eq!(ui.get_current_page(), expected);
+                assert_eq!(
+                    ui.get_current_page(),
+                    expected,
+                    "arabic={arabic}, prefs={prefs:?}, rtl={rtl}"
+                );
                 let name = if rtl {
                     format!("الصفحة {expected} من 3")
                 } else {
