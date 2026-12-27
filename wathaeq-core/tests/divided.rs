@@ -106,14 +106,15 @@ fn a_name_between_numbered_lines_is_marked_or_named() {
 }
 
 #[test]
-fn a_name_that_goes_on_in_the_next_column_names_its_page() {
+fn a_name_that_goes_on_in_the_next_column_is_found_in_reading_order() {
     let page: &[Line] = &[
         (40., 200., "It was signed"),
         (250., 200., "Smith agreed"),
         (40., 188., "today by Jane"),
         (250., 188., "to pay"),
     ];
-    assert_eq!(look(&[page], "Jane Smith"), (vec![], vec![0]));
+    assert_eq!(document(&[page], false).search("Jane Smith").len(), 1);
+    assert_eq!(look(&[page], "Jane Smith"), (vec![], vec![]));
     assert_eq!(look(&[page], "Jane Miller"), (vec![], vec![]));
     // The search finds this one, so there is nothing to add.
     let page: &[Line] = &[(40., 200., "signed by Jane"), (40., 188., "Smith today")];
