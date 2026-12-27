@@ -7,7 +7,7 @@ use slint::{
     ComponentHandle, Model, SharedString,
 };
 use wathaeq_core::MarkKind;
-use wathaeq_slint::{Markup, PageTools, Session, ViewerWindow};
+use wathaeq_slint::{Markup, PageTools, PageView, Session, ViewerWindow};
 
 fn shifted(ui: &ViewerWindow, arrow: Key) {
     let shift: SharedString = Key::Shift.into();
@@ -24,25 +24,36 @@ fn zoom_marquee_and_lens_use_the_page_keys_in_both_languages() {
     on_ui_thread(|| {
         for rtl in [false, true] {
             let (ui, _) = window(pages(&["Small print"]), "Plan.pdf", rtl);
-            ui.set_dark(rtl);
-            ui.set_invert_paper(rtl);
             ui.set_zoom(1.);
-            settle(ui.window());
             let tools = ui.global::<PageTools>();
-            ui.invoke_run_command("magnifier".into());
-            settle(ui.window());
-            assert_eq!(tools.get_mode(), 2);
-            let start = tools.get_pos_x();
-            key(ui.window(), Key::RightArrow);
-            assert!(tools.get_pos_x() > start);
-            let at = common::line_at(&ui, "Small print");
-            move_to(&ui, at);
-            assert!(tools.get_pos_x() < 160.);
-            assert_eq!(ui.get_invert_paper(), rtl);
-            key(ui.window(), Key::Escape);
-            assert_eq!(tools.get_mode(), 0);
+            let paper = ui.global::<PageView>();
+            paper.set_choice(1);
+            paper.set_force(false);
+            let colors = || (ui.get_invert_paper(), ui.get_paper_mode());
+
+            // Night paper inverts the light theme. The dark theme uses the selected
+            // PageView palette instead, independently of the interface language.
+            for (dark, invert) in [(false, false), (false, true), (true, false)] {
+                ui.set_dark(dark);
+                ui.set_invert_paper(invert);
+                settle(ui.window());
+                let expected = (invert, i32::from(dark));
+                assert_eq!(colors(), expected);
+                ui.invoke_run_command("magnifier".into());
+                settle(ui.window());
+                assert_eq!(tools.get_mode(), 2);
+                let start = tools.get_pos_x();
+                key(ui.window(), Key::RightArrow);
+                assert!(tools.get_pos_x() > start);
+                let at = common::line_at(&ui, "Small print");
+                move_to(&ui, at);
+                assert!(tools.get_pos_x() < 160.);
+                assert_eq!(colors(), expected);
+                key(ui.window(), Key::Escape);
+                assert_eq!(tools.get_mode(), 0);
+            }
             ui.invoke_run_command("zoom-area".into());
-            settle(ui.window());
+            let at = common::line_at(&ui, "Small print");
             let width = tools.get_box_w();
             move_to(&ui, (at.0 + 24., at.1 + 12.));
             assert_eq!(tools.get_box_w(), width);
