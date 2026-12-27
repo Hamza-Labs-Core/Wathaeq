@@ -39,6 +39,14 @@ pub trait PartsWriter: Send + Sync {
     fn write_clean_copy(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    /// Save UTF-8 text under a fresh name.
+    fn text(&self, _source: &Path, _bytes: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    /// Make a fresh folder for embedded pictures.
+    fn pictures(&self, source: &Path) -> std::io::Result<PathBuf> {
+        self.folder(source)
+    }
     /// Make a new empty folder for the parts of `source`.
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf>;
     /// Write one part in that folder.
@@ -202,6 +210,77 @@ struct Job {
 }
 
 impl Job {
+    fn content(&self, pages: Option<&[usize]>, pictures: bool) -> Said {
+        use wathaeq_core::{export_text, extract_embedded_images, TextExportFormat};
+        if !pictures {
+            let text = match export_text(&self.doc, pages, TextExportFormat::PlainText) {
+                Ok(text) => text,
+                Err(err) => return not_made(&err),
+            };
+            if self.stop.load(Ordering::Relaxed) {
+                return stopped();
+            }
+            if text.trim().is_empty() {
+                return done(
+                    "No readable text found.".into(),
+                    "لم يُعثر على نص قابل للقراءة.".into(),
+                );
+            }
+            let count = pages.map_or_else(|| self.doc.page_count(), <[usize]>::len);
+            return match self.writer.text(&self.source, text.as_bytes()) {
+                Ok(path) => {
+                    let name = name_of(&path);
+                    done(
+                        format!("Saved text in {name}. Pages: {count}."),
+                        format!("حُفظ النص في {name}. عدد الصفحات: {count}."),
+                    )
+                }
+                Err(err) => not_written(&err),
+            };
+        }
+        let images = match extract_embedded_images(&self.doc, pages) {
+            Ok(images) => images,
+            Err(err) => return not_made(&err),
+        };
+        if self.stop.load(Ordering::Relaxed) {
+            return stopped();
+        }
+        if images.is_empty() {
+            return done(
+                "No embedded pictures found.".into(),
+                "لم يُعثر على صور مضمّنة.".into(),
+            );
+        }
+        let folder = match self.writer.pictures(&self.source) {
+            Ok(folder) => folder,
+            Err(err) => return not_written(&err),
+        };
+        let mut names = Vec::new();
+        for (i, image) in images.into_iter().enumerate() {
+            if self.stop.load(Ordering::Relaxed) {
+                self.writer.abandon(&folder, &names);
+                return stopped();
+            }
+            let name = format!(
+                "page-{:04}-{:04}.{}",
+                image.page + 1,
+                i + 1,
+                image.format.extension()
+            );
+            if let Err(err) = self.writer.part(&folder, &name, &image.bytes) {
+                self.writer.abandon(&folder, &names);
+                return not_written(&err);
+            }
+            names.push(name);
+        }
+        let count = names.len();
+        let name = name_of(&folder);
+        done(
+            format!("Saved pictures in {name}. Pictures: {count}."),
+            format!("حُفظت الصور في {name}. عدد الصور: {count}."),
+        )
+    }
+
     fn extract(&self, pages: &[usize]) -> Said {
         let new = match extract_pages_checked(&self.doc, pages) {
             Ok(new) => new,
@@ -300,6 +379,25 @@ struct Cutter {
     job: Cell<i32>,
 }
 
+fn report_content(win: &ViewerWindow) {
+    let ui = win.global::<Splitting>();
+    if ui.get_saving_content() {
+        ui.set_saving_content(false);
+        let error = win.get_error_text();
+        ui.set_result_text(if error.is_empty() {
+            win.get_status()
+        } else {
+            error
+        });
+    }
+}
+
+enum Extraction {
+    Pages,
+    Text,
+    Pictures,
+}
+
 impl Cutter {
     /// The document as it is now, with its unsaved changes, and the selected pages.
     fn source(&self) -> Result<(PathBuf, Arc<Document>, Vec<usize>), Option<Said>> {
@@ -358,6 +456,7 @@ impl Cutter {
             state.borrow_mut().aside.job = number;
         }
         let ui = win.global::<Splitting>();
+        ui.set_result_text("".into());
         ui.set_done(0.0);
         ui.set_busy(true);
         let [pages, lists] = typed;
@@ -387,6 +486,7 @@ impl Cutter {
                     ui.invoke_ended(number, said.made);
                     ui.set_busy(false);
                     say(&win, said);
+                    report_content(&win);
                 });
             });
         if spawned.is_err() {
@@ -408,7 +508,7 @@ impl Cutter {
         }
     }
 
-    fn extract(&self) -> Result<(), Option<Said>> {
+    fn extract(&self, kind: Extraction) -> Result<(), Option<Said>> {
         let (path, doc, selected) = self.source()?;
         let typed = self.typed(|ui| ui.get_pages());
         let pages = if typed.trim().is_empty() {
@@ -416,6 +516,18 @@ impl Cutter {
         } else {
             parse_page_list_ordered(&typed, doc.page_count()).map_err(|_| Some(no_such(&doc)))?
         };
+        if !matches!(kind, Extraction::Pages) {
+            let pictures = matches!(kind, Extraction::Pictures);
+            self.start(
+                path,
+                doc,
+                move |job, _| {
+                    job.content((!pages.is_empty()).then_some(pages.as_slice()), pictures)
+                },
+                [typed, String::new()],
+            );
+            return Ok(());
+        }
         if pages.is_empty() {
             return Err(Some(failed(
                 "Select the pages first, or write them here, such as 1-3, 5.",
@@ -541,7 +653,28 @@ impl TabSet {
         let ui = win.global::<Splitting>();
         ui.set_available(true);
         let c = Rc::clone(&cutter);
-        ui.on_extract(move || c.run(Cutter::extract));
+        ui.on_extract(move || c.run(|c| c.extract(Extraction::Pages)));
+        let c = Rc::clone(&cutter);
+        ui.on_save_content(move |pictures| {
+            if let Some(win) = c.weak.upgrade() {
+                let ui = win.global::<Splitting>();
+                if ui.get_busy() {
+                    return;
+                }
+                ui.set_result_text("".into());
+                ui.set_saving_content(true);
+                c.run(|c| {
+                    c.extract(if pictures {
+                        Extraction::Pictures
+                    } else {
+                        Extraction::Text
+                    })
+                });
+                if !ui.get_busy() {
+                    report_content(&win);
+                }
+            }
+        });
         let c = Rc::clone(&cutter);
         ui.on_split(move || c.run(Cutter::split));
         let tabs = Rc::downgrade(self);

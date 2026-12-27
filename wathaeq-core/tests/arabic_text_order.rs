@@ -357,6 +357,9 @@ fn mixed_arabic_english_numbers_and_brackets_keep_reading_order_on_ltr_and_rtl_l
 
     // Exported plain text & HTML must match and search must find every phrase.
     let plain = export_text(&doc, None, TextExportFormat::PlainText).unwrap();
+    let selected = export_text(&doc, Some(&[0]), TextExportFormat::PlainText).unwrap();
+    assert_eq!(selected, plain);
+    assert_eq!(selected, doc.page_text(0).unwrap().text.trim_end());
     assert!(plain.contains("تقرير 2026 المالي"));
     assert!(plain.contains("برنامج Wathaeq 2026 (نسخة معتمدة)"));
     assert!(plain.contains("الصفحة ١٢ من ٤٥"));

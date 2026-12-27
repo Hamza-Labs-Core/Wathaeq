@@ -117,7 +117,7 @@ Visible comments, signature pictures and field answers become part of the page. 
 
 Open **Organize** and choose **Remove Hidden Information…**. You can also find it in the command palette. Wathaeq inspects your current edits and lists only the categories it finds.
 
-Use Tab to move between choices and Space to toggle them. Clear a box to keep that category. Removing forms also removes their values. Removing comments can change what appears on the page. Removing hidden layers keeps the visible drawing and removes the layer controls. Removing reading structure can affect screen readers.
+Use <kbd>Tab</kbd> to move between choices and <kbd>Space</kbd> to toggle them. Clear a box to keep that category. Removing forms also removes their values. Removing comments can change what appears on the page. Removing hidden layers keeps the visible drawing and removes the layer controls. Removing reading structure can affect screen readers.
 
 Choose **Save New Copy…** and enter an unused filename. Even with every box cleared, the new file drops old revisions and unreachable objects. Digital signatures will no longer be valid. Your open file stays unchanged.
 

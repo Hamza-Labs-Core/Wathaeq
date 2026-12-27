@@ -105,6 +105,16 @@ impl PartsWriter for BesideSource {
         wathaeq_core::write_atomic_create_new(path, bytes)
     }
 
+    fn text(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        first_free(source, "text.txt", |path| {
+            edited_copy::create_new(path, bytes)
+        })
+    }
+
+    fn pictures(&self, source: &Path) -> std::io::Result<PathBuf> {
+        first_free(source, "pictures", |path| std::fs::create_dir(path))
+    }
+
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf> {
         first_free(source, "parts", |path| std::fs::create_dir(path))
     }
@@ -145,6 +155,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("عقد 2.pdf");
         let writer = BesideSource::default();
+        let original = writer.text(&source, b"original").unwrap();
+        assert_ne!(writer.text(&source, b"second").unwrap(), original);
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
+        let pictures = writer.pictures(&source).unwrap();
+        writer
+            .part(&pictures, "page-0001-0001.png", b"first")
+            .unwrap();
+        assert!(writer
+            .part(&pictures, "page-0001-0001.png", b"second")
+            .is_err());
+        assert_eq!(
+            std::fs::read(pictures.join("page-0001-0001.png")).unwrap(),
+            b"first"
+        );
+        assert_ne!(writer.pictures(&source).unwrap(), pictures);
         for (n, name) in ["عقد 2-pages.pdf", "عقد 2-pages-2.pdf", "عقد 2-pages-3.pdf"]
             .iter()
             .enumerate()
