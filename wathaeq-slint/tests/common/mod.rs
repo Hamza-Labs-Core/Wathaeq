@@ -27,8 +27,8 @@ use std::{
 use wathaeq_core::Limits;
 use wathaeq_slint::{
     update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
-    window_editable_with_update_backend, window_with_tabs_and_update_backend, ExportTarget, Session,
-    TabSet, ViewerWindow,
+    window_editable_with_update_backend, window_with_tabs_and_update_backend, ExportTarget,
+    Session, TabSet, ViewerWindow,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -335,6 +335,10 @@ pub fn pages(lines: &[&str]) -> Vec<u8> {
 
 /// The same with `extra` for every page and `more` drawn on it.
 pub fn cropped(lines: &[&str], extra: &str, more: &str) -> Vec<u8> {
+    page_fixture(lines, extra, more, false)
+}
+
+pub fn page_fixture(lines: &[&str], extra: &str, more: &str, pictures: bool) -> Vec<u8> {
     let kids: String = (0..lines.len())
         .map(|i| format!("{} 0 R ", 4 + 2 * i))
         .collect();
@@ -344,9 +348,14 @@ pub fn cropped(lines: &[&str], extra: &str, more: &str) -> Vec<u8> {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
     ];
     for (i, line) in lines.iter().enumerate() {
+        let image = if pictures {
+            format!("/XObject << /Photo {} 0 R >>", 4 + 2 * lines.len() + i)
+        } else {
+            String::new()
+        };
         bodies.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] {extra} /Contents {} 0 R \
-             /Resources << /Font << /F1 3 0 R >> >> >>",
+             /Resources << /Font << /F1 3 0 R >> {image} >> >>",
             5 + 2 * i
         ));
         let data = if line.is_empty() {
@@ -358,6 +367,11 @@ pub fn cropped(lines: &[&str], extra: &str, more: &str) -> Vec<u8> {
             "<< /Length {} >>\nstream\n{data}\nendstream",
             data.len()
         ));
+    }
+    if pictures {
+        for _ in lines {
+            bodies.push("<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\nRGB\nendstream".into());
+        }
     }
     let mut out = String::from("%PDF-1.7\n");
     let mut table = String::from("0000000000 65535 f \n");

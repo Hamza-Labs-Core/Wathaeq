@@ -7,7 +7,7 @@ import { Secret } from "secret.slint";
 import { Slide } from "slide.slint";
 import { KeptEdit, Typing } from "typing.slint";
 import { Comparing, CompareIcons, CompareView } from "compare.slint";
-import { Across } from "across.slint";
+import { Across, TickLine } from "across.slint";
 
 // The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
 // shares: a host compiles this file with the kit as its `maktab-kit` library (see the README).
@@ -205,7 +205,31 @@ component StateButton inherits Rectangle {
     }
 }
 
+export struct SearchRow { page: int, context: string }
+
 export component WathaeqViewer inherits Rectangle {
+    in property <[SearchRow]> search-rows;
+    in property <int> selected-result: -1;
+    in property <bool> search-busy;
+    in-out property <bool> exact-letters;
+    in-out property <bool> whole-words;
+    in-out property <bool> results-open;
+    callback choose-result(int);
+    private property <bool> finding: query.has-focus;
+    changed finding => { if root.finding && root.standalone { root.results-open = true; } }
+    private property <string> result-name: root.rtl ? "نتائج البحث" : "Search results";
+    private property <string> spoken-result: root.status + (root.selected-result >= 0 && root.selected-result < root.search-rows.length
+        ? " · " + (root.rtl ? "الصفحة " : "Page ") + root.search-rows[root.selected-result].page
+          + " · " + root.search-rows[root.selected-result].context : "");
+    changed selected-result => {
+        let top = root.selected-result * 32px;
+        if root.selected-result < 0 { hits.content-y = 0px; }
+        else if top + hits.content-y < 0px { hits.content-y = -top; }
+        else if top + hits.content-y + 32px > hits.height { hits.content-y = hits.height - top - 32px; }
+    }
+    public function focus-results() { result-keys.focus(); }
+    function close-results() { root.results-open = false; keys.focus(); }
+
     // Document geometry & async render state
     in property <string> doc-title: "";
     in property <int> pages: 0;
@@ -807,7 +831,7 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
         if id == "print" { root.request-print(); }
-        else if id == "find" { query.focus(); }
+        else if id == "find" { root.results-open = root.standalone; query.focus(); }
         else if id == "find-next" { root.search(false); }
         else if id == "find-previous" { root.search(true); }
         else if id == "copy" { root.copy(); }
@@ -944,6 +968,7 @@ export component WathaeqViewer inherits Rectangle {
     }
 
     function search(back: bool) {
+        if root.standalone && query.text != "" { root.results-open = true; }
         let idx = root.find(query.text, back);
         if idx >= 0 {
             root.travel(idx, root.match-y, true);
@@ -1346,7 +1371,7 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && !e.modifiers.shift && (e.text == "f" || e.text == "F" || e.text == "ب") {
-                query.focus();
+                root.results-open = root.standalone; query.focus();
                 return accept;
             }
             if root.standalone && e.modifiers.control && (e.text == "p" || e.text == "P" || e.text == "ح") {
@@ -1816,7 +1841,15 @@ export component WathaeqViewer inherits Rectangle {
                         height: 30px;
                         enabled: !root.update-installing;
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
-                        accessible-label: root.rtl ? "بحث في المستند" : "Find in document";
+                        accessible-label: (root.rtl ? "بحث في المستند" : "Find in document")
+                            + (root.results-open && root.status != "" ? " · " + root.spoken-result : "");
+                        edited(text) => {
+                            if root.standalone {
+                                root.results-open = true;
+                                // Supersede any worker still delivering a previous query.
+                                if root.search-busy || root.search-rows.length > 0 || text == "" { root.find("", false); }
+                            }
+                        }
                         accepted => { root.search(false); }
                     }
 
@@ -1919,6 +1952,95 @@ export component WathaeqViewer inherits Rectangle {
         Rectangle {
             height: 1px;
             background: root.border-hairline;
+        }
+
+        Rectangle {
+            visible: root.results-open;
+            height: !root.results-open ? 0px : (root.search-rows.length == 0 ? 42px : min(176px, root.height / 3));
+            background: Tokens.surface;
+            clip: true;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Across {
+                    height: 40px;
+                    spacing: 16px;
+                    alignment: start;
+                    TickLine {
+                        text: root.rtl ? "كلمات كاملة فقط" : "Whole words only";
+                        checked <=> root.whole-words;
+                        toggled => { root.search(false); }
+                    }
+                    TickLine {
+                        text: root.rtl ? "مطابقة الحروف والتشكيل" : "Exact letters";
+                        checked <=> root.exact-letters;
+                        toggled => { root.search(false); }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.result-name + (root.status == "" ? "" : " · " + root.status);
+                        color: Tokens.ink;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        accessible-role: text;
+                        accessible-label: root.spoken-result;
+                    }
+                    IconButton {
+                        icon: AppIcons.close;
+                        text: root.rtl ? "إغلاق نتائج البحث" : "Close search results";
+                        clicked => { root.close-results(); }
+                    }
+                }
+                result-keys := FocusScope {
+                    enabled: root.results-open && root.search-rows.length > 0;
+                    vertical-stretch: 1;
+                    focus-on-click: false;
+                    accessible-role: list;
+                    accessible-label: root.result-name + " · " + root.spoken-result;
+                    accessible-value: root.spoken-result;
+                    key-pressed(e) => {
+                        if e.text == Key.Escape { root.close-results(); return accept; }
+                        if e.text == Key.DownArrow { root.choose-result(min(root.selected-result + 1, root.search-rows.length - 1)); return accept; }
+                        if e.text == Key.UpArrow { root.choose-result(max(0, root.selected-result - 1)); return accept; }
+                        if e.text == Key.Return { root.choose-result(max(0, root.selected-result)); return accept; }
+                        return reject;
+                    }
+                    hits := ListView {
+                        width: 100%;
+                        height: 100%;
+                        for hit[i] in root.search-rows: Rectangle {
+                            height: 32px;
+                            width: hits.width - 18px;
+                            background: i == root.selected-result ? Tokens.accent-soft : (pick.has-hover ? Tokens.control : transparent);
+                            border-width: result-keys.has-focus && i == root.selected-result ? 1px : 0px;
+                            border-color: Tokens.accent;
+                            accessible-role: list-item;
+                            accessible-label: label.text + " · " + hit.context;
+                            accessible-action-default => { result-keys.focus(); root.choose-result(i); }
+                            Across {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                label := Text {
+                                    text: (root.rtl ? "الصفحة " : "Page ") + hit.page;
+                                    color: Tokens.ink;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: hit.context;
+                                    color: Tokens.ink;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            pick := TouchArea { clicked => { result-keys.focus(); root.choose-result(i); } }
+                        }
+                    }
+                }
+            }
         }
 
         // Phase 2 Secondary Organize Action Bar (44px, visible in Organize mode)
@@ -3265,7 +3387,7 @@ export component WathaeqViewer inherits Rectangle {
                         if root.mark-kind == 2: Text {
                             text: root.rtl ? "لون الخلفية #RRGGBB" : "Background color #RRGGBB";
                             color: root.ink-secondary;
-                            horizontal-alignment: root.rtl ? right : left;
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         }
                         if root.mark-kind == 2: LineEdit {
                             text <=> root.mark-color;
@@ -3279,7 +3401,7 @@ export component WathaeqViewer inherits Rectangle {
                                 text: root.mark-source;
                                 overflow: elide;
                                 color: root.ink-primary;
-                                horizontal-alignment: root.rtl ? right : left;
+                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             }
                             if root.mark-pdf: Across {
                                 Text { text: root.rtl ? "صفحة المصدر" : "Source page"; color: root.ink-secondary; }
@@ -3293,7 +3415,7 @@ export component WathaeqViewer inherits Rectangle {
                                 text: (root.rtl ? "الحجم" : "Size") + "  " + Math.round(root.mark-size * 100) + "%";
                                 color: root.ink-secondary;
                                 font-size: 11px;
-                                horizontal-alignment: root.rtl ? right : left;
+                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             }
                             Slide {
                                 label: root.rtl ? "الحجم" : "Size";
@@ -3306,7 +3428,7 @@ export component WathaeqViewer inherits Rectangle {
                                 text: (root.rtl ? "من الوسط (+ يمين)" : "From center (+ right)") + "  " + Math.round(root.mark-x * 100) + "%";
                                 color: root.ink-secondary;
                                 font-size: 11px;
-                                horizontal-alignment: root.rtl ? right : left;
+                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             }
                             Slide {
                                 label: root.rtl ? "من الوسط (+ يمين)" : "From center (+ right)";
@@ -3319,7 +3441,7 @@ export component WathaeqViewer inherits Rectangle {
                                 text: (root.rtl ? "من الوسط (+ أسفل)" : "From center (+ down)") + "  " + Math.round(root.mark-y * 100) + "%";
                                 color: root.ink-secondary;
                                 font-size: 11px;
-                                horizontal-alignment: root.rtl ? right : left;
+                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             }
                             Slide {
                                 label: root.rtl ? "من الوسط (+ أسفل)" : "From center (+ down)";
