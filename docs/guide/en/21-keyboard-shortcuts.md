@@ -6,6 +6,8 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 
 | Keys | Action |
 | --- | --- |
+| <kbd>F8</kbd> | Read aloud, pause or continue |
+| <kbd>Shift+F8</kbd> | Stop reading aloud |
 | <kbd>Page Down</kbd> | Next page |
 | <kbd>Page Up</kbd> | Previous page |
 | <kbd>Home</kbd> | First page |
