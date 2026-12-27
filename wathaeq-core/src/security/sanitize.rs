@@ -27,6 +27,7 @@ fn name<'a>(v: &'a PdfVal, key: &[u8]) -> &'a [u8] {
 struct Inspection {
     found: HiddenInformation,
     remove: HiddenInformation,
+    archive: bool,
     off: HashSet<u32>,
     discard: HashSet<u32>,
     // In a resource list, names like /JS or /AA are chosen by the producer.
@@ -135,7 +136,10 @@ impl Inspection {
                 | b"SetOCGState"
         ) {
             self.found.forms = true;
-            drop |= self.remove.forms;
+            drop |= self.remove.forms || self.archive;
+        }
+        if self.archive && matches!(subtype, b"Movie" | b"Sound" | b"RichMedia" | b"Screen") {
+            drop = true;
         }
         if self.remove.layers {
             drop |= matches!(kind, b"OCG" | b"OCMD")
@@ -167,6 +171,12 @@ impl Inspection {
                 b"EmbeddedFiles" | b"AF" | b"EF" | b"Collection" => {
                     found.files = true;
                     remove.files
+                }
+                b"AA" | b"JS" | b"JavaScript" | b"XFA" | b"OpenAction" | b"PresSteps"
+                | b"Requirements" | b"Extensions" | b"NeedsRendering" | b"Perms"
+                    if self.archive =>
+                {
+                    true
                 }
                 b"AcroForm" | b"AA" | b"JS" | b"JavaScript" | b"XFA" => {
                     found.forms = true;
@@ -207,8 +217,10 @@ fn inspect(
     builder: &mut PdfBuilder,
     limits: Limits,
     remove: HiddenInformation,
+    archive: bool,
 ) -> Result<HiddenInformation> {
     let mut scan = Inspection {
+        archive,
         found: HiddenInformation::default(),
         remove,
         off: builder
@@ -245,6 +257,17 @@ fn inspect(
     Ok(scan.found)
 }
 
+/// Remove actions without discarding form appearances or resource names such as /JS.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_archive(builder: &mut PdfBuilder, limits: Limits) -> Result<()> {
+    let remove = HiddenInformation {
+        files: true,
+        metadata: true,
+        ..HiddenInformation::default()
+    };
+    inspect(builder, limits, remove, true).map(|_| ())
+}
+
 impl EditSession {
     /// Inspect the current edits without writing anything to disk.
     pub fn hidden_information(&self) -> Result<HiddenInformation> {
@@ -256,7 +279,7 @@ impl EditSession {
             },
             None,
             &mut |builder| {
-                found = inspect(builder, self.limits(), HiddenInformation::default())?;
+                found = inspect(builder, self.limits(), HiddenInformation::default(), false)?;
                 Ok(())
             },
         )?;
@@ -270,7 +293,7 @@ impl EditSession {
             allow_decrypt,
         };
         let mut scrub =
-            |builder: &mut PdfBuilder| inspect(builder, self.limits(), remove).map(|_| ());
+            |builder: &mut PdfBuilder| inspect(builder, self.limits(), remove, false).map(|_| ());
         if !remove.layers {
             return self.save_changed(options, self.protection(), &mut scrub);
         }

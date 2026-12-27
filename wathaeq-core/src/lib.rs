@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Pure-Rust, GUI-free core for Wathaeq (وثائق).
+//! GUI-free core for Wathaeq (وثائق).
 //!
 //! Provides hardened PDF opening with strict resource budgets, active-content
 //! neutralization and reporting, link safety classification, outline and
@@ -13,6 +13,8 @@
 // First, so that the others have its macro.
 #[macro_use]
 mod pack;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod archive;
 mod attached;
 mod bookmarks;
 mod divided;
@@ -34,6 +36,8 @@ mod links;
 pub mod logging;
 pub mod marks;
 pub mod outline;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod recipients;
 // Without a font, much of what puts letters on a page has nothing to do.
 #[cfg_attr(not(feature = "write-text"), allow(dead_code))]
 pub mod overlay;

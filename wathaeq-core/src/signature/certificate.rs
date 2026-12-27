@@ -93,6 +93,24 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// CMS KeyTransRecipientInfo normally identifies the recipient by issuer and serial.
+pub(crate) fn recipient_id(der: &[u8]) -> Option<String> {
+    let mut outer = Reader(der).only(48)?;
+    outer.take(6)?;
+    let mut envelope = outer.take(160)?.only(48)?;
+    envelope.take(2)?;
+    let mut transport = envelope.take(49)?.take(48)?;
+    transport.take(2)?;
+    let mut id = transport.take(48)?;
+    let issuer = name(id.full(48)?)?;
+    let serial = id.take(2)?.0;
+    if serial.len() > 32 {
+        return None;
+    }
+    let number: String = serial.iter().map(|b| format!("{b:02X}")).collect();
+    Some(format!("{issuer} / {number}"))
+}
+
 fn date(r: &mut Reader<'_>) -> Option<NaiveDateTime> {
     let raw = if r.0.first() == Some(&23) {
         let v = std::str::from_utf8(r.take(23)?.0).ok()?;

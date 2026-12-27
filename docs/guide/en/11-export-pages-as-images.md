@@ -60,3 +60,17 @@ Press <kbd>Tab</kbd> to reach **Save text…** or **Save pictures…**, then pre
 Both commands keep existing files and folders. A second export gets a name such as `report-text-2.txt` or `report-pictures-2`.
 
 If you close during a split or image export, check the number written. For size-based splits the total is unknown. Choose **Finish and close** to wait or **Stop and close** to cancel the remaining work. Press <kbd>Esc</kbd> to stay.
+
+## Export to Word, Excel or PowerPoint
+
+Press <kbd>Ctrl+K</kbd> and choose **Export to Word, Excel or PowerPoint**. Use <kbd>Tab</kbd> to reach the format, then press <kbd>Enter</kbd>. The new file includes all pages and current edits. It has no PDF protection. The export runs locally.
+
+| Format | What you can edit |
+| --- | --- |
+| Word (DOCX) | Paragraphs, headings, tables and pictures in Nosos or Word |
+| Excel (XLSX) | Text and numbers on one sheet per page in Jadawel or Excel |
+| PowerPoint (PPTX) | Text, tables and pictures on one slide per page in Shara2e7 or PowerPoint |
+
+Arabic paragraphs start on the right. Sheets with mostly Arabic text run from right to left. Check column boundaries, reading order and picture positions, especially on complex pages. Recognize the text in scans before exporting editable text.
+
+In a terminal, use `wathaeq export-office --format docx -o report.docx report.pdf`. For spreadsheets and slides, change both occurrences of `docx` to `xlsx` or `pptx`. Only use `--allow-decrypt` for a protected input when you have permission to save an unencrypted copy.

@@ -126,3 +126,13 @@ Choose **Save New Copy…** and enter an unused filename. Even with every box cl
 Check the new file before sharing. To remove visible words or pictures, use **Black Out**.
 
 When **Save As** points to a symbolic link, Wathaeq updates its target and keeps the link. Choose another name if the target is missing or in use.
+
+## Check or save PDF/A
+
+Press <kbd>Ctrl+K</kbd> and choose **Check or save PDF/A**. Checking and conversion use Java and the local veraPDF 1.30.4 command-line validator. Set the environment variable `WATHAEQ_VERAPDF_JAR` to the full path of the trusted CLI JAR, then restart Wathaeq. The PDF stays on this computer.
+
+Choose **Check original PDF/A** to check the file as opened, before edits. The supported profiles are PDF/A-1b, 2b, 2u, 3b and 3u. A failed check lists the affected entries or rule numbers. An incomplete check means conformance is unknown.
+
+Choose **Save PDF/A-2b copy** to archive the current pages and edits in a new file. The copy has no encryption or valid digital signatures. If authorized, confirm saving an unencrypted Compact copy first. Keep the original if you need its signature, forms or attachments.
+
+Wathaeq tries to keep the page text and artwork. If the resources cannot pass validation, it may use fixed page images with a searchable layer for text it can read. Check the appearance and search results. Wathaeq saves the archive only after the entire copy passes validation.

@@ -52,7 +52,7 @@ impl Allowed {
     }
 
     /// `/P`. Reading aloud for people who cannot see the page is always allowed.
-    fn bits(self) -> i32 {
+    pub(crate) fn bits(self) -> i32 {
         let mut p = !3;
         for (allowed, bits) in [
             (self.print, 4 | 2048),
@@ -138,12 +138,21 @@ impl Protection {
             owner.clone_from(&open);
         }
         let no_random = |_| PasswordProblem::NoRandom;
-        let key = random::<32>().map_err(no_random)?;
+        Self::using_key(random::<32>().map_err(no_random)?, &open, &owner, allowed)
+    }
+
+    pub(crate) fn using_key(
+        key: [u8; 32],
+        open: &[u8],
+        owner: &[u8],
+        allowed: Allowed,
+    ) -> std::result::Result<Self, PasswordProblem> {
+        let no_random = |_| PasswordProblem::NoRandom;
         let salts = random::<32>().map_err(no_random)?;
         let tail = random::<4>().map_err(no_random)?;
 
-        let (user, user_key) = entry(&open, &salts[..16], &[], &key);
-        let (owner, owner_key) = entry(&owner, &salts[16..], &user, &key);
+        let (user, user_key) = entry(open, &salts[..16], &[], &key);
+        let (owner, owner_key) = entry(owner, &salts[16..], &user, &key);
         let mut perms = Vec::with_capacity(16);
         perms.extend(allowed.bits().to_le_bytes());
         perms.extend([0xFF; 4]);
@@ -183,7 +192,7 @@ impl Protection {
     }
 
     /// The `/Encrypt` dictionary.
-    fn dictionary(&self) -> PdfVal {
+    pub(crate) fn dictionary(&self) -> PdfVal {
         let filter = PdfVal::Dict(vec![
             (b"Type".to_vec(), PdfVal::name(b"CryptFilter")),
             (b"CFM".to_vec(), PdfVal::name(b"AESV3")),
@@ -210,7 +219,12 @@ impl Protection {
             (b"EncryptMetadata".to_vec(), PdfVal::Bool(true)),
         ])
     }
+}
 
+// AESV3 object encryption is identical for the password and public-key handlers.
+struct FileCipher<'a>(&'a [u8; 32]);
+
+impl FileCipher<'_> {
     /// Encrypt every string and stream in `val`.
     fn lock(&self, val: &mut PdfVal) -> Result<()> {
         match val {
@@ -253,7 +267,7 @@ impl Protection {
         let mut out = Vec::with_capacity(data.len() + 32);
         out.extend(iv);
         out.extend(
-            cbc::Encryptor::<aes::Aes256>::new(&self.key.into(), &iv.into())
+            cbc::Encryptor::<aes::Aes256>::new(self.0.into(), &iv.into())
                 .encrypt_padded_vec_mut::<Pkcs7>(data),
         );
         Ok(out)
@@ -272,7 +286,12 @@ const USER_KEY: usize = 32;
 impl Protection {
     /// `data` encrypted as in a file. It opens with the password for opening.
     pub(crate) fn seal(&self, data: &[u8]) -> Result<Vec<u8>> {
-        Ok([self.user.as_slice(), &self.user_key, &self.encrypt(data)?].concat())
+        Ok([
+            self.user.as_slice(),
+            &self.user_key,
+            &FileCipher(&self.key).encrypt(data)?,
+        ]
+        .concat())
     }
 
     /// What [`Protection::seal`] got, or `None` if `password` is another one.
@@ -464,7 +483,7 @@ fn hash(password: &[u8], salt: &[u8], user: &[u8]) -> [u8; 32] {
     std::array::from_fn(|i| k[i])
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut out = [0; N];
@@ -480,6 +499,15 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 impl PdfBuilder {
     /// Everything reachable from the catalog, encrypted with `protection`.
     pub fn finish_protected(&self, protection: &Protection, limits: Limits) -> Result<Vec<u8>> {
+        self.finish_encrypted(&protection.key, protection.dictionary(), limits)
+    }
+
+    pub(crate) fn finish_encrypted(
+        &self,
+        key: &[u8; 32],
+        dictionary: PdfVal,
+        limits: Limits,
+    ) -> Result<Vec<u8>> {
         let (reachable, remap) = self.surviving(limits.clamped())?;
         let mut out = Vec::with_capacity(8192);
         let (major, minor) = self.version().max((1, 7));
@@ -493,19 +521,13 @@ impl PdfBuilder {
             if *old == self.catalog_id() && (major, minor) < (2, 0) {
                 say_revision_6(&mut val);
             }
-            protection.lock(&mut val)?;
+            FileCipher(key).lock(&mut val)?;
             offsets.push(out.len());
             write_indirect_object(&mut out, index as u32 + 1, 0, &val, RealFormat::Compact);
         }
         let encrypt = reachable.len() as u32 + 1;
         offsets.push(out.len());
-        write_indirect_object(
-            &mut out,
-            encrypt,
-            0,
-            &protection.dictionary(),
-            RealFormat::Compact,
-        );
+        write_indirect_object(&mut out, encrypt, 0, &dictionary, RealFormat::Compact);
 
         let table = out.len();
         // The most a compact save writes too.

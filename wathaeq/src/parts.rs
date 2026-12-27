@@ -111,6 +111,16 @@ impl PartsWriter for BesideSource {
         wathaeq_core::write_atomic_create_new(path, bytes)
     }
 
+    fn exported(&self, source: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        if !matches!(
+            suffix,
+            "export.docx" | "export.xlsx" | "export.pptx" | "protected.pdf" | "archive.pdf"
+        ) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        first_free(source, suffix, |path| edited_copy::create_new(path, bytes))
+    }
+
     fn text(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         first_free(source, "text.txt", |path| {
             edited_copy::create_new(path, bytes)

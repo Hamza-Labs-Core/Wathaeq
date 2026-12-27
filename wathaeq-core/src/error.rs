@@ -21,6 +21,8 @@ pub enum Error {
     InvalidPdf(String),
     /// A password is required or the supplied password was rejected.
     PasswordRequired,
+    /// The document uses the public-key security handler.
+    CertificateRequired { recipients: usize },
     /// The document uses an unsupported or malformed encryption handler.
     EncryptionUnsupported(String),
     /// The PDF exceeded an object-count or structural safety budget.
@@ -48,6 +50,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidPdf(msg) => write!(f, "invalid PDF: {msg}"),
             Self::PasswordRequired => write!(f, "password required or incorrect password"),
+            Self::CertificateRequired { recipients } => write!(f, "Certificate-protected PDF ({recipients} recipients). Choose a matching certificate and private key."),
             Self::EncryptionUnsupported(msg) => write!(f, "unsupported encryption: {msg}"),
             Self::BudgetExceeded(msg) => write!(f, "document budget exceeded: {msg}"),
             Self::PageOutOfBounds { page, count } => {

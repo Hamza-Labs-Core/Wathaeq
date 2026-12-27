@@ -131,6 +131,16 @@ pub struct Document {
 }
 
 impl Document {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn recipient_access(&mut self, permissions: i32) {
+        let encryption = &mut self.security.encryption;
+        encryption.encrypted = true;
+        encryption.permissions = Some(permissions);
+        encryption.opened_by_owner = permissions & 2 != 0;
+        encryption.cipher = Some("Adobe.PubSec AES-256".into());
+        encryption.revision = None;
+    }
+
     /// Open a PDF from raw bytes under `limits`, without a password.
     pub fn open(bytes: Vec<u8>, limits: Limits) -> Result<Self> {
         Self::open_with(bytes, None, limits)

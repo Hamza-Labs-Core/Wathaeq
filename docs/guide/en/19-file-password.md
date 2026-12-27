@@ -40,3 +40,18 @@ Open **File password** again and click **Remove the password**. The next file yo
 - Extracted pages, split files and exported pictures have no password.
 - Reopen **File password** and enter the owner password to **Lift limits**. The opening password alone cannot change them. Set new passwords and limits or choose **Remove the password**, then save.
 - Earlier copies can still open without a password. Check the names Wathaeq lists and choose **Show in folder** to review them. Wathaeq never deletes these copies.
+
+## Protect a copy with certificates
+
+1. Press <kbd>Ctrl+K</kbd> and choose **Protect a copy with certificates**.
+2. Choose whether this person may print, copy, edit, or comment and fill forms. Select **Add certificate** and open their CER, CRT or PEM file. Use a current RSA certificate of at least 2048 bits that allows key encryption.
+3. Check the name and SHA-256 fingerprint with the person through a trusted channel. Wathaeq does not verify their identity or check for revocation. Repeat for each person, including yourself if you need access.
+4. Review the list. To start over, choose **Clear**. Select **Save protected copy** to write a separate AES-256 PDF. This list applies only to that copy.
+
+Only someone with a matching private key can open the copy. Print, copy and editing limits depend on the reader honoring them. Keep the private key safe and never send it with the file.
+
+## Open a certificate-protected PDF
+
+Wathaeq shows how many recipients there are and the issuer and serial numbers it can read. Enter the private key passphrase if needed and choose **Choose key and open**. Select a P12 or PFX identity, or a PEM private key. If the PEM file has no certificate, select the matching certificate when asked.
+
+The reader supports Adobe public-key files using AES-256 and the adbe.pkcs7.s5 filter. A different certificate, a missing key or an unsupported encryption method will leave the file locked. Automatic recovery of unsaved changes is unavailable for these files. Save your changes in a new protected copy.
