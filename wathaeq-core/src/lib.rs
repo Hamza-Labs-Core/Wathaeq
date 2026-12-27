@@ -78,7 +78,7 @@ pub use export::{
     PrintScale, TextExportFormat,
 };
 pub use forms::{
-    read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form, FormField,
+    read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldTool, FieldValue, Form, FormField,
     FormWidget, MAX_FIELD_TEXT,
 };
 pub use image_io::{

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Filling in form fields: the boxes on the page, their lists and calendar, and the bar.
+import { Choices } from "parts.slint";
 import { ListView } from "std-widgets.slint";
 import {
-    Tokens, Icon, IconShape, IconButton, AppIcons, EditIcons, NavIcons, Field,
+    Tokens, Icon, IconShape, IconButton, IconLabelButton, AppIcons, EditIcons, NavIcons, Field,
 } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
-import { Typing } from "typing.slint";
+import { Typing, KeptEdit } from "typing.slint";
 
 export struct FormBox {
     // Position in the Tab order.
@@ -44,6 +45,8 @@ export struct FormMonth {
 }
 
 export global Forms {
+    in-out property <bool> designing;
+    callback design(int,string,string,string);
     // The document has fields that can be filled in here.
     in property <bool> available: false;
     in property <int> version;
@@ -527,6 +530,67 @@ export component FormBar inherits Rectangle {
             icon: AppIcons.close;
             text: root.rtl ? "إغلاق" : "Close";
             clicked => { Forms.bar = false; }
+        }
+    }
+}
+
+export component FormDesigner inherits VerticalLayout {
+    in property <bool> enabled;
+    callback closed();
+    spacing: 6px;
+    padding: 8px;
+    init => { name.focus(); }
+    Across {
+        spacing: 8px;
+        cross-axis-alignment: center;
+        tool := Choices {
+            width: 156px;
+            enabled: root.enabled;
+            label: Tokens.rtl ? "نوع الحقل أو التعديل" : "Field type or action";
+            model: Tokens.rtl ? ["نص", "مربع اختيار", "قائمة خيارات", "تاريخ", "توقيع رقمي", "نقل حقل", "حذف حقل"]
+                : ["Text", "Check box", "Drop-down", "Date", "Signature", "Move field", "Remove field"];
+        }
+        name := KeptEdit {
+            place: 16;
+            enabled: root.enabled;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            placeholder-text: Tokens.rtl ? "اسم الحقل" : "Field name";
+            accessible-label: self.placeholder-text;
+        }
+        IconButton {
+            icon: AppIcons.close;
+            text: Tokens.rtl ? "إغلاق محرر النموذج" : "Close form editor";
+            clicked => { Forms.designing = false; root.closed(); }
+        }
+    }
+    Across {
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Text {
+            text: Tokens.rtl ? "اليسار والأعلى والعرض والارتفاع بالنقاط" : "Left, top, width, height (pt)";
+            color: Tokens.ink;
+            font-size: 12px;
+            accessible-role: text;
+        }
+        position := KeptEdit {
+            place: 17;
+            enabled: root.enabled && tool.current != 6;
+            text: "36 36 144 24";
+            accessible-label: Tokens.rtl ? "من اليسار ومن الأعلى ثم العرض والارتفاع بالنقاط" : "Left top width height in points";
+            horizontal-alignment: left;
+        }
+        options := KeptEdit {
+            place: 18;
+            enabled: root.enabled && tool.current == 2;
+            placeholder-text: Tokens.rtl ? "خيارات تفصلها فواصل" : "Choices, comma separated";
+            accessible-label: self.placeholder-text;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        IconLabelButton {
+            icon: tool.current == 6 ? EditIcons.delete : AppIcons.check;
+            label: tool.current == 6 ? (Tokens.rtl ? "حذف" : "Remove") : tool.current == 5 ? (Tokens.rtl ? "نقل" : "Move") : (Tokens.rtl ? "إضافة" : "Add");
+            enabled: root.enabled && name.text != "";
+            clicked => { Forms.design(tool.current,name.text,options.text,position.text); }
         }
     }
 }

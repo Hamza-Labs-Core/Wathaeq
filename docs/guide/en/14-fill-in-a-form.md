@@ -2,6 +2,17 @@
 
 When a PDF has fields to fill in, a bar over the page says **This is a form you can fill in here.** and how many required fields are still empty.
 
+## Make a fillable form
+
+1. Go to the page and choose **Edit form** or press <kbd>Ctrl+Shift+F</kbd>. Give the field a unique, descriptive name without periods. Screen readers announce this name.
+2. Choose **Text**, **Check box**, **Drop-down**, **Date** or **Signature**. For a drop-down, enter choices separated by commas.
+3. Enter four numbers separated by spaces. For example, `36 72 144 24` puts a box 36 points from the left and 72 from the top, 144 points wide and 24 high. There are 72 points in an inch. Choose **Add**.
+4. To change a box, enter its exact name on the same page. Choose **Move field**, enter the new position and size, then choose **Move**. To delete it, choose **Remove field** and **Remove**. Undo reverses either change.
+
+Close the editor, try <kbd>Tab</kbd> and save a copy. Fields run across each row, starting at the right when you edit in Arabic. No scripts are needed. Other readers show dates as text such as `2027-03-25`. A signature field is an empty space for a digital signature. Open the PDF in a reader that supports signing to use it.
+
+Use an unsigned, unprotected PDF. Editing supports individual fields on existing PDF pages. Grouped fields and Adobe XFA forms cannot be rearranged here.
+
 ## Fill in the fields
 
 - Click a field, or press <kbd>Tab</kbd> to go to the first one. <kbd>Tab</kbd> goes on to the next field and <kbd>Shift+Tab</kbd> goes back.

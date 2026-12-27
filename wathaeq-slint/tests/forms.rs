@@ -609,3 +609,27 @@ fn the_arrows_home_and_end_follow_arabic_text_in_a_field() {
         let _ = ui.hide();
     });
 }
+
+#[test]
+fn design_on_the_current_page_in_both_languages() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _saved) = open(rtl);
+            let forms = ui.global::<Forms>();
+            let name = if rtl {
+                "رقم الطلب"
+            } else {
+                "Order number"
+            };
+            forms.invoke_design(0, name.into(), "".into(), "٣٠ ٤٠ ١٢٠ ٢٤".into());
+            assert_eq!(boxed(&ui, name).kind, 1);
+            forms.invoke_design(5, name.into(), "".into(), "50 60 120 24".into());
+            assert!((boxed(&ui, name).x - 50.).abs() < 0.1);
+            forms.invoke_design(6, name.into(), "".into(), "".into());
+            assert!(!forms
+                .invoke_boxes(0, forms.get_version())
+                .iter()
+                .any(|b| b.label == name));
+        }
+    });
+}

@@ -232,9 +232,33 @@ impl Marks {
         self.added.is_empty() && self.changed.is_empty() && self.entries.is_empty()
     }
 
+    /// Removing a widget shifts subsequent annotation indices, including pending replies.
+    pub(crate) fn widget_removed(&mut self, source: usize, page: usize, pos: usize) {
+        self.changed = std::mem::take(&mut self.changed)
+            .into_iter()
+            .map(|((s, p, i), change)| {
+                let index = if (s, p) == (source, page) && i > pos {
+                    i - 1
+                } else {
+                    i
+                };
+                ((s, p, index), change)
+            })
+            .collect();
+        for added in &mut self.added {
+            if (added.source, added.page) == (source, page) {
+                if let Some(MarkRef::Existing(i)) = &mut added.answers {
+                    if *i > pos {
+                        *i -= 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// Form values are the only change.
     pub(crate) fn only_entries(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty()
+        self.added.is_empty() && self.changed.is_empty() && self.entries.designs.is_empty()
     }
 
     pub(crate) fn sources(&self) -> BTreeSet<usize> {
@@ -836,11 +860,12 @@ fn signature_annotation(
 }
 
 /// Append the marks of `source` to its bytes as one revision.
-fn apply_to_source(
+pub(crate) fn apply_to_source(
     doc: &Document,
     base: &[u8],
     source: usize,
     marks: &Marks,
+    design: Option<&crate::forms::design::Design>,
 ) -> Result<Vec<u8>> {
     let limits = doc.limits();
     let pdf = doc.raw_pdf();
@@ -1033,10 +1058,16 @@ fn apply_to_source(
         &mut updates,
         &mut gens,
     )?;
+    if let Some(d) = design {
+        d.write(doc, &mut builder, &mut updates, &mut gens)?;
+    }
     for (&id, val) in builder.objects() {
         updates.insert(id, val.clone());
     }
 
+    if updates.is_empty() {
+        return Ok(base.to_vec());
+    }
     let root = xref.root_id();
     let root_gen = match gens.get(&root.obj_number) {
         Some(g) => *g,
@@ -1060,7 +1091,7 @@ fn apply_to_source(
 }
 
 /// One more revision can be appended and still be opened by this app.
-fn appendable(doc: &Document) -> bool {
+pub(crate) fn appendable(doc: &Document) -> bool {
     let limits = doc.limits();
     inspect_pdf_base_xref(doc.raw_pdf(), limits)
         .is_ok_and(|info| info.revisions.len() + 1 < limits.max_xref_prev_depth)
@@ -1095,23 +1126,38 @@ impl EditSession {
     /// Every comment in the edited document in page order, and whether the list was cut short.
     pub fn marks(&self) -> (Vec<Mark>, bool) {
         let mut out = Vec::new();
+        let mut documents = HashMap::new();
         for page in 0..self.current.pages.len() {
             if out.len() >= MAX_LISTED_MARKS {
                 out.truncate(MAX_LISTED_MARKS);
                 return (out, true);
             }
-            self.page_marks_into(page, &mut out);
+            self.page_marks_into(page, &mut out, &mut documents);
         }
         (out, false)
     }
 
-    fn page_marks_into(&self, page: usize, out: &mut Vec<Mark>) {
+    fn page_marks_into(
+        &self,
+        page: usize,
+        out: &mut Vec<Mark>,
+        documents: &mut HashMap<usize, Arc<Document>>,
+    ) {
         let Ok(Some((source, source_page))) = self.mark_target(page) else {
             return;
         };
         let marks = &self.current.marks;
-        let (comments, decisions) = read_page(&self.sources[source], source_page);
-        let links = read_links(&self.sources[source], source_page);
+        let doc = match documents.entry(source) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Ok(doc) = self.form_source(source) else {
+                    return;
+                };
+                e.insert(doc)
+            }
+        };
+        let (comments, decisions) = read_page(doc, source_page);
+        let links = read_links(doc, source_page);
         let threads = Threads::new(&comments, &decisions, &links);
         let mut list = Vec::new();
         for e in &comments {
@@ -1408,7 +1454,7 @@ impl EditSession {
         let index = (0..self.current.pages.len())
             .find(|&i| self.mark_target(i).ok().flatten() == Some((id.source, id.page)))?;
         let mut found = Vec::new();
-        self.page_marks_into(index, &mut found);
+        self.page_marks_into(index, &mut found, &mut HashMap::new());
         found.into_iter().find(|m| m.id == id)
     }
 
@@ -1474,9 +1520,11 @@ impl EditSession {
             });
             own.map(|a| MarkRef::New(a.id))
         };
-        let (MarkRef::Existing(index), Some(doc)) = (id.mark, self.sources.get(id.source)) else {
+        let (MarkRef::Existing(index), Ok(document)) = (id.mark, self.form_source(id.source))
+        else {
             return new(id.mark).map(|mark| MarkId { mark, ..id }).collect();
         };
+        let doc = document.as_ref();
         let mut found = taken_along(&read_links(doc, id.page), &BTreeSet::from([index]));
         found.remove(&index);
         let listed = read_existing(doc, id.page);
@@ -1554,13 +1602,14 @@ impl EditSession {
             if !self.active_source_indices().contains(&source) {
                 continue;
             }
-            let doc = &self.sources[source];
-            let bytes = if source == 0 {
-                apply_to_source(doc, &self.base_bytes, source, &self.current.marks)?
+            let doc = self.form_source(source)?;
+            let data = doc.raw_pdf().data();
+            let base = if source == 0 && !self.current.marks.entries.designs.contains_key(&source) {
+                self.base_bytes.as_slice()
             } else {
-                let data = doc.raw_pdf().data();
-                apply_to_source(doc, data.as_ref(), source, &self.current.marks)?
+                data.as_ref()
             };
+            let bytes = apply_to_source(&doc, base, source, &self.current.marks, None)?;
             let patched = Document::open(bytes.clone(), self.limits)?;
             if patched.page_count() != doc.page_count() {
                 return Err(Error::InvalidPdf(
