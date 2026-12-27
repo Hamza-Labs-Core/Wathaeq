@@ -1803,14 +1803,13 @@ fn a_name_that_is_divided_is_marked_or_its_page_is_named() {
         (10., 40., 188., "Smith"),
         (10., 200., 188., "250"),
     ];
-    let columns: &[_] = &[
-        (10., 40., 200., "It was signed"),
-        (10., 250., 200., "Smith agreed"),
-        (10., 40., 188., "today by Jane"),
-        (10., 250., 188., "to pay"),
+    // The line numbers interrupt the name, so page 2 still needs a look.
+    let numbered: &[_] = &[
+        (10., 40., 200., "1 signed by Jane"),
+        (10., 40., 188., "2 Smith agreed"),
     ];
     on_ui_thread(move || {
-        let (ui, _tabs, _folder) = window("divided", false, &lines(&[table, columns]));
+        let (ui, _tabs, _folder) = window("divided", false, &lines(&[table, numbered]));
         let red = ui.global::<Redacting>();
         ui.invoke_run_command("redact".into());
         search(&ui, "Jane Smith");
@@ -1829,6 +1828,41 @@ fn a_name_that_is_divided_is_marked_or_its_page_is_named() {
         assert_eq!(red.get_divided().pages, "2");
         assert_eq!(red.get_unread().count + red.get_pictures().count, 0);
         red.invoke_clear();
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_name_across_columns_is_found_and_both_parts_are_blacked_out() {
+    let columns: &[_] = &[
+        (10., 40., 200., "It was signed"),
+        (10., 250., 200., "Smith agreed"),
+        (10., 40., 188., "today by Jane"),
+        (10., 250., 188., "to pay"),
+    ];
+    on_ui_thread(move || {
+        let (ui, _tabs, folder) = window("columns", false, &lines(&[columns]));
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Jane Smith");
+        assert_eq!(ui.get_status(), "Match 1 of 1");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 2);
+        assert_eq!(red.get_divided().count, 0);
+        assert_eq!(red.get_over().count, 0);
+
+        red.invoke_apply();
+        finish(&ui);
+        let copy = open(std::fs::read(folder.0.join("new.pdf")).unwrap());
+        let after = text(&copy);
+        assert!(
+            !after.contains("Jane") && !after.contains("Smith"),
+            "{after}"
+        );
+        assert!(
+            after.contains("today by") && after.contains("agreed"),
+            "{after}"
+        );
         let _ = ui.hide();
     });
 }

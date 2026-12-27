@@ -24,6 +24,7 @@ use hayro_syntax::object::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+mod attachments;
 mod drawing;
 pub mod exchange;
 mod measure;
@@ -88,6 +89,8 @@ pub enum MarkKind {
     Callout,
     /// A rubber stamp with a shaped label.
     Stamp,
+    /// A file attached at a point on a page.
+    FileAttachment,
     /// Any other comment made by another app (drawing, stamp, shape…).
     Other,
 }
@@ -103,6 +106,7 @@ impl MarkKind {
             Self::Perimeter => b"PolyLine",
             Self::Area => b"Polygon",
             Self::Note => b"Text",
+            Self::FileAttachment => b"FileAttachment",
             Self::TextBox => b"FreeText",
             Self::Signature | Self::Stamp => b"Stamp",
             Self::Callout => b"FreeText",
@@ -120,6 +124,7 @@ impl MarkKind {
             b"Underline" => Self::Underline,
             b"StrikeOut" => Self::StrikeOut,
             b"Text" => Self::Note,
+            b"FileAttachment" => Self::FileAttachment,
             b"FreeText" => Self::TextBox,
             b"Squiggly" => Self::Squiggly,
             b"Caret" => Self::Caret,
@@ -270,6 +275,7 @@ struct Added {
     /// The comment this is a reply to, or a decision about.
     answers: Option<MarkRef>,
     state: Option<ReviewState>,
+    file: Option<attachments::File>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -289,13 +295,18 @@ struct Change {
 pub(crate) struct Marks {
     added: Vec<Added>,
     changed: BTreeMap<(usize, usize, usize), Change>,
+    /// Changes to the EmbeddedFiles tree, indexed by its original binary keys.
+    files: BTreeMap<Vec<u8>, Option<attachments::File>>,
     /// Values filled into form fields.
     pub(crate) entries: crate::forms::Entries,
 }
 
 impl Marks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.entries.is_empty()
+        self.files.is_empty()
+            && self.added.is_empty()
+            && self.changed.is_empty()
+            && self.entries.is_empty()
     }
 
     /// Removing a widget shifts subsequent annotation indices, including pending replies.
@@ -324,7 +335,10 @@ impl Marks {
 
     /// Form values are the only change.
     pub(crate) fn only_entries(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty() && self.entries.designs.is_empty()
+        self.files.is_empty()
+            && self.added.is_empty()
+            && self.changed.is_empty()
+            && self.entries.designs.is_empty()
     }
 
     pub(crate) fn sources(&self) -> BTreeSet<usize> {
@@ -333,24 +347,27 @@ impl Marks {
             .map(|a| a.source)
             .chain(self.changed.keys().map(|k| k.0))
             .chain(self.entries.sources())
+            .chain((!self.files.is_empty()).then_some(0))
             .collect()
     }
 }
 
 packed!(enum MarkKind {
     0: Highlight {}, 1: Underline {}, 2: StrikeOut {}, 3: Note {}, 4: TextBox {}, 5: Signature {},
-    6: Other {}, 7: Ink {}, 8: Line {}, 9: Arrow {}, 10: Rectangle {}, 11: Oval {}, 12: Callout {}, 13: Stamp {},
-    14: Squiggly {}, 15: Caret {}, 16: ReplaceText {},
-    17: Distance {}, 18: Perimeter {}, 19: Area {},
+    6: Other {}, 7: Ink {}, 8: Line {}, 9: Arrow {}, 10: Rectangle {}, 11: Oval {}, 12: Callout {}, 13: Stamp {}, 14: FileAttachment {},
+    15: Squiggly {}, 16: Caret {}, 17: ReplaceText {},
+    18: Distance {}, 19: Perimeter {}, 20: Area {},
 });
 packed!(enum MarkRef { 0: Existing { 0: index }, 1: New { 0: id } });
 packed!(struct NewMark { kind, quads, color, text, author, date });
 packed!(enum ReviewState {
     0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
 });
-packed!(struct Added { id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state });
+packed!(struct Added {
+    id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state, file since 7
+});
 packed!(struct Change { quad, typed since 3, color, text, date, deleted });
-packed!(struct Marks { added, changed, entries });
+packed!(struct Marks { added, changed, entries, files since 7 });
 
 /// An annotation read from a source page.
 struct Existing {
@@ -787,7 +804,7 @@ fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
                     [0.0, 0.56 - line / 2.0, 1.0, 0.56 + line / 2.0],
                 );
             }
-            MarkKind::Note => {
+            MarkKind::Note | MarkKind::FileAttachment => {
                 // A speech bubble on a 20 unit grid.
                 let edge = darker(color);
                 fill_color(&mut out, edge);
@@ -866,7 +883,9 @@ fn new_annotation(
             PdfVal::rect(rect[0], rect[1], rect[2], rect[3]),
         ),
     ]);
-    if mark.kind == MarkKind::Note {
+    if mark.kind == MarkKind::FileAttachment {
+        d.dict_set(b"Name", PdfVal::name(b"Paperclip"));
+    } else if mark.kind == MarkKind::Note {
         d.dict_set(b"Name", PdfVal::name(b"Comment"));
         d.dict_set(b"Open", PdfVal::Bool(false));
     } else if mark.kind == MarkKind::Caret {
@@ -1161,7 +1180,7 @@ pub(crate) fn apply_to_source(
                 continue;
             }
             let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
-            let dict = if let Some(measurement) = &added.measurement {
+            let mut dict = if let Some(measurement) = &added.measurement {
                 measurement.annotation(&added.mark, &name, page_ref, &mut builder, &mut writer)?
             } else {
                 match (&added.drawing, added.typed, &added.art) {
@@ -1194,6 +1213,9 @@ pub(crate) fn apply_to_source(
                     _ => new_annotation(&added.mark, name.clone(), page_ref, &mut builder)?,
                 }
             };
+            if let Some(file) = &added.file {
+                dict.dict_set(b"FS", file.write(&mut builder)?);
+            }
             let id = builder.try_add_object(dict)?;
             written.insert(added.id, id);
             items.push(Some(PdfVal::obj_ref(id)));
@@ -1222,6 +1244,9 @@ pub(crate) fn apply_to_source(
     )?;
     if let Some(d) = design {
         d.write(doc, &mut builder, &mut updates, &mut gens)?;
+    }
+    if source == 0 && !marks.files.is_empty() {
+        attachments::write_tree(doc, marks, &mut builder, &mut updates)?;
     }
     for (&id, val) in builder.objects() {
         updates.insert(id, val.clone());
@@ -1362,7 +1387,9 @@ impl EditSession {
                     ) || e.typed.is_some()),
                 can_delete: !locked,
                 can_move: !locked
-                    && (e.kind == MarkKind::Signature || e.kind.drawing() || e.typed.is_some()),
+                    && (matches!(e.kind, MarkKind::Signature | MarkKind::FileAttachment)
+                        || e.kind.drawing()
+                        || e.typed.is_some()),
                 size: change.and_then(|c| c.typed).or(e.typed),
                 answers: None,
                 state: ReviewState::None,
@@ -1392,7 +1419,10 @@ impl EditSession {
                         || a.typed.is_some(),
                     can_edit_text: !a.mark.kind.dimension(),
                     can_delete: true,
-                    can_move: a.drawing.is_some() || a.art.is_some() || a.typed.is_some(),
+                    can_move: a.file.is_some()
+                        || a.drawing.is_some()
+                        || a.art.is_some()
+                        || a.typed.is_some(),
                     size: a.typed,
                     answers: None,
                     state: ReviewState::None,
@@ -1623,6 +1653,7 @@ impl EditSession {
             measurement,
             answers: None,
             state: None,
+            file: None,
         });
         Ok(MarkId {
             source,
@@ -1736,6 +1767,11 @@ impl EditSession {
         if !old.can_delete {
             return Err(Error::InvalidPdf("that comment is locked".into()));
         }
+        self.delete_unlocked_mark(id)
+    }
+
+    // Some file comments are listed in the attachments pane but have no visible rectangle.
+    fn delete_unlocked_mark(&mut self, id: MarkId) -> Result<()> {
         self.ensure_markable(id.source)?;
         let replies = self.replies(id);
         self.push_undo_checkpoint();

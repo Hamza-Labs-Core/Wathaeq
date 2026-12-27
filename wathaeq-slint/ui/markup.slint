@@ -143,6 +143,7 @@ export global Markup {
             : kind == 11 ? (rtl ? "مستطيل" : "Rectangle")
             : kind == 12 ? (rtl ? "شكل بيضاوي" : "Oval")
             : kind == 13 ? (rtl ? "تعليق بسهم" : "Callout")
+            : kind == 21 ? (rtl ? "ملف مرفق" : "Attached file")
             : kind == 14 ? (rtl ? "ختم" : "Stamp")
             : kind == 15 ? (rtl ? "إدراج نص" : "Insert text")
             : kind == 16 ? (rtl ? "استبدال نص" : "Replace text")
@@ -669,7 +670,7 @@ export component CommentsPanel inherits Rectangle {
                     enabled: root.enabled;
                     width: (root.width - 14px) / 2;
                     accessible-label: root.rtl ? "نوع التعليق" : "Comment kind";
-                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl), Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl), Markup.kind-name(15, root.rtl), Markup.kind-name(16, root.rtl), Markup.kind-name(17, root.rtl), Markup.kind-name(18, root.rtl), Markup.kind-name(19, root.rtl), Markup.kind-name(20, root.rtl)];
+                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl), Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl), Markup.kind-name(15, root.rtl), Markup.kind-name(16, root.rtl), Markup.kind-name(17, root.rtl), Markup.kind-name(18, root.rtl), Markup.kind-name(19, root.rtl), Markup.kind-name(20, root.rtl), Markup.kind-name(21, root.rtl)];
                     current-index <=> Markup.filter-kind;
                     selected(value) => { Markup.refilter(); }
                 }
@@ -874,7 +875,7 @@ export component CommentsPanel inherits Rectangle {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: !root.card.can-delete
                     ? (root.rtl ? "هذا التعليق مقفل." : "This comment is locked.")
-                    : root.card.kind >= 18 ? root.card.text
+                    : root.card.kind >= 18 && root.card.kind <= 20 ? root.card.text
                     : (root.rtl ? "يُعدَّل هذا النص في التطبيق الذي أنشأه." : "Edit this text in the app that made it.");
                 font-size: 11px;
                 color: Tokens.ink-body;

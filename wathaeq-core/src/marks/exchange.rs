@@ -17,7 +17,7 @@ fn bad() -> Error {
     Error::InvalidPdf("invalid or unsupported comment file".into())
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -25,7 +25,7 @@ fn escape(s: &str) -> String {
         .replace('\n', "&#10;")
         .replace('\t', "&#9;")
 }
-fn hex(s: &str) -> String {
+pub(crate) fn hex(s: &str) -> String {
     let mut out = String::from("<FEFF");
     for c in s.encode_utf16() {
         write!(out, "{c:04X}").unwrap();

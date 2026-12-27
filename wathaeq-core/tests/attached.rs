@@ -316,9 +316,95 @@ fn comments_without_a_name_tree_never_read_external_files() {
     assert!(script.misleading);
     assert!(!doc.embedded_files()[1].is_here());
     assert!(read(&doc, 1).is_err());
+    // Attachments with no visible rectangle can still be removed from the file list.
+    let mut edit = wathaeq_core::EditSession::open(file(&objects), Limits::standalone()).unwrap();
+    edit.remove_attachment(0).unwrap();
+    let changed = edit.live_document().unwrap();
+    assert_eq!(changed.embedded_files().len(), 1);
+    assert_eq!(changed.embedded_files()[0].name, "external.txt");
     let mut limits = Limits::attachment();
     limits.max_page_annotations = 1;
     let limited = Document::open(file(&objects), limits).unwrap();
     assert_eq!(limited.embedded_files().len(), 1);
     assert!(limited.has_more_embedded_files());
+}
+
+#[test]
+fn attaching_and_removing_share_undo_recovery_and_preserve_original_files() {
+    use wathaeq_core::{EditSession, MarkKind, SaveMode};
+    let raw = file(&[
+        b"<< /Type /Catalog /Pages 2 0 R /Names 4 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 /MediaBox [0 0 200 200] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Annots [9 0 R] >>".to_vec(),
+        b"<< /Dests << /Names [(kept) [3 0 R /Fit]] >> /EmbeddedFiles << /Kids [5 0 R] >> >>"
+            .to_vec(),
+        b"<< /Limits [(one.txt) (one.txt)] /Names [(one.txt) 6 0 R] >>".to_vec(),
+        b"<< /Type /Filespec /F (one.txt) /Custom (keep) /EF << /F 7 0 R >> >>".to_vec(),
+        b"<< /Type /EmbeddedFile /Length 5 >>\nstream\n\x00\xFFabc\nendstream".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+        b"<< /Type /Annot /Subtype /FileAttachment /Rect [5 5 20 20] /FS 6 0 R >>".to_vec(),
+    ]);
+    let limits = Limits::standalone();
+    let mut edit = EditSession::open(raw.clone(), limits).unwrap();
+    edit.attach_file("one.txt", b"second".as_slice().into(), None)
+        .unwrap();
+    let at = (1, [20., 40., 40., 40., 20., 20., 40., 20.]);
+    edit.attach_file("مرفق.js", b"sample".as_slice().into(), Some(at))
+        .unwrap();
+    let bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(bytes.starts_with(&raw));
+    assert!(String::from_utf8_lossy(&bytes[raw.len()..]).contains("/Dests"));
+    let doc = edit.live_document().unwrap();
+    assert_eq!(doc.embedded_files().len(), 4);
+    assert_eq!(read(&doc, 0).unwrap().bytes, b"\x00\xFFabc");
+    assert_eq!(read(&doc, 1).unwrap().bytes, b"second");
+    assert_eq!(read(&doc, 2).unwrap().bytes, b"\x00\xFFabc");
+    assert_eq!(read(&doc, 3).unwrap().risk, Some(Risk::Script));
+    assert!(edit
+        .marks()
+        .0
+        .iter()
+        .all(|m| m.kind == MarkKind::FileAttachment));
+    let copy = edit.recovery_bytes(None).unwrap();
+    let mut edit = EditSession::from_recovery(&copy, None, limits).unwrap();
+    edit.remove_attachment(1).unwrap();
+    assert_eq!(edit.live_document().unwrap().embedded_files().len(), 3);
+    assert!(edit.undo());
+    assert!(edit.redo());
+    edit.reverse_pages(&[]).unwrap();
+    let moved = edit.live_document().unwrap();
+    assert_eq!(moved.embedded_files()[1].name, "مرفق.js");
+    assert_eq!(moved.embedded_files()[1].page, Some(0));
+    edit.remove_attachment(1).unwrap();
+    edit.remove_attachment(1).unwrap();
+    let kept = Document::open(edit.save_bytes(SaveMode::Compact).unwrap(), limits).unwrap();
+    assert_eq!(kept.embedded_files().len(), 1);
+    assert_eq!(read(&kept, 0).unwrap().bytes, b"\x00\xFFabc");
+    assert!(edit.marks().0.is_empty());
+}
+
+#[test]
+fn attachments_are_bounded_and_scriptable_names_warn_on_every_platform() {
+    use wathaeq_core::{attachment_warning, EditSession};
+    for ext in [
+        "exe", "BAT", "cmd", "ps1", "VBS", "js", "sh", "app", "msi", "scr", "jar",
+    ] {
+        assert!(attachment_warning(&format!("report.pdf.{ext}")));
+    }
+    assert!(!attachment_warning("report.txt"));
+    let mut limits = Limits::attachment();
+    limits.max_embedded_files = 1;
+    let mut edit = EditSession::open(pdf(&[("(old.txt)", "", Some(b"old"))]), limits).unwrap();
+    assert!(edit
+        .attach_file("new.txt", Vec::new().into(), None)
+        .is_err());
+    assert!(!edit.can_undo());
+    edit.remove_attachment(0).unwrap();
+    assert!(edit.live_document().unwrap().embedded_files().is_empty());
+    edit.attach_file("data.txt", b"new".as_slice().into(), None)
+        .unwrap();
+    assert_eq!(
+        read(&edit.live_document().unwrap(), 0).unwrap().bytes,
+        b"new"
+    );
 }

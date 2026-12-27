@@ -29,6 +29,21 @@ Click **Next required field** in the bar to go to the next one that is still emp
 
 Some fields accept only a date, a number or a set number of digits, or a limited number of characters. The bar then says what the field needs, and your text stays there until you correct it or press <kbd>Esc</kbd>.
 
+## Exchange form data with Acrobat
+
+Use the same blank PDF for everyone. Each person can return a small data file containing their answers. Keep these files private.
+
+1. Fill in the form and press <kbd>Tab</kbd> to finish the last field.
+2. Choose **Export form data** on the form bar. Save the file with the ending .xfdf or .fdf. In Acrobat, open a copy of the same form and import the data file.
+3. To bring answers back from Acrobat, export them there as XFDF or FDF. Open the matching form in Wathaeq and choose **Import form data**. Select the data file.
+4. Review the changes before you save the PDF. Use **Undo** once to reverse the entire import.
+
+To collect answers in a spreadsheet, export each filled copy with the ending .csv. Keep the header from the first copy and add the answer row from each subsequent copy. CSV is for export only.
+
+Wathaeq matches fields by name. A missing or repeated name, a locked field, an invalid choice, the wrong kind of value or too many characters can prevent an answer from being applied. The report names each rejected field and explains why. Use <kbd>↑</kbd> and <kbd>↓</kbd> to read the report and <kbd>Esc</kbd> to close it. Other valid answers are applied together.
+
+Passwords, file selection fields and fields the author excluded from export stay out of the data file. Wathaeq never runs scripts in imported data.
+
 ## Start again
 
 Click **Clear form** to empty every field. **Undo** brings the values back.

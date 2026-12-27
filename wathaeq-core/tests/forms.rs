@@ -719,3 +719,142 @@ fn accessibility_repairs_a_missing_field_label_and_tab_order() {
         .iter()
         .any(|f| f.en.contains("Tab order") || f.en.contains("no label")));
 }
+
+#[test]
+fn acrobat_data_uses_export_names_and_values_in_both_directions() {
+    use wathaeq_core::forms::exchange::{export, import, Format, Rejection};
+    let pdf = all_kinds();
+    let mut source = open(&pdf);
+    for (label, value) in [
+        ("Full name", text("سارة & <A>")),
+        ("city", text("Cairo")),
+        ("days", FieldValue::Items(vec![0, 2])),
+        ("agree", FieldValue::On(Some(0))),
+        ("size", FieldValue::On(Some(1))),
+        ("notes", text("first\nsecond")),
+    ] {
+        assert_eq!(fill(&mut source, label, value), Ok(true));
+    }
+    for format in [Format::Xfdf, Format::Fdf] {
+        let data = export(&source, format).unwrap();
+        match format {
+            Format::Csv => unreachable!(),
+            Format::Fdf => {
+                assert!(data.starts_with(b"%FDF-1.2"));
+                assert!(contains(&data, "/V /Ja"));
+                assert!(contains(&data, "/V [<FEFF"));
+            }
+            Format::Xfdf => {
+                assert!(contains(
+                    &data,
+                    r#"<field name="name"><value>سارة &amp; &lt;A&gt;"#
+                ));
+                assert!(contains(&data, r#"<field name="city"><value>cai</value>"#));
+                assert!(!contains(&data, "Full name"));
+            }
+        }
+        let mut target = open(&pdf);
+        let report = import(&mut target, &data, &font()).unwrap();
+        assert_eq!(report.changed, 6);
+        assert_eq!(
+            report.rejected,
+            vec![("locked".into(), Rejection::Field(FieldProblem::ReadOnly))]
+        );
+        assert_eq!(target.form(), source.form());
+        let bytes = target.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(open(&bytes).form().fields, source.form().fields);
+        assert!(target.undo());
+        assert_eq!(target.form(), open(&pdf).form());
+        assert!(!target.can_undo());
+    }
+}
+
+#[test]
+fn nested_and_indirect_acrobat_fields_and_partial_import() {
+    use wathaeq_core::forms::exchange::{import, Rejection};
+    let pdf = form(
+        "",
+        "",
+        2,
+        &[
+            "<< /Subtype /Widget /FT /Tx /Parent 7 0 R /T (part) /Rect [10 10 90 30] /MaxLen 4 >>",
+            "<< /Subtype /Widget /FT /Tx /T (code) /Rect [10 40 90 60] /MaxLen 3 >>",
+            "<< /T (group) /Kids [5 0 R] >>",
+        ],
+    );
+    let mut edit = open(&pdf);
+    let fdf = b"%FDF-1.2\r\n%binary\r\n1 0 obj<</FDF<</Fields 2 0 R>>>>endobj\n2 0 obj [3 0 R <</T(code)/V(1234)>>] endobj\n3 0 obj <</T(group)/Kids [<</T(part)/V 4 0 R>>]>>endobj\n4 0 obj (a\\(b\\)) endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+    let r = import(&mut edit, fdf, &font()).unwrap();
+    assert_eq!(r.changed, 1);
+    assert_eq!(field(&edit.form().fields, "part").text, "a(b)");
+    assert_eq!(
+        r.rejected,
+        vec![("code".into(), Rejection::Field(FieldProblem::TooLong(3)))]
+    );
+    let xml = r#"<xfdf xmlns="http://ns.adobe.com/xfdf/"><fields><field name="group"><field name="part"><value>عمر</value></field></field></fields></xfdf>"#;
+    assert_eq!(
+        import(&mut edit, xml.as_bytes(), &font()).unwrap().changed,
+        1
+    );
+    assert_eq!(field(&edit.form().fields, "part").text, "عمر");
+}
+
+#[test]
+fn rejected_values_are_all_reported_and_malformed_data_never_edits() {
+    use wathaeq_core::forms::exchange::{import, Rejection};
+    let mut edit = open(&all_kinds());
+    let xfdf = br#"<xfdf><fields>
+        <field name="unknown"><value>?</value></field>
+        <field name="city"><value>unlisted</value></field>
+        <field name="days"><value>Monday</value><value>holiday</value></field>
+        <field name="when"><value>yesterday</value></field>
+        <field name="name"><value>A</value><value>B</value></field>
+        <field name="agree"><value>bad</value></field>
+        <field name="locked"><value>different</value></field>
+        </fields></xfdf>"#;
+    let report = import(&mut edit, xfdf, &font()).unwrap();
+    assert_eq!(report.changed, 0);
+    assert_eq!(report.rejected.len(), 7);
+    assert!(matches!(report.rejected[0].1, Rejection::Unknown));
+    assert!(matches!(report.rejected[1].1, Rejection::Choice));
+    assert!(matches!(report.rejected[2].1, Rejection::Choice));
+    assert!(matches!(
+        report.rejected[3].1,
+        Rejection::Field(FieldProblem::Date(_))
+    ));
+    assert!(matches!(report.rejected[4].1, Rejection::Type));
+    let fdf = b"%FDF-1.2\n1 0 obj <</FDF<</Fields [<</T(name)/V /Yes>><</T(agree)/V [(Ja)]>>]>>>> endobj trailer<</Root 1 0 R>>";
+    let rejected = import(&mut edit, fdf, &font()).unwrap().rejected;
+    assert_eq!(
+        rejected,
+        vec![
+            ("name".to_string(), Rejection::Type),
+            ("agree".to_string(), Rejection::Type),
+        ]
+    );
+    assert!(import(&mut edit, &xfdf[..xfdf.len() - 2], &font()).is_err());
+    let cycle = b"%FDF-1.2\n1 0 obj <</FDF<</Fields [2 0 R]>>>> endobj 2 0 obj <</T(name)/Kids [2 0 R]>> endobj trailer<</Root 1 0 R>>";
+    assert!(import(&mut edit, cycle, &font()).is_err());
+    assert!(!edit.is_dirty());
+}
+
+#[test]
+fn spreadsheet_export_keeps_arabic_and_quotes_but_never_evaluates_answers() {
+    use wathaeq_core::forms::exchange::{export, Format};
+    let pdf = form("", "", 3, &[
+        "<< /Subtype /Widget /FT /Tx /T (=label) /Rect [10 10 90 30] >>",
+        "<< /Subtype /Widget /FT /Tx /T (secret) /Ff 4 /V (private) /Rect [10 40 90 60] >>",
+        "<< /Subtype /Widget /FT /Tx /T (password) /Ff 8192 /V (hidden) /Rect [10 80 90 100] >>",
+    ]);
+    let mut edit = open(&pdf);
+    fill(&mut edit, "=label", text("=1,\"اسم\"")).unwrap();
+    let csv = String::from_utf8(export(&edit, Format::Csv).unwrap()).unwrap();
+    assert_eq!(csv, "\u{feff}\"'=label\"\r\n\"'=1,\"\"اسم\"\"\"\r\n");
+    for format in [Format::Xfdf, Format::Fdf] {
+        let bytes = export(&edit, format).unwrap();
+        let mut copy = open(&pdf);
+        let report = wathaeq_core::forms::exchange::import(&mut copy, &bytes, &font()).unwrap();
+        assert_eq!(report.changed, 1);
+        assert!(report.rejected.is_empty());
+    }
+}

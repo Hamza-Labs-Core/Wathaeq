@@ -538,6 +538,7 @@ impl EditSession {
             drawing: None,
             measurement: None,
             answers: Some(to.mark),
+            file: None,
             state,
         });
         Ok(id)

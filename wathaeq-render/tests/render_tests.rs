@@ -228,7 +228,8 @@ fn render_checked_enforces_op_budget_and_image_pixel_budget() {
 }
 
 #[test]
-fn render_preflight_catches_inherited_resources_form_amplification_depth_revisit_inline_image_and_rot90_alignment() {
+fn render_preflight_catches_inherited_resources_form_amplification_depth_revisit_inline_image_and_rot90_alignment(
+) {
     let active = AtomicBool::new(false);
 
     // 1. Inherited /Resources from parent /Pages node: leaf page has NO /Resources of its own,
@@ -399,7 +400,9 @@ fn render_preflight_catches_inherited_resources_form_amplification_depth_revisit
     let mut rot_pdf = Pdf::new();
     rot_pdf.catalog(Ref::new(1)).pages(Ref::new(2));
     rot_pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
-    rot_pdf.type1_font(Ref::new(5)).base_font(Name(b"Helvetica"));
+    rot_pdf
+        .type1_font(Ref::new(5))
+        .base_font(Name(b"Helvetica"));
     {
         let mut p = rot_pdf.page(Ref::new(3));
         p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
@@ -468,7 +471,10 @@ fn export_pages_to_png_jpeg_webp_with_transparent_bg_and_grayscale() {
     let dec_png = decode_image(&pngs[0].bytes, Limits::standalone()).expect("decode exported PNG");
     assert_eq!(dec_png.width, 400);
     assert_eq!(dec_png.height, 200);
-    let alpha = dec_png.alpha.as_ref().expect("transparent background must carry alpha channel");
+    let alpha = dec_png
+        .alpha
+        .as_ref()
+        .expect("transparent background must carry alpha channel");
     assert_eq!(alpha[0], 0, "corner pixel must be fully transparent");
 
     // 2. JPEG export -> re-embed into a PDF via merge_sources and render via hayro (verifies full JFIF / zune-jpeg compliance!)
@@ -498,7 +504,10 @@ fn export_pages_to_png_jpeg_webp_with_transparent_bg_and_grayscale() {
     let jpg_doc = Document::open(merged_jpg_pdf, Limits::standalone()).expect("open JPEG PDF");
     let rendered_jpg = render_checked(&jpg_doc, 0, 1.0, RenderOptions::default(), &cancel)
         .expect("hayro/zune-jpeg must decode our pure-Rust JPEG cleanly");
-    assert!(!rendered_jpg.partial, "pure-Rust JPEG must decode with zero warnings");
+    assert!(
+        !rendered_jpg.partial,
+        "pure-Rust JPEG must decode with zero warnings"
+    );
 
     // 3. Lossless WebP + Grayscale export
     let webps = export_pages_to_images(
@@ -513,7 +522,8 @@ fn export_pages_to_png_jpeg_webp_with_transparent_bg_and_grayscale() {
         &cancel,
     )
     .expect("export WebP");
-    let dec_webp = decode_image(&webps[0].bytes, Limits::standalone()).expect("decode exported WebP");
+    let dec_webp =
+        decode_image(&webps[0].bytes, Limits::standalone()).expect("decode exported WebP");
     assert_eq!(dec_webp.width, 400);
     assert_eq!(dec_webp.height, 200);
     // Every pixel must be grayscale (R == G == B)
@@ -567,12 +577,61 @@ fn a_refused_picture_is_a_grey_box_on_a_readable_page() {
             let shown = render_checked(&doc, 0, 1.0, options, &active).unwrap();
             assert!(shown.partial);
             let at = |x: usize, y: usize| {
-                let (x, y) = if rotation == 0 { (x, y) } else { (199 - x, 199 - y) };
+                let (x, y) = if rotation == 0 {
+                    (x, y)
+                } else {
+                    (199 - x, 199 - y)
+                };
                 shown.rgba[(y * shown.width as usize + x) * 4]
             };
             assert!(at(30, 170) < 10, "the black square is drawn");
-            assert!((200..230).contains(&at(150, 50)), "a grey box: {}", at(150, 50));
+            assert!(
+                (200..230).contains(&at(150, 50)),
+                "a grey box: {}",
+                at(150, 50)
+            );
             assert_eq!(at(100, 150), 255);
         }
     }
+}
+
+#[test]
+fn view_overrides_change_pixels_without_leaking_into_export() {
+    use wathaeq_core::LayerIntent;
+    use wathaeq_render::{export_pages_to_images, ImageExportOptions};
+    let drawing = "/OC /Plan BDC 0 0 0 rg 0 0 40 40 re f EMC";
+    let mut bytes = String::from("%PDF-1.7\n");
+    let mut xref = String::from("0000000000 65535 f \n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /ON [5 0 R] >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /Properties << /Plan 5 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{drawing}\nendstream",drawing.len()),
+        "<< /Type /OCG /Name (Plan) /Usage << /View << /ViewState /ON >> /Export << /ExportState /OFF >> >> >>".into(),
+    ];
+    for (i, obj) in objects.iter().enumerate() {
+        xref += &format!("{:010} 00000 n \n", bytes.len());
+        bytes += &format!("{} 0 obj\n{obj}\nendobj\n", i + 1);
+    }
+    bytes += &format!(
+        "xref\n0 6\n{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        bytes.len()
+    );
+    let doc = Document::open(bytes.into_bytes(), Limits::standalone()).unwrap();
+    let stop = AtomicBool::new(false);
+    let render = |d: &Document| render_checked(d, 0, 1., RenderOptions::default(), &stop).unwrap();
+    let off = doc
+        .layer_snapshot(LayerIntent::View, &[(0, false)])
+        .unwrap()
+        .unwrap();
+    let (dark, blank) = (render(&doc), render(&off));
+    assert!(dark.rgba.as_chunks::<4>().0.iter().any(|p| p[0] < 20));
+    assert!(blank.rgba.as_chunks::<4>().0.iter().all(|p| p[0] > 240));
+    let opts = ImageExportOptions {
+        dpi: 72,
+        ..Default::default()
+    };
+    let exported = export_pages_to_images(&doc, None, opts, &stop).unwrap();
+    assert_eq!(exported[0].bytes, blank.to_png().unwrap());
+    assert_eq!(render(&doc).rgba, dark.rgba);
 }
