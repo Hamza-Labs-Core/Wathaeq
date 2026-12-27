@@ -84,6 +84,41 @@ pub(crate) fn one_range(paths: &[PathBuf], range: &str, rtl: bool) -> Result<(),
 }
 
 impl Session {
+    pub(crate) fn replace_file(
+        &mut self,
+        mut items: Vec<MergeQueueItem>,
+        targets: &[usize],
+        rtl: bool,
+    ) -> Result<usize, String> {
+        let mismatch = if rtl {
+            "اختر ملف PDF واحدًا وعددًا من الصفحات يساوي عدد الصفحات المحددة."
+        } else {
+            "Choose one PDF with as many source pages as selected pages."
+        };
+        let Some(item) = items.pop() else {
+            return Err(mismatch.into());
+        };
+        if !items.is_empty() || targets.is_empty() || !item.bytes.starts_with(b"%PDF-") {
+            return Err(mismatch.into());
+        }
+        let doc = Arc::new(
+            Document::open(item.bytes.to_vec(), self.edit.limits()).map_err(|e| e.to_string())?,
+        );
+        let pages = item
+            .pages
+            .unwrap_or_else(|| (0..doc.page_count()).collect());
+        if pages.len() != targets.len() {
+            return Err(mismatch.into());
+        }
+        self.edit
+            .replace_pages(targets, doc, &pages)
+            .map_err(|e| e.to_string())?;
+        if let Some(path) = item.source_path {
+            self.record_contributing_path(path);
+        }
+        Ok(pages.len())
+    }
+
     /// Insert a PDF, or the chosen pages of it, or a picture in front of page `at`.
     fn insert_file(&mut self, item: MergeQueueItem, at: usize) -> Result<usize, Error> {
         let bytes = item.bytes.to_vec();
@@ -202,11 +237,20 @@ impl TabSet {
     /// Insert files in the document that is showing, in front of page `at`, or put them on its
     /// merge list.
     pub fn add_files(&self, paths: Vec<PathBuf>, range: &str, at: Option<usize>) {
+        self.add_at(paths, range, at.map_or(-1, |at| at as i32));
+    }
+
+    /// Replace the selected pages with pages from the chosen PDF.
+    pub fn replace_from_pdf(&self, path: PathBuf, range: &str) {
+        self.add_at(vec![path], range, -2);
+    }
+
+    fn add_at(&self, paths: Vec<PathBuf>, range: &str, at: i32) {
         let (Some(win), Some((_, state))) = (self.window(), self.showing()) else {
             return;
         };
         state.borrow_mut().chosen = paths;
-        win.invoke_organize_add_files(range.into(), at.map_or(-1, |at| at as i32));
+        win.invoke_organize_add_files(range.into(), at);
     }
 
     /// Let people drop files on the window.

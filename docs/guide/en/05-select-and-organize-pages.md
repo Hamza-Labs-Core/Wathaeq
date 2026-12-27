@@ -27,6 +27,16 @@ Rotating works on the selected pages. With nothing selected, it turns all pages.
 
 Select a page, then click **Insert blank page**. A blank A4 page is added after the last selected page. With nothing selected, it is added at the end.
 
+## Replace, duplicate or reverse pages
+
+Open **Inspector** in Organize mode. You can also press <kbd>Ctrl+K</kbd>, type the command name and press <kbd>Enter</kbd>.
+
+- **Duplicate selected pages** puts one copy of the selection after the last selected page, in document order.
+- **Reverse page order** reverses the whole document when nothing is selected. Select two or more pages to reverse just those positions. For example, selecting pages 1 and 4 swaps them and leaves pages 2 and 3 in place.
+- **Replace selected pages** keeps links and bookmarks pointing to the same pages. Select the pages to update. Under **Insert & Merge Documents**, enter the source page range or leave it empty for the whole PDF. Choose **Replace selected pages** and pick one PDF, or type its path first. The counts must match. For example, select pages 2 and 5 and enter `3-4` to replace them with pages 3 and 4 of the other file.
+
+Each command takes one **Undo** step, even for several pages.
+
 ## Delete pages
 
 - Select the pages, then click **Delete selected pages**.

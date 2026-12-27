@@ -2205,6 +2205,27 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         true,
     ),
     (
+        "duplicate-pages",
+        "Duplicate selected pages",
+        "تكرار الصفحات المحددة",
+        "",
+        true,
+    ),
+    (
+        "reverse-pages",
+        "Reverse page order",
+        "عكس ترتيب الصفحات",
+        "",
+        true,
+    ),
+    (
+        "replace-pages",
+        "Replace selected pages",
+        "استبدال الصفحات المحددة",
+        "",
+        true,
+    ),
+    (
         "insert-blank",
         "Insert a blank page",
         "إدراج صفحة فارغة",
@@ -4014,53 +4035,132 @@ fn bind_session(
             }
         });
     }
-    // Put files that were read in front of a page, or on the merge list.
-    let take_in: Rc<adding::TakeIn> = {
+    {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
-        Rc::new(move |w: &ViewerWindow, adding: &adding::Adding, read: adding::Read| {
-            if adding.to.get() != adding::Target::MergeList && !adding::make_way(w) {
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        let change = Rc::new(move |duplicate: bool| {
+            let Some(w) = weak.upgrade() else { return };
+            if installing.load(Ordering::SeqCst) || !writing::make_way(&w) {
                 return;
             }
             let mut s = state.borrow_mut();
-            let res = read.and_then(|items| match adding.to.get() {
-                adding::Target::Page(at) => {
-                    let at = at.min(s.edit.page_count());
-                    s.add_pages(at, adding.number, |s| s.insert_files(items, at))
-                        .map(Some)
-                }
-                adding::Target::MergeList => s.queue_files(items).map(|()| None),
-                adding::Target::Lost | adding::Target::Closed => Err(adding::pages_changed(w.get_rtl()).into()),
-            });
-            match res {
-                Ok(inserted) => {
-                    // Dropped files have nothing to do with what is typed in the fields.
-                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
-                    let name = typed.trim();
-                    if adding.range == pages
-                        && (name.is_empty() || adding.paths == [PathBuf::from(name)])
-                    {
-                        w.invoke_mark_insert_inline_applied(typed, pages);
-                    }
-                    w.set_error_text("".into());
-                    if let Some(n) = inserted {
-                        refresh(w, &mut s);
-                        let said = crate::plural::format_inserted_pages(n, w.get_rtl());
-                        w.set_status(said.into());
+            let pages = s.selected_organizer_pages();
+            if duplicate && pages.is_empty() {
+                w.set_error_text(
+                    if w.get_rtl() {
+                        "حدّد الصفحات أولًا."
                     } else {
+                        "Select pages first."
+                    }
+                    .into(),
+                );
+                return;
+            }
+            if duplicate && s.has_marks_to_black_out() {
+                w.set_error_text(
+                    if w.get_rtl() {
+                        "احجب المواضع المحددة أو أزل تحديدها أولًا."
+                    } else {
+                        "Apply or clear black-out marks first."
+                    }
+                    .into(),
+                );
+                return;
+            }
+            let result = s.keep_selected(|s| {
+                if duplicate {
+                    s.edit.duplicate_pages(&pages)
+                } else {
+                    s.edit.reverse_pages(&pages)
+                }
+            });
+            if let Err(err) = result {
+                w.set_error_text(err.to_string().into());
+            } else {
+                w.set_error_text("".into());
+                refresh(&w, &mut s);
+            }
+        });
+        let duplicate = Rc::clone(&change);
+        win.on_organize_duplicate(move || duplicate(true));
+        win.on_organize_reverse(move || change(false));
+    }
+    // Put files that were read in front of a page, in place of the selection, or on the merge list.
+    let take_in: Rc<adding::TakeIn> = {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        Rc::new(
+            move |w: &ViewerWindow, adding: &adding::Adding, read: adding::Read| {
+                if adding.to.get() != adding::Target::MergeList && !adding::make_way(w) {
+                    return;
+                }
+                let mut s = state.borrow_mut();
+                let destination = adding.to.get();
+                let res = read.and_then(|items| match destination {
+                    adding::Target::Replace => {
+                        if s.has_marks_to_black_out() {
+                            return Err(if w.get_rtl() {
+                                "احجب المواضع المحددة أو أزل تحديدها أولًا."
+                            } else {
+                                "Apply or clear black-out marks first."
+                            }
+                            .into());
+                        }
+                        s.replace_file(items, &adding.targets, w.get_rtl())
+                            .map(Some)
+                    }
+                    adding::Target::Page(at) => {
+                        let at = at.min(s.edit.page_count());
+                        s.add_pages(at, adding.number, |s| s.insert_files(items, at))
+                            .map(Some)
+                    }
+                    adding::Target::MergeList => s.queue_files(items).map(|()| None),
+                    adding::Target::Lost | adding::Target::Closed => {
+                        Err(adding::pages_changed(w.get_rtl()).into())
+                    }
+                });
+                match res {
+                    Ok(inserted) => {
+                        // Dropped files have nothing to do with what is typed in the fields.
+                        let (typed, pages) =
+                            (w.get_insert_source_path(), w.get_insert_page_range());
+                        let name = typed.trim();
+                        if adding.range == pages
+                            && (name.is_empty() || adding.paths == [PathBuf::from(name)])
+                        {
+                            w.invoke_mark_insert_inline_applied(typed, pages);
+                        }
+                        w.set_error_text("".into());
+                        if let Some(n) = inserted {
+                            refresh(w, &mut s);
+                            let said = if destination == adding::Target::Replace {
+                                if w.get_rtl() {
+                                    "استُبدلت الصفحات."
+                                } else {
+                                    "Pages replaced."
+                                }
+                                .to_string()
+                            } else {
+                                crate::plural::format_inserted_pages(n, w.get_rtl())
+                            };
+                            w.set_status(said.into());
+                        } else {
+                            sync_organizer_ui(w, &s);
+                        }
+                    }
+                    Err(err) => {
                         sync_organizer_ui(w, &s);
+                        w.set_error_text(err.into());
                     }
                 }
-                Err(err) => {
-                    sync_organizer_ui(w, &s);
-                    w.set_error_text(err.into());
-                }
-            }
-        })
+            },
+        )
     };
     state.borrow_mut().take_in = Some(Rc::downgrade(&take_in));
     waiting::bind(win);
-    // Read the chosen files for a place in front of a page, or for the merge list (-1).
+    // Nonnegative positions insert before a page. -1 queues files and -2 replaces pages.
     let add_files = {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
@@ -4071,7 +4171,7 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) || paths.is_empty() {
                 return;
             }
-            if at >= 0 && !adding::make_way(&w) {
+            if at != -1 && !adding::make_way(&w) {
                 return;
             }
             if let Err(err) = files::one_range(&paths, range, w.get_rtl()) {
@@ -4079,11 +4179,39 @@ fn bind_session(
                 w.set_error_text(err.into());
                 return;
             }
-            let to = usize::try_from(at).map_or(adding::Target::MergeList, adding::Target::Page);
+            let to = if at == -2 {
+                adding::Target::Replace
+            } else {
+                usize::try_from(at).map_or(adding::Target::MergeList, adding::Target::Page)
+            };
             let files = (paths, range.clone(), to);
             adding::start(&w, &state, &installing, take_in.as_ref(), files);
         })
     };
+    {
+        let state = Rc::clone(&state);
+        let add_files = Rc::clone(&add_files);
+        let weak = win.as_weak();
+        win.on_organize_replace(move |path, range| {
+            if state.borrow().selected_pages.is_empty() {
+                if let Some(w) = weak.upgrade() {
+                    w.set_error_text(
+                        if w.get_rtl() {
+                            "حدّد الصفحات أولًا."
+                        } else {
+                            "Select pages first."
+                        }
+                        .into(),
+                    );
+                }
+                return;
+            }
+            if !path.trim().is_empty() {
+                state.borrow_mut().chosen = vec![PathBuf::from(path.trim())];
+                add_files(&range, -2);
+            }
+        });
+    }
     {
         let state = Rc::clone(&state);
         let add_files = Rc::clone(&add_files);

@@ -39,6 +39,28 @@ fn pick_pages(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>, range: SharedString,
     let (Some(win), Some(document)) = (weak.upgrade(), tabs.path()) else {
         return;
     };
+    if at == -2 {
+        let title = if win.get_rtl() {
+            "اختيار ملف PDF للاستبدال"
+        } else {
+            "Choose replacement PDF"
+        };
+        let asking = asking::for_file(&win);
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(&win.window().window_handle())
+            .set_title(title)
+            .add_filter("PDF", &["pdf"])
+            .pick_file();
+        let tabs = Rc::clone(tabs);
+        let _ = slint::spawn_local(async move {
+            let file = dialog.await;
+            drop(asking);
+            if let Some(file) = file.filter(|_| tabs.path().is_some_and(|now| now == document)) {
+                tabs.replace_from_pdf(file.path().to_path_buf(), &range);
+            }
+        });
+        return;
+    }
     let (title, kind) = if win.get_rtl() {
         ("اختيار ملفات لإضافتها", "ملفات PDF وصور")
     } else {
