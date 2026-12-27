@@ -22,6 +22,7 @@ pub(crate) mod form_text;
 pub(crate) mod form_text;
 pub(crate) mod wrap;
 pub mod recognized;
+pub(crate) mod contents;
 
 use self::form_text::{can_write, TextFont};
 use crate::document::Document;

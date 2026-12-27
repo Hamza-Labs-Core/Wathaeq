@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MPL-2.0
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens, AppIcons, IconLabelButton, EditIcons } from "@maktab-kit/kit.slint";
+import { Across, TickLine } from "across.slint";
+import { TextEdit } from "text-box.slint";
+import { Secret } from "secret.slint";
+
+export global WorkflowTools {
+    in property <int> mode;
+    in property <int> generation;
+    in property <bool> busy;
+    in property <bool> editable;
+    in property <string> report;
+    in property <string> result;
+    in property <string> files;
+    in-out property <string> steps;
+    in-out property <string> secret;
+    in-out property <bool> headings;
+    in-out property <bool> contents;
+    in-out property <bool> reviewed;
+    in-out property <string> title;
+    in-out property <string> language;
+    in property <int> index;
+    in property <int> count;
+    in property <string> sample;
+    in property <bool> fixed-role;
+    in-out property <string> role;
+    in-out property <string> description;
+    callback show(int);
+    callback pick(int);
+    callback move-item(int);
+    callback run();
+}
+
+component Detail inherits Text {
+    color: Tokens.ink-body;
+    font-size: 13px;
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+component Entry inherits VerticalLayout {
+    in property <string> caption;
+    in-out property <string> value;
+    spacing: 3px;
+    Detail { text: root.caption; }
+    LineEdit {
+        enabled: !WorkflowTools.busy;
+        text <=> root.value;
+        accessible-label: root.caption;
+    }
+}
+
+component BatchSteps inherits VerticalLayout {
+    spacing: 8px;
+    Detail {
+        text: Tokens.rtl ? "اكتب خطوة في كل سطر. ضع الحماية أو التصدير أخيراً." : "Enter one step per line. Put protection or export last.";
+    }
+    Detail {
+        text: Tokens.rtl ? "علامة مسودة · رأس عنوان · تذييل نص · ترقيم · تدوير ٩٠ · تسطيح · ضغط · حماية · تصدير نص"
+            : "watermark Draft · header Title · footer Text · number · rotate 90 · flatten · optimize · protect · export text";
+    }
+    TextEdit {
+        height: 110px;
+        text <=> WorkflowTools.steps;
+        enabled: !WorkflowTools.busy;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        accessible-label: Tokens.rtl ? "خطوات المعالجة" : "Workflow steps";
+    }
+    Across {
+        spacing: 6px;
+        IconLabelButton {
+            icon: AppIcons.import;
+            label: Tokens.rtl ? "فتح الخطوات" : "Load steps";
+            enabled: !WorkflowTools.busy;
+            clicked => { WorkflowTools.pick(0); }
+        }
+        IconLabelButton {
+            icon: AppIcons.save;
+            label: Tokens.rtl ? "حفظ الخطوات باسم" : "Save steps as";
+            enabled: !WorkflowTools.busy;
+            clicked => { WorkflowTools.pick(1); }
+        }
+    }
+    Secret {
+        place: 82;
+        label: Tokens.rtl ? "كلمة مرور الفتح للحماية فقط" : "Opening password for protection only";
+        placeholder-text: self.label;
+        enabled: !WorkflowTools.busy;
+        text <=> WorkflowTools.secret;
+    }
+    Across {
+        spacing: 6px;
+        IconLabelButton {
+            icon: AppIcons.import;
+            label: Tokens.rtl ? "اختيار ملفات PDF" : "Choose PDFs";
+            enabled: !WorkflowTools.busy;
+            clicked => { WorkflowTools.pick(2); }
+        }
+        IconLabelButton {
+            icon: AppIcons.import;
+            label: Tokens.rtl ? "اختيار مجلد" : "Choose folder";
+            enabled: !WorkflowTools.busy;
+            clicked => { WorkflowTools.pick(3); }
+        }
+    }
+    Detail { text: WorkflowTools.files; }
+}
+
+component RepairFields inherits VerticalLayout {
+    spacing: 8px;
+    Entry { caption: Tokens.rtl ? "عنوان المستند" : "Document title"; value <=> WorkflowTools.title; }
+    Entry { caption: Tokens.rtl ? "رمز اللغة مثل ar أو en" : "Language tag such as en or ar"; value <=> WorkflowTools.language; }
+    if WorkflowTools.count > 0: VerticalLayout {
+        spacing: 6px;
+        Across {
+            spacing: 6px;
+            IconLabelButton {
+                icon: EditIcons.move-up;
+                label: Tokens.rtl ? "السابق" : "Previous";
+                enabled: !WorkflowTools.busy && WorkflowTools.index > 0;
+                clicked => { WorkflowTools.move-item(-1); }
+            }
+            IconLabelButton {
+                icon: EditIcons.move-down;
+                label: Tokens.rtl ? "التالي" : "Next";
+                enabled: !WorkflowTools.busy && WorkflowTools.index + 1 < WorkflowTools.count;
+                clicked => { WorkflowTools.move-item(1); }
+            }
+        }
+        Detail { text: WorkflowTools.sample; }
+        if !WorkflowTools.fixed-role: Entry {
+            caption: Tokens.rtl ? "الوسم P أو H1 إلى H6" : "Tag P or H1 to H6";
+            value <=> WorkflowTools.role;
+        }
+        Entry {
+            caption: WorkflowTools.role == "Field" ? (Tokens.rtl ? "تسمية الحقل" : "Field label")
+                : (Tokens.rtl ? "النص البديل، إلزامي للصور" : "Alternate text, required for pictures");
+            value <=> WorkflowTools.description;
+        }
+    }
+    TickLine {
+        text: Tokens.rtl ? "راجعت الوسوم وترتيب القراءة والأوصاف" : "I reviewed the tags, reading order and descriptions";
+        enabled: !WorkflowTools.busy;
+        checked <=> WorkflowTools.reviewed;
+    }
+}
+
+export component WorkflowSheet inherits Rectangle {
+    callback done();
+    function leave() {
+        if !WorkflowTools.busy { WorkflowTools.show(0); root.done(); }
+    }
+    private property <bool> batch: WorkflowTools.mode == 2;
+    private property <bool> repair: WorkflowTools.mode == 3;
+    private property <string> caption: root.batch ? (Tokens.rtl ? "معالجة ملفات متعددة" : "Batch actions")
+        : root.repair ? (Tokens.rtl ? "فحص إمكانية الوصول وإصلاحها" : "Check and repair accessibility")
+        : (Tokens.rtl ? "صفحة المحتويات والإشارات المرجعية" : "Contents page and bookmarks");
+    accessible-role: groupbox;
+    accessible-label: root.caption;
+    accessible-description: WorkflowTools.result;
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    clip: true;
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.leave(); return accept; }
+            if e.text == Key.PageDown || e.text == Key.PageUp {
+                area.content-y = clamp(area.content-y + (e.text == Key.PageUp ? area.height : -area.height) * 0.85,
+                    min(0px, area.height - area.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Across {
+                Text {
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    text: root.caption;
+                    font-size: 16px;
+                    color: Tokens.ink;
+                    font-weight: 600;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    vertical-alignment: center;
+                }
+                IconLabelButton {
+                    icon: AppIcons.close;
+                    label: Tokens.rtl ? "إغلاق" : "Close";
+                    init => { self.focus-button(); }
+                    clicked => { root.leave(); }
+                }
+            }
+            Detail {
+                text: Tokens.rtl ? "تُحفظ نسخ جديدة فقط. التغييرات تبطل التوقيعات الرقمية في النسخ." : "Only new copies are written. Changes invalidate digital signatures in copies.";
+            }
+            area := ScrollView {
+                vertical-stretch: 1;
+                min-height: 60px;
+                content-width: self.width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    padding-right: 12px;
+                    padding-left: 4px;
+                    spacing: 10px;
+                    if WorkflowTools.mode == 1: VerticalLayout {
+                        spacing: 8px;
+                        TickLine {
+                            text: Tokens.rtl ? "إضافة إشارات مرجعية من عناوين النص" : "Append bookmarks from text headings";
+                            checked <=> WorkflowTools.headings;
+                            enabled: !WorkflowTools.busy;
+                        }
+                        TickLine {
+                            text: Tokens.rtl ? "إدراج محتويات مرتبطة في البداية" : "Insert linked contents at the beginning";
+                            checked <=> WorkflowTools.contents;
+                            enabled: !WorkflowTools.busy;
+                        }
+                    }
+                    if root.batch: BatchSteps { }
+                    if root.repair && WorkflowTools.editable: RepairFields { }
+                    if WorkflowTools.report != "": Detail { text: WorkflowTools.report; }
+                    if WorkflowTools.result != "": Detail { text: WorkflowTools.result; }
+                }
+            }
+            if WorkflowTools.busy: Detail { text: Tokens.rtl ? "جارٍ العمل…" : "Working…"; }
+            if !root.repair || WorkflowTools.editable: Across {
+                alignment: end;
+                IconLabelButton {
+                    icon: AppIcons.save;
+                    primary: true;
+                    label: root.batch ? (Tokens.rtl ? "اختيار مجلد الإخراج والتشغيل" : "Choose output folder and run")
+                        : (Tokens.rtl ? "حفظ نسخة جديدة" : "Save new copy");
+                    enabled: !WorkflowTools.busy && (root.batch ? WorkflowTools.files != "" : root.repair ? WorkflowTools.reviewed : WorkflowTools.headings || WorkflowTools.contents);
+                    clicked => { WorkflowTools.run(); }
+                }
+            }
+        }
+    }
+}
