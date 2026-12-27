@@ -14,7 +14,7 @@ A picture can be a PNG, JPEG, WebP or TIFF file. If the handwriting font lacks a
 
 - Drag the signature to move it, and drag a corner to resize it.
 - With the keyboard, the arrow keys move the selected signature.
-- Click **Delete** to remove it. **Undo** and **Redo** work as usual.
+- Click <kbd>Delete</kbd> to remove it. **Undo** and **Redo** work as usual.
 
 ## Keep it for next time
 
