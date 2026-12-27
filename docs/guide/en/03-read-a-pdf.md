@@ -2,6 +2,17 @@
 
 Read in **Reader mode**.
 
+## Present in full screen
+
+In Reader mode, press <kbd>F5</kbd> or <kbd>Ctrl+L</kbd>, or choose **Full screen presentation** in the command field. The current page fills the available space without toolbars or sidebars. A screen reader announces the page number and total as you move.
+
+- Click, or press <kbd>Space</kbd>, <kbd>Page Down</kbd> or <kbd>↓</kbd> for the next page.
+- Right-click, or press <kbd>Shift+Space</kbd>, <kbd>Page Up</kbd> or <kbd>↑</kbd> for the previous page.
+- In a right-to-left book, <kbd>←</kbd> goes forward and <kbd>→</kbd> goes back. In a left-to-right book the arrows work the other way round. The book sets the direction even when the menus are in another language.
+- Press <kbd>Home</kbd> or <kbd>End</kbd> for the first or last page.
+- Press <kbd>B</kbd> or <kbd>.</kbd> to black out the screen. Press again to show the page.
+- Press <kbd>Esc</kbd> at any time to return to the reader with your previous layout and zoom.
+
 ## Move from page to page
 
 - Scroll with the mouse wheel.

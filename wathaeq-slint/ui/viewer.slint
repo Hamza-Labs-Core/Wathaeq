@@ -572,7 +572,7 @@ export component WathaeqViewer inherits Rectangle {
         PageLayout.changed-layout();
     }
 
-    function report() {
+    public function report() {
         root.scrolled(root.view-top, root.view-height, root.scale, root.gap / 1px);
     }
     changed view-top => { root.report(); }

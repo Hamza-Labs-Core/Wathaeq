@@ -326,3 +326,103 @@ fn a_long_line_at_the_bottom_is_shown_whole() {
         }
     });
 }
+
+#[test]
+fn presentation_fits_one_page_and_escape_restores_the_reader() {
+    on_ui_thread(|| {
+        let ui = open(5, "");
+        ctrl(&ui, "2");
+        let window = ui.window();
+        let zoom = ui.get_zoom();
+        key(window, Key::F5);
+        settle(window);
+        assert!(ui.get_presenting() && window.is_fullscreen());
+        assert!(sheet(&ui, 2).is_none());
+        let (_, bounds) = lowest(&ui, |s| s == "Page 1 of 5");
+        assert!(bounds.origin.x > 0. && bounds.origin.y.abs() < 1.);
+        assert!((bounds.height() - 900.).abs() < 1.);
+        common::tap(window, (32., 48.));
+        assert_eq!(ui.get_current_page(), 2);
+        key(window, " ");
+        assert_eq!(ui.get_current_page(), 3);
+        use slint::platform::WindowEvent;
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Shift.into(),
+        });
+        key(window, " ");
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Shift.into(),
+        });
+        assert_eq!(ui.get_current_page(), 2);
+        for (button, page) in [
+            (Key::PageDown, 3),
+            (Key::PageUp, 2),
+            (Key::UpArrow, 1),
+            (Key::Home, 1),
+            (Key::DownArrow, 2),
+            (Key::End, 5),
+            (Key::PageDown, 5),
+            (Key::Home, 1),
+            (Key::PageUp, 1),
+        ] {
+            key(window, button);
+            assert_eq!(ui.get_current_page(), page);
+        }
+        key(window, "b");
+        settle(window);
+        assert!(common::find(window, "Page 1 of 5").is_none());
+        key(window, Key::Escape);
+        settle(window);
+        assert!(!ui.get_presenting() && !window.is_fullscreen());
+        assert!(ui.get_viewer_has_focus());
+        assert!(ui.global::<PageLayout>().get_two());
+        assert_eq!(ui.get_zoom(), zoom);
+        assert!(sheet(&ui, 2).is_some());
+        key(window, Key::PageDown);
+        settle(window);
+        assert_eq!(ui.get_current_page(), 3);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn horizontal_arrows_follow_the_book_and_live_page_names_follow_the_interface() {
+    on_ui_thread(|| {
+        for (arabic, prefs, from_right) in [
+            (false, "", false),
+            (true, "", true),
+            (false, FROM_RIGHT, true),
+            (true, "/ViewerPreferences << /Direction /L2R >>", false),
+        ] {
+            let rtl = !from_right;
+            let (ui, _) = common::window(sample_book::bytes(arabic, 3, prefs), "Book.pdf", rtl);
+            ui.set_dark(rtl);
+            ui.invoke_focus_viewer();
+            settle(ui.window());
+            ctrl(&ui, "l");
+            assert!(ui.get_presenting());
+            let (next, previous) = if from_right {
+                (Key::LeftArrow, Key::RightArrow)
+            } else {
+                (Key::RightArrow, Key::LeftArrow)
+            };
+            for (button, expected) in [(next, 2), (previous, 1)] {
+                key(ui.window(), button);
+                settle(ui.window());
+                assert_eq!(ui.get_current_page(), expected);
+                let name = if rtl {
+                    format!("الصفحة {expected} من 3")
+                } else {
+                    format!("Page {expected} of 3")
+                };
+                let (image, _) = lowest(&ui, |label| label == name);
+                assert!(image
+                    .accessible_string_property(AccessibleStringProperty::LiveRegion)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("polite")));
+            }
+            key(ui.window(), Key::Escape);
+            assert!(!ui.get_presenting());
+            let _ = ui.hide();
+        }
+    });
+}
