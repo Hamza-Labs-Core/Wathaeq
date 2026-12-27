@@ -2,7 +2,7 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { ListView, Palette, ScrollView } from "std-widgets.slint";
+import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Secret } from "secret.slint";
 import { Slide } from "slide.slint";
 import { KeptEdit, Typing } from "typing.slint";
@@ -70,6 +70,7 @@ export struct OrganizerCard {
 // chip's tooltip and accessible name.
 component ToolBtn inherits Rectangle {
     in property <string> label;
+    in property <bool> checkable: true;
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <color> accent: Accents.wathaeq;
@@ -140,7 +141,7 @@ component ToolBtn inherits Rectangle {
 
     accessible-role: button;
     accessible-label: root.tip != "" ? root.tip : root.label;
-    accessible-checkable: true;
+    accessible-checkable: root.checkable;
     accessible-checked: root.active;
     accessible-action-default => {
         if root.enabled { root.clicked(); }
@@ -229,6 +230,32 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <bool> allow-decrypt-save: false;
     // The word before anything is typed, in the language of the window.
     private property <string> first-watermark: root.rtl ? "سري" : "CONFIDENTIAL";
+    // 0 text, 1 picture or PDF, 2 solid background.
+    in-out property <int> mark-kind: 0;
+    in-out property <float> mark-size: 1;
+    in-out property <float> mark-x: 0;
+    in-out property <float> mark-y: 0;
+    in-out property <string> mark-color: "#CDE9FF";
+    in-out property <string> mark-page: "1";
+    in-out property <string> mark-source: "";
+    in-out property <bool> mark-pdf: false;
+    in-out property <image> mark-preview;
+    in-out property <bool> mark-ready: false;
+    callback pick-mark();
+    callback mark-chosen(string);
+    callback try-mark(bool);
+    changed mark-kind => { root.mark-ready = false; }
+    changed mark-size => { root.mark-ready = false; }
+    changed mark-x => { root.mark-ready = false; }
+    changed mark-y => { root.mark-ready = false; }
+    changed mark-color => { root.mark-ready = false; }
+    changed mark-page => { root.mark-ready = false; }
+    changed mark-source => { root.mark-ready = false; }
+    changed watermark-angle => { root.mark-ready = false; }
+    changed watermark-opacity => { root.mark-ready = false; }
+    changed watermark-behind => { root.mark-ready = false; }
+    changed watermark-tile => { root.mark-ready = false; }
+    changed preview-page-index => { root.mark-ready = false; }
     in-out property <string> watermark-text: root.first-watermark;
     in-out property <float> watermark-opacity: 0.25;
     in-out property <int> watermark-angle: 45;
@@ -3074,6 +3101,7 @@ export component WathaeqViewer inherits Rectangle {
                             color: root.ink-secondary;
                         }
                         wm-input := KeptEdit {
+                            visible: root.mark-kind == 0;
                             place: 6;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
@@ -3081,6 +3109,95 @@ export component WathaeqViewer inherits Rectangle {
                             text <=> root.watermark-text;
                             placeholder-text: root.rtl ? "نص العلامة المائية" : "Watermark text";
                             accessible-label: root.rtl ? "نص العلامة المائية" : "Watermark text";
+                        }
+                        Across {
+                            alignment: start;
+                            spacing: 4px;
+                            ToolBtn {
+                                label: root.rtl ? "نص" : "Text";
+                                active: root.mark-kind == 0;
+                                enabled: !root.update-installing;
+                                clicked => { root.mark-kind = 0; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "صورة" : "Picture";
+                                active: root.mark-kind == 1;
+                                enabled: !root.update-installing;
+                                clicked => { root.pick-mark(); }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "خلفية" : "Background";
+                                active: root.mark-kind == 2;
+                                enabled: !root.update-installing;
+                                clicked => { root.mark-kind = 2; }
+                            }
+                        }
+                        if root.mark-kind == 2: Text {
+                            text: root.rtl ? "لون الخلفية #RRGGBB" : "Background color #RRGGBB";
+                            color: root.ink-secondary;
+                            horizontal-alignment: root.rtl ? right : left;
+                        }
+                        if root.mark-kind == 2: LineEdit {
+                            text <=> root.mark-color;
+                            enabled: !root.update-installing;
+                            accessible-label: root.rtl ? "لون الخلفية #RRGGBB" : "Background color #RRGGBB";
+                            placeholder-text: "#RRGGBB";
+                        }
+                        if root.mark-kind == 1: VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: root.mark-source;
+                                overflow: elide;
+                                color: root.ink-primary;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            if root.mark-pdf: Across {
+                                Text { text: root.rtl ? "صفحة المصدر" : "Source page"; color: root.ink-secondary; }
+                                LineEdit {
+                                    text <=> root.mark-page;
+                                    accessible-label: root.rtl ? "صفحة المصدر" : "Source page";
+                                    enabled: !root.update-installing;
+                                }
+                            }
+                            Text {
+                                text: (root.rtl ? "الحجم" : "Size") + "  " + Math.round(root.mark-size * 100) + "%";
+                                color: root.ink-secondary;
+                                font-size: 11px;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Slide {
+                                label: root.rtl ? "الحجم" : "Size";
+                                value <=> root.mark-size;
+                                minimum: 0.05;
+                                maximum: 2;
+                                enabled: !root.update-installing;
+                            }
+                            Text {
+                                text: (root.rtl ? "من الوسط (+ يمين)" : "From center (+ right)") + "  " + Math.round(root.mark-x * 100) + "%";
+                                color: root.ink-secondary;
+                                font-size: 11px;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Slide {
+                                label: root.rtl ? "من الوسط (+ يمين)" : "From center (+ right)";
+                                value <=> root.mark-x;
+                                minimum: -0.5;
+                                maximum: 0.5;
+                                enabled: !root.update-installing && !root.watermark-tile;
+                            }
+                            Text {
+                                text: (root.rtl ? "من الوسط (+ أسفل)" : "From center (+ down)") + "  " + Math.round(root.mark-y * 100) + "%";
+                                color: root.ink-secondary;
+                                font-size: 11px;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
+                            Slide {
+                                label: root.rtl ? "من الوسط (+ أسفل)" : "From center (+ down)";
+                                value <=> root.mark-y;
+                                minimum: -0.5;
+                                maximum: 0.5;
+                                enabled: !root.update-installing && !root.watermark-tile;
+                            }
                         }
                         Across {
                             alignment: space-between;
@@ -3103,7 +3220,7 @@ export component WathaeqViewer inherits Rectangle {
                             enabled: !root.update-installing;
                             value <=> root.watermark-opacity;
                         }
-                        Across {
+                        if root.mark-kind != 2: Across {
                             alignment: start;
                             spacing: 4px;
                             ToolBtn {
@@ -3142,10 +3259,32 @@ export component WathaeqViewer inherits Rectangle {
                                 checked <=> root.watermark-tile;
                             }
                         }
+                        if root.mark-kind != 0: Across {
+                            alignment: start;
+                            ToolBtn {
+                                label: root.rtl ? "معاينة" : "Preview";
+                                checkable: false;
+                                enabled: !root.update-installing;
+                                clicked => { root.try-mark(false); }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "تطبيق" : "Apply";
+                                checkable: false;
+                                enabled: !root.update-installing;
+                                clicked => { root.try-mark(true); }
+                            }
+                        }
+                        if root.mark-ready && root.mark-kind != 0: Image {
+                            height: 160px;
+                            source: root.mark-preview;
+                            image-fit: contain;
+                            accessible-role: image;
+                            accessible-label: (root.rtl ? "معاينة الصفحة " : "Preview of page ") + (root.preview-page-index + 1);
+                        }
                         Across {
                             alignment: start;
                             spacing: 6px;
-                            IconLabelButton {
+                            if root.mark-kind == 0: IconLabelButton {
                                 icon: InsertIcons.stamp;
                                 enabled: !root.update-installing;
                                 label: root.rtl ? "تطبيق العلامة" : "Apply Watermark";

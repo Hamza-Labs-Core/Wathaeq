@@ -1229,6 +1229,61 @@ mod export_tests {
     }
 
     #[test]
+    fn picture_alpha_position_and_background_survive_recovery_and_both_saves() {
+        use wathaeq_core::{
+            EditSession, OverlayLayer, OverlayPlacement, SaveMode, WatermarkConfig,
+            WatermarkContent,
+        };
+        let limits = Limits::standalone();
+        let mut edit = EditSession::open(make_translucent_red_pdf(), limits).unwrap();
+        edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+            content: WatermarkContent::Background {
+                color: [0., 0., 1.],
+            },
+            placement: OverlayPlacement::Behind,
+            opacity: 1.,
+            ..Default::default()
+        }))
+        .unwrap();
+        let bytes = encode_png(2, 1, &[0, 255, 0, 0, 0, 255, 0, 255]).unwrap();
+        edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+            content: WatermarkContent::Image { bytes },
+            offset_x: -0.25,
+            offset_y: -0.25,
+            angle_deg: 0.,
+            opacity: 0.5,
+            ..Default::default()
+        }))
+        .unwrap();
+        let copy = edit.recovery_bytes(None).unwrap();
+        assert!(edit.undo());
+        assert_eq!(edit.overlays().len(), 1);
+        let restored = EditSession::from_recovery(&copy, None, limits).unwrap();
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let bytes = restored.save_bytes(mode).unwrap();
+            assert!(bytes.windows(6).any(|w| w == b"/SMask"));
+            let doc = Document::open(bytes, limits).unwrap();
+            let img = render_checked(
+                &doc,
+                0,
+                1.,
+                RenderOptions::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let pixel = |x: usize, y: usize| &img.rgba[(72 * y + x) * 4..][..3];
+            let paper = pixel(60, 60);
+            assert!(
+                paper[0] > 100 && paper[2] > 100 && paper[1] < 10,
+                "{paper:?}"
+            );
+            assert_eq!(pixel(4, 18), paper);
+            assert!((110..145).contains(&pixel(31, 18)[1]));
+            assert_eq!(pixel(31, 32), paper);
+        }
+    }
+
+    #[test]
     fn export_600_dpi_is_not_clamped_to_576_and_transparent_webp_is_unpremultiplied() {
         let raw = make_translucent_red_pdf();
         let doc = Document::open(raw, Limits::standalone()).unwrap();
