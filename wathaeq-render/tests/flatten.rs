@@ -53,8 +53,16 @@ fn comments_and_signature_match_pixel_for_pixel() {
         image.rgba
     };
     let old = draw(before);
-    assert!(old.chunks_exact(4).any(|p| p[0] > 200 && p[2] < 50));
-    assert!(old.chunks_exact(4).any(|p| p[0] < 50 && p[2] > 100));
+    assert!(old
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] > 200 && p[2] < 50));
+    assert!(old
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] < 50 && p[2] > 100));
     assert!(old == draw(after));
 }
 
