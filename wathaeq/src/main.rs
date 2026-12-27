@@ -30,6 +30,7 @@
 
 mod asking;
 mod attached;
+mod batch;
 mod comment_files;
 mod edited_copy;
 mod handoff;
@@ -79,6 +80,7 @@ use wathaeq_slint::{
 const APP: &str = "Wathaeq · وثائق";
 
 const USAGE: &str = "Usage:
+  wathaeq batch (--steps <steps> | --workflow <file>) [--save <new file>] [-o <folder> <files or folders>...] [--lang=ar]
   wathaeq verify-cert input.pdf [--ca roots.pem] [--lang=ar]
   wathaeq sign-cert input.pdf --cert chain.pem --key private.pem --output new.pdf [--reason text] [--location text] [--visible]
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
@@ -2156,6 +2158,15 @@ fn export_sink(
 fn run() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first() {
+        if first == "batch" {
+            return match batch::run(&raw_args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(reason) => {
+                    eprintln!("{reason}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if matches!(first.as_str(), "sign-cert" | "verify-cert") {
             let signing = first == "sign-cert";
             let ar = raw_args
