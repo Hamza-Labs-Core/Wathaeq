@@ -306,6 +306,9 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_note(note(form, notice, rtl).into());
     ui.set_available(available);
     if !available {
+        for model in session.forms.boxes.borrow().values() {
+            super::markup::sync_rows(model, Vec::new());
+        }
         session.forms.focused = None;
         ui.set_focused(-1);
         ui.set_menu(false);
@@ -704,6 +707,70 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     let ui = win.global::<Forms>();
     ui.set_options(Rc::new(VecModel::<FormOption>::default()).into());
     ui.on_month_of(month);
+    let f = Rc::clone(&filler);
+    ui.on_design(move |kind, name, options, position| {
+        use wathaeq_core::FieldTool;
+        let Some(win) = f.window() else { return };
+        let tool = match kind {
+            0 => FieldTool::Text,
+            1 => FieldTool::Tick,
+            2 => FieldTool::Choice(
+                options
+                    .split([',', '،'])
+                    .map(|s| s.trim().to_string())
+                    .collect(),
+            ),
+            3 => FieldTool::Date,
+            4 => FieldTool::Signature,
+            5 => FieldTool::Move,
+            6 => FieldTool::Remove,
+            _ => return,
+        };
+        let digits: String = position
+            .chars()
+            .map(|c| match c {
+                '٠'..='٩' => char::from(b'0' + (c as u32 - 0x660) as u8),
+                '۰'..='۹' => char::from(b'0' + (c as u32 - 0x6f0) as u8),
+                '٫' => '.',
+                _ => c,
+            })
+            .collect();
+        let mut numbers = digits
+            .split_whitespace()
+            .map(|n| n.parse::<f32>().unwrap_or(f32::NAN));
+        let mut next = || numbers.next().unwrap_or(f32::NAN);
+        let rect = Rect {
+            x: next(),
+            y: next(),
+            w: next(),
+            h: next(),
+        };
+        if kind != 6
+            && (numbers.next().is_some()
+                || ![rect.x, rect.y, rect.w, rect.h]
+                    .iter()
+                    .all(|n| n.is_finite()))
+        {
+            win.set_error_text(
+                if win.get_rtl() {
+                    "أدخل المسافة من اليسار ومن الأعلى ثم العرض والارتفاع بالنقاط."
+                } else {
+                    "Enter left, top, width and height in points, separated by spaces."
+                }
+                .into(),
+            );
+            return;
+        }
+        if f.commit() {
+            f.focus(None);
+            f.desk.request(Action::Design(
+                (win.get_current_page() - 1).max(0) as usize,
+                name.to_string(),
+                tool,
+                rect,
+            ));
+        }
+    });
     let boxes = Rc::clone(&desk.parts.state.borrow().forms.boxes);
     ui.on_boxes(move |page, _| {
         let page = page.max(0) as usize;

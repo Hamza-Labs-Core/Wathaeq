@@ -19,7 +19,7 @@ import {
     PageView, RecentFiles, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
-import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
+import { FormDesigner, FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
@@ -1305,7 +1305,7 @@ export component WathaeqViewer inherits Rectangle {
                 root.open-palette();
                 return accept;
             }
-            if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
+            if e.modifiers.control && !e.modifiers.shift && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
                 return accept;
             }
@@ -1314,6 +1314,11 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && e.modifiers.shift {
+                if Markup.available && root.pages > 0 && !root.organize-mode && !root.update-installing
+                    && (e.text == "f" || e.text == "F" || e.text == "ب" || e.text == "لإ") {
+                    Forms.designing = !Forms.designing;
+                    return accept;
+                }
                 if e.text == "h" || e.text == "H" || e.text == "ا" || e.text == "أ" {
                     root.mark(1);
                     return accept;
@@ -1536,6 +1541,13 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "حفظ باسم" : "Save As";
                         enabled: !root.update-installing && root.pages > 0;
                         clicked => { root.save-as(); }
+                    }
+                    if Markup.available && root.pages > 0 && !root.organize-mode: IconButton {
+                        icon: EditIcons.edit;
+                        text: root.rtl ? "تحرير النموذج" : "Edit form";
+                        enabled: !root.update-installing;
+                        checkable: true;
+                        checked <=> Forms.designing;
                     }
                     if Comparing.available && root.width >= 1040px: IconButton {
                         icon: CompareIcons.compare;
@@ -2095,6 +2107,10 @@ export component WathaeqViewer inherits Rectangle {
             background: root.border-hairline;
         }
 
+        if Forms.designing && Markup.available && !root.organize-mode && root.pages > 0: FormDesigner {
+            enabled: !root.update-installing;
+            closed => { keys.focus(); }
+        }
         if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {
             rtl: root.rtl;
             enabled: !root.update-installing;

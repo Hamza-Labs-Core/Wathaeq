@@ -403,3 +403,146 @@ fn text_longer_than_the_field_is_never_cut_in_silence() {
     assert!(fill(&mut edit, "code", text("12345")).is_err());
     assert_eq!(field(&edit.form().fields, "code").text, "");
 }
+
+#[test]
+fn author_fill_move_remove_and_recover() {
+    use wathaeq_core::{FieldTool::*, Rect};
+    let mut e = open(&pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] >>".into(),
+    ]));
+    let at = |x, y| Rect {
+        x,
+        y,
+        w: 100.,
+        h: 20.,
+    };
+    for (name, tool, x, y) in [
+        ("left", Text, 10., 10.),
+        ("right", Tick, 200., 10.),
+        ("day", Date, 10., 50.),
+        ("city", Choice(vec!["A".into(), "B".into()]), 10., 90.),
+        ("sign", Signature, 10., 130.),
+    ] {
+        e.design_field(0, name, tool, at(x, y), true).unwrap();
+    }
+    let f = e.form();
+    assert_eq!(f.fields[f.order[0].0].label, "right");
+    assert_eq!(f.scripted, 0);
+    assert!(fill(&mut e, "day", text("bad")).is_err());
+    assert!(fill(&mut e, "day", text("2027-03-25")).unwrap());
+    assert!(fill(&mut e, "city", text("B")).unwrap());
+    assert!(fill(&mut e, "right", FieldValue::On(Some(0))).unwrap());
+    e.design_field(0, "left", Move, at(30., 180.), true)
+        .unwrap();
+    let copy = e.recovery_bytes(None).unwrap();
+    let mut e = EditSession::from_recovery(&copy, None, Limits::standalone()).unwrap();
+    for mode in [SaveMode::Compact, SaveMode::Incremental] {
+        let bytes = e.save_bytes(mode).unwrap();
+        assert!(!contains(&bytes, "JavaScript"));
+        let mut saved = open(&bytes);
+        let f = saved.form();
+        assert_eq!(field(&f.fields, "right").on, Some(0));
+        assert_eq!(field(&f.fields, "city").text, "B");
+        assert_eq!(field(&f.fields, "day").text, "2027-03-25");
+        assert_eq!(f.fields[f.order.last().unwrap().0].label, "left");
+        saved
+            .design_field(0, "sign", Remove, at(0., 0.), true)
+            .unwrap();
+    }
+    e.design_field(0, "day", Remove, at(0., 0.), true).unwrap();
+    assert_eq!(e.form().fields.len(), 3);
+    e.undo();
+    assert_eq!(e.form().fields.len(), 4);
+}
+
+#[test]
+fn author_rejects_ambiguous_or_invalid_fields_without_changing_document() {
+    use wathaeq_core::{FieldTool::*, Rect};
+    let mut e = open(&form(
+        "",
+        "",
+        1,
+        &["<< /Subtype /Widget /FT /Tx /T (old) /Rect [0 0 50 20] >>"],
+    ));
+    let r = Rect {
+        x: 10.,
+        y: 10.,
+        w: 80.,
+        h: 22.,
+    };
+    let before = e.revision();
+    for (name, tool) in [
+        ("old", Text),
+        ("", Tick),
+        ("a.b", Date),
+        ("list", Choice(vec![])),
+        ("gone", Move),
+    ] {
+        assert!(e.design_field(0, name, tool, r, false).is_err());
+    }
+    assert!(e
+        .design_field(0, "outside", Text, Rect { x: f32::NAN, ..r }, false)
+        .is_err());
+    assert_eq!(before, e.revision());
+    e.design_field(0, "الاسم", Text, r, false).unwrap();
+    let f = open(&e.save_bytes(SaveMode::Compact).unwrap()).form();
+    assert_eq!(field(&f.fields, "الاسم").kind, FieldKind::Text);
+    assert_eq!(field(&f.fields, "old").kind, FieldKind::Text);
+}
+
+#[test]
+fn author_preserves_other_annotations_and_orders_widgets_for_browser_readers() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wathaeq_core::{Document, FieldTool, Rect};
+    for rtl in [false, true] {
+        let mut e = open(&pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [4 0 R] >>".into(),
+            "<< /Subtype /Text /Contents (Keep) /Rect [0 0 15 15] >>".into(),
+        ]));
+        for (name, x) in [("right", 210.), ("left", 10.)] {
+            e.design_field(
+                0,
+                name,
+                FieldTool::Text,
+                Rect {
+                    x,
+                    y: 35.,
+                    w: 85.,
+                    h: 22.,
+                },
+                rtl,
+            )
+            .unwrap();
+        }
+        let doc = Document::open(
+            e.save_bytes(SaveMode::Incremental).unwrap(),
+            Limits::standalone(),
+        )
+        .unwrap();
+        let raw = doc.raw_pdf().pages()[0].raw();
+        let annots = raw.get::<Array<'_>>(b"Annots").unwrap();
+        let mut a = annots.filter_iter::<Dict<'_>>();
+        assert_eq!(
+            a.next()
+                .unwrap()
+                .get::<PdfString<'_>>(b"Contents")
+                .unwrap()
+                .as_bytes(),
+            b"Keep"
+        );
+        let expected = if rtl { "right" } else { "left" };
+        assert_eq!(
+            a.next()
+                .unwrap()
+                .get::<PdfString<'_>>(b"T")
+                .unwrap()
+                .as_bytes(),
+            expected.as_bytes()
+        );
+        assert_eq!(a.count(), 1);
+    }
+}

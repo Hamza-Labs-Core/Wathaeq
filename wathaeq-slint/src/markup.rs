@@ -255,7 +255,7 @@ impl Session {
             }
         }
         self.mix_form_looks(&mut looks);
-        let untouched = self.edit.pages_untouched();
+        let untouched = self.edit.pages_untouched() && !self.edit.has_form_layout_changes();
         let kept = untouched && self.markup.untouched && self.markup.looks.len() == pages;
         if kept {
             for (page, _) in looks
@@ -686,6 +686,7 @@ pub(crate) enum Action {
     State(MarkId, ReviewState),
     Fill(FieldId, FieldValue),
     ClearForm,
+    Design(usize, String, wathaeq_core::FieldTool, wathaeq_core::Rect),
     /// A signature, on this page, around this height of the turned view.
     Sign(Arc<SignPicture>, usize, f32),
     Move(MarkId, Rect),
@@ -1073,6 +1074,10 @@ impl Desk {
         let mut placed = false;
         let mut replies = 0;
         let result = match &action {
+            Action::Design(page, name, tool, rect) => s
+                .edit
+                .design_field(*page, name, tool.clone(), *rect, rtl)
+                .map(|()| true),
             Action::Selection(tool) => tool_kind(*tool).map_or(Ok(false), |kind| {
                 s.mark_selection(kind, ink(*tool), &author)
                     .map(|m| m.is_some())
@@ -1125,6 +1130,16 @@ impl Desk {
                         super::sign::store(win, art);
                     }
                 }
+                if matches!(action, Action::Design(..)) {
+                    win.set_status(
+                        if rtl {
+                            "تم تحديث النموذج."
+                        } else {
+                            "Form updated."
+                        }
+                        .into(),
+                    );
+                }
                 if replies > 0 {
                     win.set_status(replies_gone(replies, rtl).into());
                 }
@@ -1148,6 +1163,7 @@ impl Desk {
             Err(err) => {
                 drop(s);
                 let text = match action {
+                    Action::Design(..) => if rtl {"تعذّر تعديل الحقل. تحقّق من الاسم والخيارات والموضع وصلاحية تعديل الملف."} else {"Cannot edit this field. Check its name, choices, position and document permissions."}.to_string(),
                     Action::Sign(..) | Action::Move(..) => super::sign::failure(&err, rtl),
                     Action::Type(..) | Action::Retype(..)
                         if !matches!(err, Error::EncryptionUnsupported(_)) =>

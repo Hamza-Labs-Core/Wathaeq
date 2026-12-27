@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Reading and filling in AcroForm fields.
+//! Reading, creating and filling in AcroForm fields.
 //!
 //! Values live in the undoable patch of an [`EditSession`] and are written with a drawn
 //! appearance, so every reader shows them. Scripts in the file never run. The few standard
 //! format calls most forms use are read as plain settings instead.
 
+pub(crate) mod design;
 use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
@@ -17,6 +18,7 @@ use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
     convert_dict_preserving_refs, convert_maybe_ref_preserving, PdfBuilder, PdfVal,
 };
+pub use design::FieldTool;
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Stream as HStream, String as HString,
@@ -522,6 +524,9 @@ fn known_format(js: &str) -> Option<FieldFormat> {
 /// Format settings, and whether the field depends on a script beyond them.
 fn read_format(reader: &Reader, chain: &[HDict<'_>]) -> (FieldFormat, bool) {
     let Some(aa) = chain.iter().find_map(|d| d.get::<HDict<'_>>(b"AA")) else {
+        if chain.iter().any(|d| d.get::<bool>(b"WathaeqISODate") == Some(true)) {
+            return (FieldFormat::Date("yyyy-mm-dd".into()), false);
+        }
         return (FieldFormat::Plain, false);
     };
     let mut format = FieldFormat::Plain;
@@ -1817,22 +1822,27 @@ fn list_appearance(
 /// Values entered into the fields of each source document, and the font to draw them with.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Entries {
+    /// Incremental revisions relative to the unchanged source. Snapshots share the bytes.
+    pub(crate) designs: BTreeMap<usize, Arc<[u8]>>,
     values: BTreeMap<(usize, usize), FieldValue>,
     font: Option<Arc<[u8]>>,
 }
 
 impl Entries {
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.designs.is_empty()
     }
 
     pub(crate) fn sources(&self) -> impl Iterator<Item = usize> + '_ {
-        self.values.keys().map(|k| k.0)
+        self.values
+            .keys()
+            .map(|k| k.0)
+            .chain(self.designs.keys().copied())
     }
 }
 
 packed!(enum FieldValue { 0: Text { 0: text }, 1: On { 0: widget }, 2: Items { 0: options } });
-packed!(struct Entries { values, font });
+packed!(struct Entries { values, font, designs since 4 });
 
 /// Write the entered values of `source` into the objects of one revision.
 pub(crate) fn write_entries(
@@ -2074,7 +2084,10 @@ impl EditSession {
     pub fn form(&self) -> Form {
         let mut out = Form::default();
         for source in self.active_source_indices() {
-            let doc = &self.sources[source];
+            let Ok(document) = self.form_source(source) else {
+                continue;
+            };
+            let doc = document.as_ref();
             let raw = read_form(doc);
             if let Some(acro) = acro_form(doc).filter(|a| a.contains_key(b"XFA")) {
                 let xref = doc.raw_pdf().xref();
@@ -2237,7 +2250,7 @@ impl EditSession {
         font: &[u8],
     ) -> Result<std::result::Result<Option<FieldValue>, FieldProblem>> {
         let gone = || Error::InvalidPdf("that field no longer exists".into());
-        let form = read_form(self.sources.get(id.source).ok_or_else(gone)?);
+        let form = read_form(self.form_source(id.source)?.as_ref());
         let field = form.get(id.field).ok_or_else(gone)?;
         if field.read_only {
             return Ok(Err(FieldProblem::ReadOnly));
@@ -2306,7 +2319,10 @@ impl EditSession {
     pub fn clear_form(&mut self, font: &Arc<[u8]>) -> Result<bool> {
         let mut changes = Vec::new();
         for source in self.active_source_indices() {
-            for (index, f) in read_form(&self.sources[source]).into_iter().enumerate() {
+            for (index, f) in read_form(self.form_source(source)?.as_ref())
+                .into_iter()
+                .enumerate()
+            {
                 let key = (source, index);
                 let now = self
                     .current
