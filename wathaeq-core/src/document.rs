@@ -367,6 +367,18 @@ impl Document {
         }
     }
 
+    pub(crate) fn authorized_copy(&self, password: &str) -> Option<Self> {
+        if password.is_empty() {
+            return None;
+        }
+        // Use the same security handler and owner-entry check as initial open.
+        // Successful decryption alone also accepts the opening password.
+        let bytes = self.pdf.data().as_ref().to_vec();
+        Self::open_with_password(bytes, password, self.limits)
+            .ok()
+            .filter(|doc| doc.security.encryption.opened_by_owner)
+    }
+
     /// What `look` found out about the page. It is asked only once.
     pub(crate) fn can_look(&self, page: usize, look: impl FnOnce() -> bool) -> bool {
         self.looks

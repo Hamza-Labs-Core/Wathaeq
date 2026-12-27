@@ -11,6 +11,8 @@ use std::time::Duration;
 struct Jobs {
     /// How many were started. The last one has this number.
     started: u64,
+    counts: BTreeMap<u64, (usize, Option<usize>)>,
+    failures: u64,
     /// What stops each of those that run.
     running: BTreeMap<u64, Arc<AtomicBool>>,
 }
@@ -25,6 +27,17 @@ pub(crate) struct Exports {
 impl Exports {
     fn jobs(&self) -> MutexGuard<'_, Jobs> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn failures(&self) -> u64 {
+        self.jobs().failures
+    }
+    pub(crate) fn progress(&self) -> Option<(usize, Option<usize>)> {
+        self.jobs()
+            .counts
+            .values()
+            .copied()
+            .reduce(|(a, b), (c, d)| (a + c, b.zip(d).map(|(x, y)| x + y)))
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -63,6 +76,17 @@ pub(crate) struct ExportFlightGuard {
 }
 
 impl ExportFlightGuard {
+    pub(crate) fn track(&self, total: Option<usize>) {
+        self.exports.jobs().counts.insert(self.number, (0, total));
+    }
+    pub(crate) fn written(&self) {
+        if let Some((count, _)) = self.exports.jobs().counts.get_mut(&self.number) {
+            *count += 1;
+        }
+    }
+    pub(crate) fn failed(&self) {
+        self.exports.jobs().failures += 1;
+    }
     /// `stop` is set when the window closes before the job is done.
     pub(crate) fn enter(exports: Arc<Exports>, stop: &Arc<AtomicBool>) -> Self {
         let number = {
@@ -78,7 +102,10 @@ impl ExportFlightGuard {
 
 impl Drop for ExportFlightGuard {
     fn drop(&mut self) {
-        self.exports.jobs().running.remove(&self.number);
+        let mut jobs = self.exports.jobs();
+        jobs.counts.remove(&self.number);
+        jobs.running.remove(&self.number);
+        drop(jobs);
         self.exports.ended.notify_all();
     }
 }
@@ -91,4 +118,15 @@ impl TabSet {
         exports.stop();
         exports.wait(at_most)
     }
+}
+
+#[test]
+fn counts_only_persisted_files_in_active_jobs() {
+    let jobs = Arc::new(Exports::default());
+    let job = ExportFlightGuard::enter(jobs.clone(), &Arc::default());
+    job.track(Some(3));
+    job.written();
+    assert_eq!(jobs.progress(), Some((1, Some(3))));
+    drop(job);
+    assert_eq!(jobs.progress(), None);
 }

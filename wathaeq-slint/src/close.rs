@@ -134,9 +134,21 @@ pub(crate) fn settles(ui: &ViewerWindow) -> bool {
     holds(ui) || ui.global::<CloseQuestion>().get_settling()
 }
 
-/// Take the question away once everything is written. The window stays, as it does at the end of a
-/// print job.
-fn end_with_writing(ui: Weak<ViewerWindow>, exports: Arc<Exports>) {
+/// Size-based splits learn their final count only when the last part is written.
+fn report_progress(ui: &ViewerWindow, exports: &Exports) {
+    let line = match (ui.get_rtl(), exports.progress()) {
+        (false, Some((n, Some(total)))) => format!(" Written: {n} of {total}."),
+        (true, Some((n, Some(total)))) => format!(" كُتب {n} من {total}."),
+        (false, Some((n, None))) => format!(" Written: {n}. Total depends on part sizes."),
+        (true, Some((n, None))) => {
+            format!(" عدد الملفات المكتوبة: {n}. يعتمد المجموع على أحجام الأجزاء.")
+        }
+        (_, None) => String::new(),
+    };
+    ui.global::<CloseQuestion>().set_progress(line.into());
+}
+
+fn end_with_writing(ui: Weak<ViewerWindow>, exports: Arc<Exports>, failures: u64) {
     Timer::single_shot(Duration::from_millis(100), move || {
         let Some(win) = ui.upgrade() else { return };
         let question = win.global::<CloseQuestion>();
@@ -144,10 +156,17 @@ fn end_with_writing(ui: Weak<ViewerWindow>, exports: Arc<Exports>) {
             return;
         }
         if exports.busy() {
-            end_with_writing(ui, exports);
+            report_progress(&win, &exports);
+            end_with_writing(ui, exports, failures);
         } else {
+            let finish = question.get_finishing() && failures == exports.failures();
+            question.set_finishing(false);
             question.set_waits(CloseWaits::None);
-            win.invoke_give_keys_back();
+            if finish {
+                request_close(&win);
+            } else {
+                win.invoke_give_keys_back();
+            }
         }
     });
 }
@@ -338,7 +357,13 @@ impl CloseGuard {
         let is_new = question.get_waits() != what;
         question.invoke_wait_for(what);
         if is_new && what == CloseWaits::Files {
-            end_with_writing(ui.as_weak(), Arc::clone(&self.exports));
+            question.set_finishing(false);
+            report_progress(ui, &self.exports);
+            end_with_writing(
+                ui.as_weak(),
+                Arc::clone(&self.exports),
+                self.exports.failures(),
+            );
         }
     }
 
@@ -355,6 +380,8 @@ impl CloseGuard {
         question.set_settling(true);
         question.set_waits(CloseWaits::None);
         if what == CloseWaits::Files {
+            tracing::debug!(stop = goes_on, "answered close during export");
+            question.set_finishing(false);
             self.stops.set(self.exports.newest().filter(|_| goes_on));
             if !goes_on {
                 ui.invoke_give_keys_back();

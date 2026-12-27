@@ -56,8 +56,22 @@ fn clear(ui: &Protecting<'_>) {
 
 fn show(ui: &Protecting<'_>, session: &Session) {
     let now = session.edit_session().protection();
-    let allowed = now.map(Protection::allowed).unwrap_or_default();
-    ui.set_on(now.is_some());
+    let encryption = &session
+        .edit_session()
+        .base_document()
+        .security_report()
+        .encryption;
+    let owner = encryption.opened_by_owner && !ui.get_verifying();
+    let allowed = now.map(Protection::allowed).unwrap_or_else(|| {
+        let bits = encryption.permissions.filter(|_| owner).unwrap_or(-1);
+        Allowed {
+            print: bits & 4 != 0,
+            copy: bits & 16 != 0,
+            change: bits & 8 != 0,
+            comment: bits & 32 != 0,
+        }
+    });
+    ui.set_on(now.is_some() || owner);
     ui.set_print(allowed.print);
     ui.set_copy(allowed.copy);
     ui.set_change(allowed.change);
@@ -121,6 +135,9 @@ pub(crate) fn bind(
 ) {
     let ui = win.global::<Protecting>();
     clear(&ui);
+    ui.set_scan(ui.get_scan().wrapping_add(1));
+    ui.set_verifying(false);
+    ui.set_copies("".into());
     ui.set_open(false);
     ui.set_available(can_save);
     show(&ui, &state.borrow());
@@ -135,10 +152,7 @@ pub(crate) fn bind(
             return;
         }
         let s = session.borrow();
-        if !s.edit_session().can_protect() {
-            win.set_error_text(say(NOT_ALLOWED, win.get_rtl()));
-            return;
-        }
+        ui.set_verifying(!s.edit_session().can_protect());
         win.global::<Signing>().set_open(false);
         clear(&ui);
         show(&ui, &s);
@@ -150,6 +164,8 @@ pub(crate) fn bind(
             let ui = win.global::<Protecting>();
             clear(&ui);
             ui.set_open(false);
+            ui.set_verifying(false);
+            ui.set_copies("".into());
         }
     });
     let weak = win.as_weak();
@@ -163,6 +179,28 @@ pub(crate) fn bind(
         }
         let rtl = win.get_rtl();
         let ui = win.global::<Protecting>();
+        if !ui.get_copies().is_empty() {
+            return;
+        }
+        if ui.get_verifying() {
+            let mut s = session.borrow_mut();
+            let ok = s.edit_session_mut().authorize_owner(&ui.get_owner());
+            clear(&ui);
+            if !ok {
+                ui.set_problem(say(
+                    (
+                        "The limits are still in place. Check the owner password.",
+                        "لم تُرفع القيود. تحقق من كلمة مرور المالك.",
+                    ),
+                    rtl,
+                ));
+                return;
+            }
+            ui.set_verifying(false);
+            show(&ui, &s);
+            sync_organizer_ui(&win, &s);
+            return;
+        }
         let open_copy = win.get_allow_decrypt_save();
         let protection = read(&ui, &session.borrow(), open_copy);
         let protection = match protection {
@@ -196,6 +234,17 @@ pub(crate) fn bind(
         let ui = win.global::<Protecting>();
         {
             let mut s = session.borrow_mut();
+            if !ui.get_on() || !s.edit_session().can_protect() {
+                return;
+            }
+            if s.edit_session()
+                .base_document()
+                .security_report()
+                .encryption
+                .opened_by_owner
+            {
+                win.set_allow_decrypt_save(true);
+            }
             // Taking one away is never refused.
             let _ = s.edit_session_mut().protect(None);
             ui.set_on(false);
@@ -211,4 +260,164 @@ pub(crate) fn bind(
             win.get_rtl(),
         ));
     });
+}
+
+fn edited_stem(stem: &str) -> Option<&str> {
+    let (base, suffix) = stem.rsplit_once("-edited")?;
+    (suffix.is_empty()
+        || suffix
+            .strip_prefix('-')
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+    .then_some(base)
+}
+
+fn siblings(path: &std::path::Path) -> Vec<String> {
+    use std::io::Read;
+    use wathaeq_core::{Document, Limits};
+    let mut names = Vec::new();
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return names;
+    };
+    let base = edited_stem(stem).unwrap_or(stem);
+    let Some(entries) = path.parent().and_then(|p| p.read_dir().ok()) else {
+        return names;
+    };
+    let limits = Limits::attachment();
+    for entry in entries.flatten() {
+        let file = entry.path();
+        let Some(other) = file.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file == path
+            || !file
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+            || !(other == base
+                || edited_stem(other) == Some(base)
+                || edited_stem(other) == Some(stem))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let Ok(input) = std::fs::File::open(&file) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if input
+            .take(limits.max_input_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && Document::open(bytes, limits)
+                .is_ok_and(|doc| !doc.security_report().encryption.encrypted)
+        {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Keep directory access and PDF parsing off the event loop. A tab switch invalidates the scan.
+pub(crate) fn after_save(win: &ViewerWindow, path: &std::path::Path, locked: bool) {
+    let ui = win.global::<Protecting>();
+    let scan = ui.get_scan().wrapping_add(1);
+    ui.set_scan(scan);
+    if !locked {
+        return;
+    }
+    let path = path.to_owned();
+    let weak = win.as_weak();
+    let _ = std::thread::Builder::new()
+        .name("check-copies".into())
+        .spawn(move || {
+            let names = siblings(&path);
+            tracing::debug!(copies = names.len(), "checked for unencrypted PDF copies");
+            if names.is_empty() {
+                return;
+            }
+            let Some(folder) = path.parent().and_then(|p| std::path::absolute(p).ok()) else {
+                return;
+            };
+            let _ = weak.upgrade_in_event_loop(move |win| {
+                let ui = win.global::<Protecting>();
+                if ui.get_scan() != scan {
+                    return;
+                }
+                let list = names.join("\n");
+                let message = if win.get_rtl() {
+                    format!("يمكن فتح هذه الملفات بلا كلمة مرور. لم يُحذف أي ملف.\n{list}")
+                } else {
+                    format!(
+                        "These files still open without a password. Nothing was deleted.\n{list}"
+                    )
+                };
+                if ui.get_open() {
+                    win.set_error_text(message.into());
+                    return;
+                }
+                ui.set_copies(message.into());
+                let weak = win.as_weak();
+                ui.on_reveal_copies(move || {
+                    let program = if cfg!(windows) {
+                        "explorer.exe"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    if std::process::Command::new(program)
+                        .arg(&folder)
+                        .spawn()
+                        .is_err()
+                    {
+                        tracing::warn!("could not show PDF folder");
+                        if let Some(win) = weak.upgrade() {
+                            win.global::<Protecting>().set_problem(say(
+                                ("Could not open the folder.", "تعذر فتح المجلد."),
+                                win.get_rtl(),
+                            ));
+                        }
+                    }
+                });
+                ui.set_open(true);
+            });
+        });
+}
+
+#[test]
+fn only_unencrypted_related_pdfs_are_listed() {
+    use std::fs;
+    let folder = std::env::temp_dir().join(format!("wathaeq-siblings-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let bytes = include_bytes!("../../docs/samples/agreement-en.pdf");
+    for name in ["report-edited.pdf", "report-edited-2.pdf", "other.pdf"] {
+        fs::write(folder.join(name), bytes).unwrap();
+    }
+    let mut edit =
+        wathaeq_core::EditSession::open(bytes.to_vec(), wathaeq_core::Limits::attachment())
+            .unwrap();
+    let password = std::process::id().to_string();
+    let no_owner_password = String::new();
+    edit.protect(Some(
+        Protection::new(&password, &no_owner_password, Allowed::default()).unwrap(),
+    ))
+    .unwrap();
+    fs::write(
+        folder.join("report-edited-3.pdf"),
+        edit.save_bytes(wathaeq_core::SaveMode::Compact).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        siblings(&folder.join("report-edited-2.pdf")),
+        ["report-edited.pdf"]
+    );
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn recognize_only_numbered_or_plain_edited_names() {
+    assert_eq!(edited_stem("report-edited-2"), Some("report"));
+    assert_eq!(edited_stem("report-edited"), Some("report"));
+    assert_eq!(edited_stem("report-edited-old"), None);
 }

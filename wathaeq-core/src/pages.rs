@@ -1901,6 +1901,26 @@ impl EditSession {
             .all(|idx| !self.is_restricted(idx))
     }
 
+    /// Verify the original PDF's owner entry without granting access to imported sources.
+    pub fn authorize_owner(&mut self, password: &str) -> bool {
+        if !self.is_restricted(0)
+            || self
+                .active_source_indices()
+                .into_iter()
+                .any(|i| i != 0 && self.is_restricted(i))
+        {
+            return false;
+        }
+        let verified = self.sources[0].authorized_copy(password);
+        tracing::debug!(authorized = verified.is_some(), "checked PDF permissions");
+        if let Some(doc) = verified {
+            self.sources[0] = Arc::new(doc);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn is_restricted(&self, source: usize) -> bool {
         let encryption = &self.sources[source].security_report().encryption;
         !allows_everything(encryption.binding())

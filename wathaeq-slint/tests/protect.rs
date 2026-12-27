@@ -345,17 +345,15 @@ fn the_button_and_every_field_are_reached_in_a_small_window() {
 }
 
 #[test]
-fn a_file_that_limits_people_gets_no_new_password() {
+fn only_the_owner_can_change_reopened_limits() {
     on_ui_thread(|| {
         let mut edit = EditSession::open(sample(true), Limits::attachment()).unwrap();
         let allowed = Allowed {
             change: false,
             ..Allowed::default()
         };
-        edit.protect(Some(
-            Protection::new(&none(), &word(5), allowed).unwrap(),
-        ))
-        .unwrap();
+        edit.protect(Some(Protection::new(&none(), &word(5), allowed).unwrap()))
+            .unwrap();
         let locked = edit.save_bytes(SaveMode::Compact).unwrap();
         assert!(
             Session::open_with_limits(locked.clone(), Limits::attachment(), "a".into()).is_ok()
@@ -363,8 +361,17 @@ fn a_file_that_limits_people_gets_no_new_password() {
         let (ui, _) = common::window(locked, "عقد.pdf", true);
         ui.invoke_run_command("password".into());
         settle(ui.window());
-        assert!(!ui.global::<Protecting>().get_open());
-        assert!(ui.get_error_text().contains("وضع صاحب هذا الملف قيودًا"));
+        let panel = ui.global::<Protecting>();
+        assert!(panel.get_verifying());
+        fill(&ui, "كلمة المرور لرفع القيود", &word(2));
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert!(panel.get_verifying() && panel.get_owner().is_empty());
+        fill(&ui, "كلمة المرور لرفع القيود", &word(5));
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert!(!panel.get_verifying() && panel.get_owner().is_empty());
+        assert!(panel.get_on() && !panel.get_change());
     });
 }
 

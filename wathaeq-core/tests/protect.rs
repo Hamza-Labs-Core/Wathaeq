@@ -64,6 +64,13 @@ fn both_passwords_open_the_file_and_nothing_shows_without_them() {
             for part in ["ObjStm", "%PDF-1.4", &user, &owner] {
                 assert!(!contains(&saved, part.as_bytes()), "{part}");
             }
+            let mut reopened =
+                EditSession::open_with_password(saved.clone(), &user, Limits::attachment())
+                    .unwrap();
+            assert!(!reopened.authorize_owner(&user));
+            assert!(!reopened.can_protect());
+            assert!(reopened.authorize_owner(&owner));
+            assert!(reopened.can_protect());
             let before = Document::open(bytes.clone(), Limits::attachment()).unwrap();
             for right in [&user, &owner] {
                 let doc = open(&saved, Some(right)).unwrap();
@@ -97,10 +104,8 @@ fn a_file_with_only_limits_opens_without_a_password() {
         change: false,
         ..Allowed::default()
     };
-    edit.protect(Some(
-        Protection::new(&none(), &word(3), allowed).unwrap(),
-    ))
-    .unwrap();
+    edit.protect(Some(Protection::new(&none(), &word(3), allowed).unwrap()))
+        .unwrap();
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     assert!(open(&saved, None).is_ok());
 

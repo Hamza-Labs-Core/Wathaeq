@@ -240,6 +240,35 @@ fn gone(ui: &ViewerWindow) {
 }
 
 #[test]
+fn finish_export_is_accessible_and_escape_cancels_the_close() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = window(rtl);
+            let question = ui.global::<CloseQuestion>();
+            question.set_progress(" 1 / 3".into());
+            question.invoke_wait_for(CloseWaits::Files);
+            settle(&ui);
+            assert!(find(
+                ui.window(),
+                if rtl {
+                    "إكمال وإغلاق"
+                } else {
+                    "Finish and close"
+                }
+            )
+            .is_some());
+            key(ui.window(), Key::Return);
+            settle(&ui);
+            assert!(question.get_finishing());
+            key(ui.window(), Key::Escape);
+            settle(&ui);
+            assert!(!question.get_finishing() && ui.window().is_visible());
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
 fn a_window_without_changes_closes_at_once() {
     on_ui_thread(|| {
         let (ui, disk) = window(false);
@@ -468,8 +497,16 @@ fn save_writes_the_changes_then_closes() {
             }
             assert!(asking(&ui) && disk.files.borrow().is_empty());
             // Keep editing is in the middle, in reading order.
-            let middle = if rtl { "متابعة التحرير" } else { "Keep editing" };
-            let last = if rtl { "تجاهل التغييرات" } else { "Discard changes" };
+            let middle = if rtl {
+                "متابعة التحرير"
+            } else {
+                "Keep editing"
+            };
+            let last = if rtl {
+                "تجاهل التغييرات"
+            } else {
+                "Discard changes"
+            };
             let x = |label| find(ui.window(), label).unwrap().0;
             assert_eq!(x(middle) < x(last), !rtl);
             key(ui.window(), Key::Return);
