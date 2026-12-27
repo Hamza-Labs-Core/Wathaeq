@@ -30,6 +30,7 @@ unicode-script = "0.5"
 chrono.workspace = true
 rfd.workspace = true
 sha2.workspace = true
+zeroize = "1"
 # What has the keyboard. Slint has no public way to ask.
 i-slint-core = { version = "=1.19.1", default-features = false }
 

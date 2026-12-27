@@ -912,7 +912,9 @@ impl TabSet {
         let bytes = read_bounded_local_file(path, self.limits).map_err(|e| e.to_string())?;
         match Session::open_with_limits(bytes.clone(), self.limits, name(path)) {
             Ok(session) => Ok(self.held(path, session)),
-            Err(Error::PasswordRequired) => Ok(Held::Locked(bytes)),
+            Err(Error::PasswordRequired | Error::CertificateRequired { .. }) => {
+                Ok(Held::Locked(bytes))
+            }
             Err(err) => Err(err.to_string()),
         }
     }
@@ -1145,7 +1147,12 @@ impl TabSet {
             (tab.view, locked, tab.name())
         };
         clear(&win, view);
+        win.global::<crate::Portable>().invoke_clear();
+        win.global::<crate::Portable>().set_certificate("".into());
         if locked {
+            if let Held::Locked(data) = &self.tabs.borrow()[i].held {
+                crate::portable::describe(&win, data, self.limits);
+            }
             self.park(&win);
             win.set_doc_title(title.into());
             win.set_can_save(true);
@@ -1274,23 +1281,28 @@ impl TabSet {
         let (Some(win), Some(i)) = (self.free_window(), self.current.get()) else {
             return;
         };
-        let (opened, path) = match &self.tabs.borrow()[i] {
+        // A native identity picker can run a nested event loop. Release the tab
+        // borrow before opening it, and only apply the result to the same file.
+        let (bytes, path, back) = match &self.tabs.borrow()[i] {
             Tab {
                 held: Held::Locked(bytes),
                 path,
                 back_unsaved,
                 ..
-            } => {
-                let title = name(path);
-                let opened = if *back_unsaved {
-                    Session::from_copy(bytes, Some(password), self.limits, title)
-                } else {
-                    Session::open_with_password(bytes.clone(), password, self.limits, title)
-                };
-                (opened, path.clone())
-            }
+            } => (bytes.clone(), path.clone(), *back_unsaved),
             _ => return,
         };
+        let title = name(&path);
+        let opened = if back {
+            Session::from_copy(&bytes, Some(password), self.limits, title)
+        } else {
+            crate::portable::unlock(&win, bytes, password, self.limits, title)
+        };
+        if self.current.get() != Some(i)
+            || !matches!(self.tabs.borrow().get(i), Some(Tab { held: Held::Locked(_), path: current, .. }) if current == &path)
+        {
+            return;
+        }
         match opened {
             Ok(session) => {
                 let back = std::mem::take(&mut self.tabs.borrow_mut()[i].back_unsaved);
@@ -1304,6 +1316,9 @@ impl TabSet {
                 if no_adobe {
                     win.set_error_text(crate::forms::copy_warning(win.get_rtl()).into());
                 }
+            }
+            Err(Error::CertificateRequired { .. }) => {
+                win.set_password_error(crate::portable::key_error(win.get_rtl()))
             }
             Err(Error::PasswordRequired) => win.set_password_error(
                 if win.get_rtl() {

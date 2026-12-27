@@ -10,7 +10,7 @@ These things do not work in this version of Wathaeq.
 
 ## Signatures and attached files
 
-- **PFX and encrypted private keys.** Use [PEM certificates](15-sign-with-a-picture.md) for offline signing.
+- **Signing with a PFX or encrypted private key.** Use [PEM certificates](15-sign-with-a-picture.md) for offline signing.
 - **Open an attached file.** You can only [save it](03-read-a-pdf.md#save-an-attached-file).
 
 ## Files

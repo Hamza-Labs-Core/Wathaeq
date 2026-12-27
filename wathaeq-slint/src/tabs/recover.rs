@@ -656,7 +656,9 @@ impl TabSet {
                 let state = state(&session);
                 (self.held(source, session), state)
             }
-            Err(Error::PasswordRequired) => (Held::Locked(bytes), (0, None, Vec::new())),
+            Err(Error::PasswordRequired | Error::CertificateRequired { .. }) => {
+                (Held::Locked(bytes), (0, None, Vec::new()))
+            }
             // It belongs to a newer version, and stays for it.
             Err(err @ Error::NewerVersion) => return Err(err.to_string()),
             Err(err) => {

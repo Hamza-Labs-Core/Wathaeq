@@ -152,6 +152,17 @@ fn repaired_picture_has_alt_parent_tree_title_and_language() {
     let reopened = EditSession::open(bytes, limits).unwrap();
     assert_xmp(&reopened, "صورة", Some("1"));
 
+    // A PDF/UA identifier is independent of the PDF/A profile in the same XMP packet.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use wathaeq_core::archive::{self, Check};
+        let stop = std::sync::atomic::AtomicBool::default();
+        assert!(matches!(
+            archive::check(reopened.base_document(), &stop),
+            Check::Violations(rules) if rules.iter().any(|rule| rule.contains("pdfaid"))
+        ));
+    }
+
     // Resolve the Figure through the document tree and back through the page's MCID.
     let pdf = reopened.base_document().raw_pdf();
     let page = pdf.pages()[0].raw();

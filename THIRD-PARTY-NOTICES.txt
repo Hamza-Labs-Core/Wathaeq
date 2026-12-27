@@ -9,6 +9,17 @@ Mobile, and Web Applications License 2.0.
 
 The licenses of the other libraries are in LIBRARY-LICENSES.txt.
 
+The embedded sRGB-v2-magic.icc profile is from Compact ICC Profiles
+(https://github.com/saucecontrol/Compact-ICC-Profiles), CC0 1.0 Universal.
+Its license is in wathaeq-core/icc/LICENSE.
+
+The four PDF/A test files are unmodified veraPDF Consortium fixtures
+from https://github.com/veraPDF/veraPDF-corpus.
+PDF_A-1b (output intent and transparency) 6-2-2-t01-pass-a, 6-4-t02-fail-b.
+PDF_A-2b (composite fonts) 6-2-11-3-1-t01-pass-a, 6-2-11-3-1-t01-fail-a.
+They are licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+These files are only used for testing.
+
 
 ------------------------------------------------------------------------------
 Icons

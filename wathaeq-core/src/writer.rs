@@ -573,6 +573,10 @@ impl PdfBuilder {
     /// streams, and serialize with a Flate-compressed `/Type /XRef` stream.
     #[tracing::instrument(level = "debug", skip(self), fields(objects = self.objects.len()))]
     pub fn finish_compact(&self, limits: Limits) -> Result<Vec<u8>> {
+        self.finish_with_id(limits, None)
+    }
+
+    pub(crate) fn finish_with_id(&self, limits: Limits, id: Option<[u8; 16]>) -> Result<Vec<u8>> {
         let (reachable, remap) = self.surviving(limits.clamped())?;
         let new_catalog = remap[&self.catalog_id];
         let new_info = self.info_id.and_then(|i| remap.get(&i).copied());
@@ -734,6 +738,10 @@ impl PdfBuilder {
             ),
             (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
         ];
+        if let Some(id) = id {
+            let id = PdfVal::Str(id.to_vec());
+            xref_dict.push((b"ID".to_vec(), PdfVal::Array(vec![id.clone(), id])));
+        }
         if let Some(info) = new_info {
             xref_dict.push((b"Info".to_vec(), PdfVal::obj_ref(info)));
         }

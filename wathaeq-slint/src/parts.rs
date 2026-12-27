@@ -43,6 +43,10 @@ pub trait PartsWriter: Send + Sync {
     fn write_clean_copy(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    /// Publish an Office, certificate-protected or archival copy beside the source.
+    fn exported(&self, _source: &Path, _suffix: &str, _bytes: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Save UTF-8 text under a fresh name.
     fn text(&self, _source: &Path, _bytes: &[u8]) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
@@ -659,6 +663,7 @@ impl TabSet {
         let Some(win) = self.window() else { return };
         super::redact::set_writer(self, &win, Arc::clone(&writer));
         super::sanitize::bind(self, &win, Arc::clone(&writer));
+        super::portable::set_writer(self, &win, Arc::clone(&writer));
         super::smaller::set_writer(self, &win, Arc::clone(&writer));
         let cutter = Rc::new(Cutter {
             tabs: Rc::downgrade(self),

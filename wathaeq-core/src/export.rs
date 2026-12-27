@@ -3,6 +3,9 @@
 //! (lossless JPEG passthrough + 1/2/4/8/16-bit/Indexed/Decode/SMask PNG decoding), and
 //! vector-preserving Print / N-up / Saddle-Stitch Booklet imposition for Wathaeq Phase 2.
 
+mod office;
+pub use office::{export_office, OfficeFormat};
+
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::image_io::{encode_png, ImageFormat};

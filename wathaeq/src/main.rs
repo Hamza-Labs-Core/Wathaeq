@@ -19,6 +19,7 @@
 //!   wathaeq replace --pages <range> --from <replacement.pdf> [--src-pages <range>] [--incremental|--compact] [--allow-decrypt] -o <out.pdf> <in.pdf>
 //!   wathaeq page-labels [--start-page <1-based>] [--style decimal|upper-roman|lower-roman|upper-alpha|lower-alpha|arabic-indic|none|clear] [--prefix <p>] [--start <n>] -o <out.pdf> <in.pdf>
 //!   wathaeq export-images [--format png|jpeg|webp] [--dpi <72..600>] [--pages <range>] [--transparent] [--grayscale] -o <out_dir> <in.pdf>
+//!   wathaeq export-office --format docx|xlsx|pptx -o <out_file> <in.pdf>
 //!   wathaeq export-text [--format txt|md|html] [--pages <range>] -o <out_file> <in.pdf>
 //!   wathaeq extract-images [--pages <range>] -o <out_dir> <in.pdf>
 //!   wathaeq impose [--booklet] [--n-up <1|2|4|6|9>] [--scale fit|actual|shrink] [--margin <pt>] [--no-annotations] [--grayscale] [--rtl] [--paper a4|letter|legal] [--landscape] -o <out.pdf> <in.pdf>
@@ -85,7 +86,7 @@ const USAGE: &str = "Usage:
   wathaeq sign-cert input.pdf --cert chain.pem --key private.pem --output new.pdf [--reason text] [--location text] [--visible]
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
-  wathaeq <ocr|rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
+  wathaeq <ocr|rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-office|export-text|extract-images|impose> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
     "ocr",
@@ -102,6 +103,7 @@ const SUBCOMMANDS: &[&str] = &[
     "replace",
     "page-labels",
     "export-images",
+    "export-office",
     "export-text",
     "extract-images",
     "impose",
@@ -841,6 +843,7 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "--compact", "--allow-decrypt",
         ],
         "export-images" => &["-o", "--password", "--pages", "--format", "--dpi", "--transparent", "--grayscale"],
+        "export-office" => &["-o", "--password", "--format", "--allow-decrypt"],
         "export-text" => &["-o", "--password", "--pages", "--format"],
         "extract-images" => &["-o", "--password", "--pages"],
         "impose" => &[
@@ -1970,6 +1973,32 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             Ok(msg)
         }
+        "export-office" => {
+            use wathaeq_core::export::{export_office, OfficeFormat};
+            let input = require_single_input(subcmd, &inputs)?;
+            check_output_not_input(&inputs, &out_path)?;
+            let extension = out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            let format = OfficeFormat::parse(if format_str.is_empty() {
+                extension
+            } else {
+                &format_str
+            })
+            .ok_or_else(|| "expected docx, xlsx or pptx".to_string())?;
+            let bytes = read_bounded(input, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let doc = Document::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            check_doc_rewrite_allowed(&doc, allow_decrypt)?;
+            let output = export_office(&doc, format).map_err(|e| e.to_string())?;
+            write_pdf_safely(&inputs, &out_path, &output)?;
+            Ok(format!(
+                "Exported {} pages to {}",
+                doc.page_count(),
+                format.extension()
+            ))
+        }
         "export-text" => {
             let inp = require_single_input(subcmd, &inputs)?;
             check_output_not_input(&inputs, &out_path)?;
@@ -2412,7 +2441,7 @@ fn run() -> ExitCode {
 
     let session = match Session::open_with(bytes, password, limits, filename) {
         Ok(session) => Some(session),
-        Err(Error::PasswordRequired) => None,
+        Err(Error::PasswordRequired | Error::CertificateRequired { .. }) => None,
         Err(err) => {
             tracing::error!(%err, "failed to open PDF");
             report(&format!("Failed to open PDF: {err}"));
@@ -2670,6 +2699,22 @@ mod cli_tests {
         .expect("cli export-text");
         let html = std::fs::read_to_string(&html_out).unwrap();
         assert!(html.contains("EX-0010"));
+
+        for format in ["docx", "xlsx", "pptx"] {
+            let office = dir.join(format!("editable.{format}"));
+            run_subcommand(
+                "export-office",
+                vec![
+                    "--format".into(),
+                    format.into(),
+                    "-o".into(),
+                    office.to_string_lossy().into(),
+                    bates_pdf.to_string_lossy().into(),
+                ],
+            )
+            .expect("cli export-office");
+            assert!(std::fs::read(office).unwrap().starts_with(b"PK\x03\x04"));
+        }
 
         // 4. Booklet imposition
         let booklet_out = dir.join("booklet.pdf");

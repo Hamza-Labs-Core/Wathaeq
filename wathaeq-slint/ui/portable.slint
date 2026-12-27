@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Across, TickLine } from "across.slint";
+
+export global Portable {
+    in-out property <int> wanted;
+    in property <bool> busy;
+    in property <string> recipients;
+    in property <string> result;
+    in property <string> certificate;
+    callback add(bool, bool, bool, bool);
+    callback clear();
+    callback run(string);
+    callback stop();
+}
+
+component Note inherits Text {
+    color: Tokens.ink-body;
+    font-size: 12px;
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    accessible-label: self.text;
+}
+
+export component PortablePanel inherits VerticalLayout {
+    in property <bool> enabled;
+    private property <bool> ready: root.enabled && !Portable.busy;
+    callback reveal(length);
+    private property <int> wanted: Portable.wanted;
+    function take() {
+        if self.wanted != 0 {
+            self.reveal(self.wanted == 2 ? check.y + check-row.y : self.wanted == 3 ? add.y + add-row.y : 0px);
+            if self.wanted == 2 { check.focus-button(); }
+            else if self.wanted == 3 { add.focus-button(); }
+            else { word.focus-button(); }
+            Portable.wanted = 0;
+        }
+    }
+    init => { self.take(); }
+    changed wanted => { self.take(); }
+    spacing: 8px;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "تصدير وأرشفة وحماية نسخة" : "Export, archive or protect a copy";
+    Note {
+        font-weight: 600;
+        text: Tokens.rtl ? "تصدير نسخة قابلة للتحرير" : "Export an editable copy";
+    }
+    Note {
+        text: Tokens.rtl ? "تُحفظ كل الصفحات في ملف جديد. راجع الفقرات والجداول والصور بعد التصدير." : "All pages go into a new file. Review the paragraphs, tables and pictures after export.";
+    }
+    Across {
+        word := IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "وورد (DOCX)" : "Word (DOCX)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("docx"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "إكسل (XLSX)" : "Excel (XLSX)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("xlsx"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "باوربوينت (PPTX)" : "PowerPoint (PPTX)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("pptx"); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+    Note {
+        font-weight: 600;
+        text: Tokens.rtl ? "الأرشفة (PDF/A)" : "Archive (PDF/A)";
+    }
+    Note {
+        text: Tokens.rtl ? "يفحص veraPDF الملف الأصلي محليًا. تشمل النسخة تعديلاتك، وتُحفظ بلا تشفير أو توقيع. قد تتحول الصفحات إلى صور." : "Local veraPDF checks the original file. The archive includes your edits and removes encryption and signatures. Some pages may become pictures.";
+    }
+    check-row := Across {
+        check := IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "فحص الملف الأصلي" : "Check original PDF/A";
+            icon: AppIcons.export;
+            clicked => { Portable.run("check"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "حفظ نسخة PDF/A-2b" : "Save PDF/A-2b copy";
+            icon: AppIcons.export;
+            clicked => { Portable.run("archive"); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+    Note {
+        font-weight: 600;
+        text: Tokens.rtl ? "حماية النسخة بشهادات المستلمين" : "Protect a copy with certificates";
+    }
+    Note {
+        text: Tokens.rtl ? "يستطيع أصحاب المفاتيح الخاصة التالية فقط فتح النسخة. أضف شهادتك أيضًا وراجع البصمات. اختر الصلاحيات قبل إضافة كل شخص." : "Only holders of these private keys can open the copy. Include your own certificate and verify the fingerprints. Set permissions before adding each person.";
+    }
+    printing := TickLine { enabled: root.ready; text: Tokens.rtl ? "الطباعة" : "Print"; checked: true; }
+    copying := TickLine { enabled: root.ready; text: Tokens.rtl ? "النسخ" : "Copy"; checked: true; }
+    editing := TickLine { enabled: root.ready; text: Tokens.rtl ? "التعديل" : "Edit"; checked: true; }
+    commenting := TickLine { enabled: root.ready; text: Tokens.rtl ? "التعليق وملء النماذج" : "Comment and fill forms"; checked: true; }
+    add-row := Across {
+        add := IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "إضافة شهادة" : "Add certificate";
+            icon: AppIcons.import;
+            clicked => { Portable.add(printing.checked, copying.checked, editing.checked, commenting.checked); }
+        }
+        IconLabelButton {
+            enabled: root.ready && Portable.recipients != "";
+            label: Tokens.rtl ? "مسح" : "Clear";
+            icon: AppIcons.close;
+            clicked => { Portable.clear(); }
+        }
+    }
+    if Portable.recipients != "": Note {
+        text: Portable.recipients;
+        wrap: char-wrap;
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready && Portable.recipients != "";
+            label: Tokens.rtl ? "حفظ نسخة محمية" : "Save protected copy";
+            icon: AppIcons.export;
+            clicked => { Portable.run("protect"); }
+        }
+    }
+    if Portable.busy: Across {
+        IconLabelButton {
+            label: Tokens.rtl ? "إيقاف التصدير" : "Stop export";
+            icon: AppIcons.close;
+            clicked => { Portable.stop(); }
+        }
+    }
+    if Portable.result != "": Note { text: Portable.result; }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+}

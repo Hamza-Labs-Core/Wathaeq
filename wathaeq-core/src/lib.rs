@@ -14,6 +14,8 @@
 #[macro_use]
 mod pack;
 pub mod accessibility;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod archive;
 mod attached;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod batch;
@@ -37,6 +39,8 @@ mod links;
 pub mod logging;
 pub mod marks;
 pub mod outline;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod recipients;
 // Without a font, much of what puts letters on a page has nothing to do.
 #[cfg_attr(not(feature = "write-text"), allow(dead_code))]
 pub mod overlay;

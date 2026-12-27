@@ -35,6 +35,7 @@ mod paper;
 mod parts;
 mod picture;
 mod places;
+mod portable;
 mod properties;
 mod workflows;
 mod protect;
@@ -2345,6 +2346,27 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "office",
+        "Export to Word, Excel or PowerPoint",
+        "تصدير إلى وورد أو إكسل أو باوربوينت",
+        "",
+        false,
+    ),
+    (
+        "archive",
+        "Check or save PDF/A",
+        "فحص أو حفظ ملف PDF/A",
+        "",
+        false,
+    ),
+    (
+        "recipients",
+        "Protect a copy with certificates",
+        "حماية النسخة بشهادات المستلمين",
+        "",
+        false,
+    ),
+    (
         "smaller",
         "Make a smaller copy",
         "إنشاء نسخة أصغر",
@@ -2525,7 +2547,10 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 18] = [
+const TAB_COMMANDS: [&str; 21] = [
+    "office",
+    "archive",
+    "recipients",
     "folder-search",
     "new-blank",
     "new-pictures",
@@ -3136,6 +3161,7 @@ fn window_locked_inner(
     win.set_can_save(save_sink.is_some());
     win.set_rtl(rtl);
     win.set_doc_title(filename.clone().into());
+    portable::describe(&win, &bytes, limits);
     win.set_password_required(true);
 
     let weak = win.as_weak();
@@ -3154,7 +3180,7 @@ fn window_locked_inner(
         let Some(raw) = bytes.borrow().clone() else {
             return;
         };
-        match Session::open_with_password(raw, pw.as_str(), limits, filename.clone()) {
+        match portable::unlock(&w, raw, pw.as_str(), limits, filename.clone()) {
             Ok(session) => {
                 // Drop retained raw buffer once unlocked so memory isn't held twice.
                 *bytes.borrow_mut() = None;
@@ -3167,6 +3193,9 @@ fn window_locked_inner(
                 {
                     w.set_error_text(format!("Viewer setup error: {err}").into());
                 }
+            }
+            Err(Error::CertificateRequired { .. }) => {
+                w.set_password_error(portable::key_error(rtl_now))
             }
             Err(Error::PasswordRequired) => {
                 w.set_password_error(

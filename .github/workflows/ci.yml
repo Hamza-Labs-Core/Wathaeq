@@ -72,6 +72,14 @@ jobs:
           name: drag-${{ runner.os }}
           path: ${{ runner.temp }}/drag
           if-no-files-found: warn
+      - name: Prepare veraPDF for the PDF/A corpus and conversion tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python .github/verapdf.py
+          else
+            python3 .github/verapdf.py
+          fi
       - run: cargo test --release --locked -j 4 --no-fail-fast
         if: ${{ !cancelled() }}
         env:

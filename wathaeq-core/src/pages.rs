@@ -3077,9 +3077,52 @@ impl EditSession {
     /// Save after `change` had a look at everything that is written new.
     pub(crate) fn save_changed(
         &self,
+        options: SaveOptions,
+        protection: Option<&Protection>,
+        change: &mut dyn FnMut(&mut PdfBuilder) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        self.save_with(options, protection, change, &|builder| match protection {
+            Some(protection) => builder.finish_protected(protection, self.limits),
+            None => builder.finish_compact(self.limits),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn export_copy(
+        &self,
+        allow_decrypt: bool,
+        finish: &dyn Fn(&mut PdfBuilder) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        if !self.can_protect()
+            || !self.may_copy()
+            || (self.protection().is_some() && !allow_decrypt)
+        {
+            return Err(Error::EncryptionUnsupported(
+                "export would remove protection".into(),
+            ));
+        }
+        self.save_with(
+            SaveOptions {
+                mode: SaveMode::Compact,
+                allow_decrypt,
+            },
+            None,
+            &mut |_| Ok(()),
+            &|builder| {
+                if builder.is_unclear() {
+                    return Err(Error::InvalidPdf("incomplete copy".into()));
+                }
+                finish(builder)
+            },
+        )
+    }
+
+    fn save_with(
+        &self,
         mut options: SaveOptions,
         protection: Option<&Protection>,
         change: &mut dyn FnMut(&mut PdfBuilder) -> Result<()>,
+        finish: &dyn Fn(&mut PdfBuilder) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         if protection.is_some() {
             options.mode = SaveMode::Compact;
@@ -3146,16 +3189,13 @@ impl EditSession {
                     return Ok(bytes);
                 }
             }
-            return view.save_changed(options, protection, change);
+            return view.save_with(options, protection, change, finish);
         }
         match options.mode {
             SaveMode::Compact => {
                 let mut builder = self.build_whole()?;
                 change(&mut builder)?;
-                match protection {
-                    Some(protection) => builder.finish_protected(protection, self.limits),
-                    None => builder.finish_compact(self.limits),
-                }
+                finish(&mut builder)
             }
             SaveMode::Incremental => self.build_incremental(change),
         }

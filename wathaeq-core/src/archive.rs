@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: MPL-2.0
+//! PDF/A checks are delegated to the complete ISO profiles of local veraPDF.
+//! A missing validator, an unsupported profile or an interrupted check is never a pass.
+use crate::{Document, EditSession, Error, Limits, PdfBuilder, PdfVal as V, Result};
+use hayro_syntax::object::{Dict, Stream};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Check {
+    Passed(String),
+    Violations(Vec<String>),
+    Unavailable,
+    Incomplete,
+}
+
+fn profile(doc: &Document) -> Option<String> {
+    let xref = doc.raw_pdf().xref();
+    let root = xref.get::<Dict<'_>>(xref.root_id())?;
+    let metadata = root.get::<Stream<'_>>(b"Metadata")?;
+    let bytes = crate::preflight::drawing_data(&metadata, doc.limits())?;
+    let xml = roxmltree::Document::parse(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let field = |name: &str| {
+        let ns = "http://www.aiim.org/pdfa/ns/id/";
+        xml.descendants().find_map(|n| {
+            if n.has_tag_name((ns, name)) {
+                n.text()
+            } else {
+                n.attribute((ns, name))
+            }
+        })
+    };
+    let value = format!(
+        "{}{}",
+        field("part")?,
+        field("conformance")?.to_ascii_lowercase()
+    );
+    matches!(value.as_str(), "1b" | "2b" | "2u" | "3b" | "3u").then_some(value)
+}
+
+fn report(bytes: &[u8], flavour: &str, success: bool) -> Option<Check> {
+    let xml = roxmltree::Document::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    let find = |tag: &str| {
+        let mut nodes = xml.descendants().filter(|n| n.has_tag_name(tag));
+        let node = nodes.next()?;
+        nodes.next().is_none().then_some(node)
+    };
+    let r = find("validationReport")?;
+    let d = find("details")?;
+    let b = find("batchSummary")?;
+    let v = find("validationReports")?;
+    let expected = format!("PDF/A-{flavour} validation profile");
+    if !xml.root_element().has_tag_name("report")
+        || find("job")? != r.parent()?
+        || d.parent()? != r
+        || r.attribute("profileName")? != expected
+        || r.attribute("jobEndStatus")? != "normal"
+        || b.attribute("totalJobs")? != "1"
+        || v.attribute("failedJobs")? != "0"
+        || [
+            "failedToParse",
+            "encrypted",
+            "outOfMemory",
+            "veraExceptions",
+        ]
+        .iter()
+        .any(|k| b.attribute(*k) != Some("0"))
+        || d.attribute("passedRules")?.parse::<usize>().ok()? == 0
+        || d.attribute("passedChecks")?.parse::<usize>().ok()? == 0
+    {
+        return None;
+    }
+    let mut failures = Vec::new();
+    for n in r
+        .descendants()
+        .filter(|n| n.has_tag_name("rule") && n.attribute("status") == Some("failed"))
+    {
+        let clause = n.attribute("clause")?;
+        let object = n
+            .children()
+            .find(|c| c.has_tag_name("object"))
+            .and_then(|c| c.text())
+            .unwrap_or("PDF");
+        failures.push(format!("{clause} ({object})"));
+    }
+    if !failures.is_empty() {
+        return Some(Check::Violations(failures));
+    }
+    if success
+        && r.attribute("isCompliant")? == "true"
+        && v.attribute("compliant")? == "1"
+        && v.attribute("nonCompliant")? == "0"
+        && d.attribute("failedRules")? == "0"
+        && d.attribute("failedChecks")? == "0"
+        && !r
+            .descendants()
+            .any(|n| n.attribute("status") == Some("failed"))
+    {
+        return Some(Check::Passed(flavour.into()));
+    }
+    None
+}
+
+// No command shell, user-selected PDF paths, network service or temporary plaintext.
+// An administrator may point to the CLI JAR in a local veraPDF installation.
+pub fn available() -> bool {
+    validator().is_some()
+}
+
+fn validator() -> Option<Command> {
+    let jar = std::env::var_os("WATHAEQ_VERAPDF_JAR")
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::current_exe().ok()?.with_file_name("verapdf.jar")))?;
+    if !jar.is_absolute() || !jar.is_file() {
+        return None;
+    }
+    let java = std::env::var_os("JAVA_HOME")
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("bin")
+                .join(if cfg!(windows) { "java.exe" } else { "java" })
+        })
+        .filter(|p| p.is_absolute() && p.is_file())
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(if cfg!(windows) { "java.exe" } else { "java" }))
+                .find(|path| path.is_file())
+        })?;
+    let mut command = Command::new(java);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+        .args(["-Xmx512m", "-Djava.awt.headless=true", "-jar"])
+        .arg(jar);
+    Some(command)
+}
+
+fn validate(data: &[u8], flavour: &str, stop: &AtomicBool) -> Check {
+    let Some(mut cmd) = validator() else {
+        return Check::Unavailable;
+    };
+    let Ok(mut child) = cmd
+        .args(["--format", "xml", "--flavour", flavour])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Check::Unavailable;
+    };
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    const MAX: u64 = 8 * 1024 * 1024;
+    let result = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(data));
+        let reader = scope.spawn(move || {
+            let mut xml = Vec::new();
+            output.take(MAX + 1).read_to_end(&mut xml).ok()?;
+            (xml.len() <= MAX as usize).then_some(xml)
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None)
+                    if !stop.load(Ordering::Relaxed)
+                        && started.elapsed() < Duration::from_secs(120) =>
+                {
+                    std::thread::sleep(Duration::from_millis(40))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        writer.join().ok()?.ok()?;
+        let bytes = reader.join().ok()??;
+        report(&bytes, flavour, status.success())
+    });
+    result.unwrap_or(Check::Incomplete)
+}
+
+#[tracing::instrument(skip_all, fields(pages = doc.page_count()))]
+pub fn check(doc: &Document, stop: &AtomicBool) -> Check {
+    if doc.security_report().encryption.encrypted {
+        return Check::Violations(vec!["/Encrypt".into()]);
+    }
+    let data = doc.raw_pdf().data().as_ref();
+    let mut violations = Vec::new();
+    if !data.starts_with(b"%PDF-1.") {
+        violations.push("%PDF".into());
+    }
+    match crate::security::inspect_base_xref(data, doc.limits()) {
+        Ok(base) if base.complete && !base.ambiguous => {
+            if base.ids.is_none() {
+                violations.push("/ID".into());
+            }
+            if base.encrypted {
+                violations.push("/Encrypt".into());
+            }
+        }
+        _ => violations.push("xref".into()),
+    }
+    let Some(flavour) = profile(doc) else {
+        violations.push("XMP pdfaid:part / pdfaid:conformance".into());
+        return Check::Violations(violations);
+    };
+    if doc.truncated() || stop.load(Ordering::Relaxed) {
+        return Check::Incomplete;
+    }
+    let result = validate(data, &flavour, stop);
+    if stop.load(Ordering::Relaxed) {
+        return Check::Incomplete;
+    }
+    if !violations.is_empty() {
+        if let Check::Violations(rules) = result {
+            violations.extend(rules);
+        }
+        return Check::Violations(violations);
+    }
+    tracing::info!(%flavour, passed = matches!(result, Check::Passed(_)), "PDF/A validation finished");
+    result
+}
+
+fn problem() -> Error {
+    Error::InvalidPdf("archive conversion could not be verified".into())
+}
+
+fn finish(b: &mut PdfBuilder, limits: Limits) -> Result<Vec<u8>> {
+    b.set_version(1, 7);
+    b.set_info_id(None);
+    // ICC v2 matrix/TRC profile, valid with the PDF/A-2 output intent.
+    let profile = include_bytes!("../icc/sRGB-v2-magic.icc").to_vec();
+    let icc = b.try_add_object(V::Stream {
+        dict: vec![(b"N".to_vec(), V::Int(3))],
+        data: profile,
+    })?;
+    let intent = b.try_add_object(V::Dict(vec![
+        (b"Type".to_vec(), V::name(b"OutputIntent")),
+        (b"S".to_vec(), V::name(b"GTS_PDFA1")),
+        (
+            b"OutputConditionIdentifier".to_vec(),
+            V::Str(b"sRGB".to_vec()),
+        ),
+        (b"DestOutputProfile".to_vec(), V::obj_ref(icc)),
+    ]))?;
+    let xml = r#"<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
+<pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>
+</rdf:Description></rdf:RDF></x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let meta = b.try_add_object(V::Stream {
+        dict: vec![
+            (b"Type".to_vec(), V::name(b"Metadata")),
+            (b"Subtype".to_vec(), V::name(b"XML")),
+        ],
+        data: xml.as_bytes().to_vec(),
+    })?;
+    let root = b.get_object_mut(b.catalog_id()).ok_or_else(problem)?;
+    root.dict_remove(b"Version");
+    root.dict_set(b"Metadata", V::obj_ref(meta));
+    root.dict_set(b"OutputIntents", V::Array(vec![V::obj_ref(intent)]));
+    b.finish_with_id(limits, Some(crate::protect::random::<16>()?))
+}
+
+pub struct Archive {
+    pub bytes: Vec<u8>,
+    /// A fixed page appearance was necessary for unsupported source resources.
+    pub rendered: bool,
+}
+
+fn verified(
+    bytes: Vec<u8>,
+    limits: Limits,
+    pages: usize,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<u8>>> {
+    let doc = Document::open(bytes, limits)?;
+    if doc.page_count() != pages {
+        return Err(problem());
+    }
+    match check(&doc, stop) {
+        Check::Passed(level) if level == "2b" => Ok(Some(doc.raw_pdf().data().as_ref().to_vec())),
+        Check::Violations(_) => Ok(None),
+        _ => Err(problem()),
+    }
+}
+
+/// Retain the original vector resources where possible. If those cannot meet
+/// 2b, use the complete rendered appearances and a subsetted search layer.
+#[tracing::instrument(skip_all, fields(pages = edit.page_count()))]
+pub fn convert(
+    edit: &EditSession,
+    allow_decrypt: bool,
+    stop: &AtomicBool,
+    render: &dyn Fn(&Document, usize) -> Result<crate::DecodedImage>,
+) -> Result<Archive> {
+    if validator().is_none() {
+        return Err(problem());
+    }
+    let limits = edit.limits();
+    let bytes = edit.export_copy(allow_decrypt, &|b| {
+        crate::shrink::unsign(b);
+        crate::security::prepare_archive(b, limits)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        finish(b, limits)
+    })?;
+    if let Some(bytes) = verified(bytes, limits, edit.page_count(), stop)? {
+        return Ok(Archive {
+            bytes,
+            rendered: false,
+        });
+    }
+    let doc = edit.live_document()?;
+    let mut b = PdfBuilder::new();
+    let tree = b.try_alloc_id()?;
+    let mut kids = Vec::new();
+    let mut search_layers = Vec::new();
+    let mut font: Option<crate::overlay::form_text::TextFont> = None;
+    let mut remaining = limits.max_total_decompressed_bytes;
+    for page in doc.pages() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let image = render(&doc, page.index)?;
+        let cost = image.raw_jpeg.as_ref().map_or_else(
+            || {
+                image
+                    .pixels
+                    .len()
+                    .saturating_add(image.alpha.as_ref().map_or(0, Vec::len))
+            },
+            Vec::len,
+        );
+        remaining = remaining.checked_sub(cost).ok_or_else(problem)?;
+        let id = b.try_embed_image_xobject(&image)?;
+        let (w, h) = (page.width, page.height);
+        let mut resources = V::Dict(vec![(
+            b"XObject".to_vec(),
+            V::Dict(vec![(b"PageImage".to_vec(), V::obj_ref(id))]),
+        )]);
+        let mut content = format!("q\n{w} 0 0 {h} 0 0 cm\n/PageImage Do\nQ\n");
+        let image_end = content.len();
+        let text = doc.page_text(page.index)?;
+        if cfg!(feature = "write-text")
+            && !text.truncated
+            && !text.unknown_letters
+            && !text.text.trim().is_empty()
+        {
+            let face = match &mut font {
+                Some(face) => face,
+                slot => slot.insert(crate::overlay::form_text::TextFont::new(
+                    &mut b,
+                    crate::shaping::ARABIC_FONT,
+                )?),
+            };
+            let mut start = 0;
+            for s in text.text.split_inclusive('\n') {
+                let index = text.glyphs.partition_point(|g| g.byte_end <= start);
+                start += s.len();
+                if let Some(g) = text.glyphs.get(index).filter(|g| g.byte_start < start) {
+                    let r = g.rect;
+                    if let Ok(line) = face.line(
+                        &mut b,
+                        s.trim(),
+                        r.h.clamp(4., 72.).into(),
+                        r.x.into(),
+                        (h - r.y - r.h).into(),
+                    ) {
+                        content.push_str(&line.replacen("BT\n", "BT\n3 Tr\n", 1));
+                    }
+                }
+            }
+            resources.dict_set(b"Font", face.resources());
+        }
+        let stream = b.try_add_object(V::Stream {
+            dict: vec![],
+            data: content.into_bytes(),
+        })?;
+        let id = b.try_add_object(V::Dict(vec![
+            (b"Type".to_vec(), V::name(b"Page")),
+            (b"Parent".to_vec(), V::obj_ref(tree)),
+            (b"MediaBox".to_vec(), V::rect(0., 0., w.into(), h.into())),
+            (b"Resources".to_vec(), resources),
+            (b"Contents".to_vec(), V::obj_ref(stream)),
+        ]))?;
+        search_layers.push((id, stream, image_end));
+        kids.push(V::obj_ref(id));
+    }
+    if let Some(face) = font {
+        face.finish(&mut b)?;
+    }
+    b.set_object(
+        tree,
+        V::Dict(vec![
+            (b"Type".to_vec(), V::name(b"Pages")),
+            (b"Count".to_vec(), V::Int(kids.len() as i64)),
+            (b"Kids".to_vec(), V::Array(kids)),
+        ]),
+    );
+    let catalog = b.try_add_object(V::Dict(vec![
+        (b"Type".to_vec(), V::name(b"Catalog")),
+        (b"Pages".to_vec(), V::obj_ref(tree)),
+    ]))?;
+    b.set_catalog_id(catalog);
+    let bytes = match verified(finish(&mut b, limits)?, limits, edit.page_count(), stop)? {
+        Some(bytes) => bytes,
+        None => {
+            // A font subset can itself be unsuitable for archival use. Keep the
+            // same complete page appearances and verify the image-only file anew.
+            for (page, stream, end) in search_layers {
+                let Some(V::Stream { data, .. }) = b.get_object_mut(stream) else {
+                    return Err(problem());
+                };
+                data.truncate(end);
+                let resource = b.get_object_mut(page).ok_or_else(problem)?;
+                let mut resources = resource.dict_remove(b"Resources").ok_or_else(problem)?;
+                resources.dict_remove(b"Font");
+                resource.dict_set(b"Resources", resources);
+            }
+            verified(finish(&mut b, limits)?, limits, edit.page_count(), stop)?
+                .ok_or_else(problem)?
+        }
+    };
+    Ok(Archive {
+        bytes,
+        rendered: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_matching_report_can_pass() {
+        let output = r#"<report><jobs><job>
+          <validationReport profileName="PDF/A-2u validation profile" jobEndStatus="normal" isCompliant="true">
+          <details passedRules="150" passedChecks="345" failedRules="0" failedChecks="0"/>
+          </validationReport></job></jobs>
+          <batchSummary totalJobs="1" failedToParse="0" encrypted="0" outOfMemory="0" veraExceptions="0">
+          <validationReports compliant="1" nonCompliant="0" failedJobs="0"/></batchSummary></report>"#;
+        assert_eq!(
+            report(output.as_bytes(), "2u", true),
+            Some(Check::Passed("2u".into()))
+        );
+        assert!(report(output.as_bytes(), "2b", true).is_none());
+        assert!(report(output.as_bytes(), "2u", false).is_none());
+        for field in [
+            "failedRules",
+            "failedChecks",
+            "failedJobs",
+            "nonCompliant",
+            "veraExceptions",
+            "outOfMemory",
+            "failedToParse",
+            "encrypted",
+        ] {
+            let bad = output.replace(&format!(r#"{field}="0""#), &format!(r#"{field}="1""#));
+            assert!(report(bad.as_bytes(), "2u", true).is_none(), "{field}");
+        }
+        assert!(report(&output.as_bytes()[..100], "2u", true).is_none());
+    }
+}

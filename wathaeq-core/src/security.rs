@@ -2,6 +2,8 @@
 //! Security inspection, active-content neutralization reporting, and untrusted link classification.
 
 mod sanitize;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sanitize::prepare_archive;
 pub use sanitize::HiddenInformation;
 
 use crate::error::{Error, Result};
@@ -1755,6 +1757,15 @@ pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], limits: Limits) -> Result
         _ => (0, true),
     };
 
+    // Identify a protected file before rejecting any encrypted object streams. The
+    // full preflight still runs before the reader can open the unlocked revision.
+    #[cfg(not(target_arch = "wasm32"))]
+    if has_encrypt {
+        if let Some(recipients) = crate::recipients::recipient_count(raw_bytes, limits) {
+            return Err(Error::CertificateRequired { recipients });
+        }
+    }
+
     // Pre-open strictly O(N)-budgeted scan verifying every candidate Object Stream and XRef stream
     // without string/comment/dict skipping, with exact `(obj_num, gen_num)` indirect `/Length`
     // verification and fail-closed rejection of compressed encrypted Object Streams.
@@ -1781,6 +1792,14 @@ pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], limits: Limits) -> Result
 /// exact trailer `/Root` and `/Info` references, XRef format, active object generations, and the
 /// highest allocated/declared object number across all revisions (for safe incremental saving).
 pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<BaseXrefInfo> {
+    let mut base = inspect_security_xref(raw_bytes, limits)?;
+    // Incremental writing and signature checks cannot interpret encrypted revisions.
+    base.ambiguous |= base.encrypted;
+    Ok(base)
+}
+
+/// The same structural checks when resolving the encryption dictionary itself.
+pub(crate) fn inspect_security_xref(raw_bytes: &[u8], limits: Limits) -> Result<BaseXrefInfo> {
     let limits = limits.clamped();
     let startxref_offset = find_strict_startxref_offset(raw_bytes)
         .filter(|&off| off < raw_bytes.len())
@@ -1923,8 +1942,7 @@ fn walk_xref_chain(
             || section.size == 0
             || section.root.is_none()
             || (trailer.contains_key(b"Info") && section.info.is_none())
-            || !strict_dictionary_numbers(&trailer, &[b"Prev", b"Size"])
-            || trailer.contains_key(b"Encrypt");
+            || !strict_dictionary_numbers(&trailer, &[b"Prev", b"Size"]);
         let ids = trailer_ids(&trailer);
         section.ids = ids.clone();
         acc.ambiguous |= trailer.contains_key(b"ID") && ids.is_none();

@@ -34,6 +34,10 @@ impl PartsWriter for Shelf {
     fn redacted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    fn exported(&self, source: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.made.lock().unwrap().push(bytes.into());
+        Ok(source.with_file_name(suffix))
+    }
     fn flattened(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         self.made.lock().unwrap().push(bytes.into());
         Ok(source.with_file_name("report-flat.pdf"))
@@ -393,6 +397,44 @@ fn recognition_waits_for_confirmation_in_both_languages() {
             finish(&ui);
             assert!(shelf.made.lock().unwrap().is_empty());
             assert!(!ui.get_status().is_empty());
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn office_commands_show_accessible_controls_and_export_from_the_keyboard() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _tabs, shelf, _folder) = window(
+                if rtl { "portable-ar" } else { "portable-en" },
+                rtl,
+                &common::pages(&["Hello"]),
+                false,
+            );
+            ui.set_dark(rtl);
+            ui.invoke_run_command("office".into());
+            settle(ui.window());
+            assert!(find(
+                ui.window(),
+                if rtl {
+                    "وورد (DOCX)"
+                } else {
+                    "Word (DOCX)"
+                }
+            )
+            .is_some());
+            key(ui.window(), Key::Return);
+            wait_until("editable copy", || !shelf.made.lock().unwrap().is_empty());
+            assert!(shelf.made.lock().unwrap()[0].starts_with(b"PK"));
+            for (id, en, ar) in [
+                ("archive", "Check original PDF/A", "فحص الملف الأصلي"),
+                ("recipients", "Add certificate", "إضافة شهادة"),
+            ] {
+                ui.invoke_run_command(id.into());
+                settle(ui.window());
+                assert!(find(ui.window(), if rtl { ar } else { en }).is_some());
+            }
             ui.hide().unwrap();
         }
     });

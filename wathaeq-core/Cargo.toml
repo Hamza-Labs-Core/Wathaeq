@@ -15,6 +15,7 @@ write-text = ["dep:harfrust", "dep:skrifa"]
 logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 
 [dependencies]
+zip = { version = "9.10.1", default-features = false }
 roxmltree = "0.21.3"
 aes.workspace = true
 cbc.workspace = true
@@ -34,6 +35,12 @@ unicode-normalization.workspace = true
 url.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cms = { version = "0.3.0-rc.2", features = ["builder"] }
+pkcs12 = { version = "0.2.0-rc.0", features = ["kdf"] }
+pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
+rand = "0.10"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+x509-cert = "0.3.2"
 getrandom.workspace = true
 chrono.workspace = true
 ring = "0.17"
@@ -44,6 +51,8 @@ tracing-subscriber = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pkcs8 = { version = "0.11", features = ["getrandom"] }
+x509-cert = { version = "0.3.2", features = ["builder"] }
 tempfile = "3"
 
 [dev-dependencies]
