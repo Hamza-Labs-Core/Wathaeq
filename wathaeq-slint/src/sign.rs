@@ -176,7 +176,7 @@ pub(crate) fn failure(err: &Error, rtl: bool) -> String {
     }
 }
 
-fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_PICTURE + 1)

@@ -2088,6 +2088,44 @@ impl TextLayout {
     }
 }
 
+/// Draw from the current text line origin, preserving the surrounding text matrix orientation.
+pub(crate) fn replacement_run(
+    builder: &mut PdfBuilder,
+    text: &str,
+    size: f64,
+    name: &str,
+) -> Result<(u32, String)> {
+    let mut font = form_text::TextFont::new(builder, crate::shaping::ARABIC_FONT)?;
+    let line = font.prepare(text, size as f32, false)?;
+    let id = font.resource().1;
+    font.finish(builder)?;
+    let mut ops = String::from("/Span <</ActualText <FEFF");
+    for u in text.encode_utf16() {
+        ops.push_str(&format!("{u:04X}"));
+    }
+    ops.push_str(&format!(">>> BDC\n/{name} {size:.6} Tf\n"));
+    let (mut x, mut y) = (0., 0.);
+    for part in line.segments {
+        let (a, b) = (part.x * size / 1000., part.y * size / 1000.);
+        let op = if part.token.starts_with('[') {
+            "TJ"
+        } else {
+            "Tj"
+        };
+        ops.push_str(&format!(
+            "{:.6} {:.6} Td {} {op}\n",
+            a - x,
+            b - y,
+            part.token
+        ));
+        (x, y) = (a, b);
+    }
+    // Restore the line origin so subsequent relative moves retain their anchor.
+    ops.push_str(&format!("{:.6} {:.6} Td\n", -x, -y));
+    // The caller restores the original Tf inside the marked span and closes it.
+    Ok((id, ops))
+}
+
 impl PreparedText {
     /// Height of the middle of the line over the baseline, in ems.
     fn middle(&self) -> f64 {
@@ -3269,7 +3307,7 @@ pub(crate) fn merge_oc_properties(
 
 /// Ensure `page_id` has a direct, mutable `/Resources` dictionary cloned from `builder` OR
 /// `base_xref` (never replacing an indirect base resource dict with an empty dict!).
-fn ensure_page_resources_dict(
+pub(crate) fn ensure_page_resources_dict(
     builder: &mut PdfBuilder,
     page_id: u32,
     base_xref: Option<&XRef>,
@@ -3302,7 +3340,7 @@ fn ensure_page_resources_dict(
 
 /// Ensure sub-dictionary `sub_key` (`/XObject` or `/Properties`) inside `page_id`'s `/Resources`
 /// is a direct mutable `PdfVal::Dict`, resolving any indirect ref through `builder` or `base_xref`.
-fn ensure_resource_subdict(
+pub(crate) fn ensure_resource_subdict(
     builder: &mut PdfBuilder,
     page_id: u32,
     sub_key: &[u8],
