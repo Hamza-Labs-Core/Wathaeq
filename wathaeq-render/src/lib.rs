@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod formats;
 pub mod looks;
 pub mod ocr;
 

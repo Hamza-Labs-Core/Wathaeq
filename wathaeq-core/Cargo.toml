@@ -15,7 +15,11 @@ write-text = ["dep:harfrust", "dep:skrifa"]
 logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 
 [dependencies]
-zip = { version = "9.10.1", default-features = false }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+image = { workspace = true, features = ["webp"] }
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+serde_json = "1"
 roxmltree = "0.21.3"
 aes.workspace = true
 cbc.workspace = true

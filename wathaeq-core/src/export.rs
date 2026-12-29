@@ -4,6 +4,7 @@
 //! vector-preserving Print / N-up / Saddle-Stitch Booklet imposition for Wathaeq Phase 2.
 
 mod office;
+pub use office::epub::export_epub;
 pub use office::{export_office, OfficeFormat};
 
 use crate::document::Document;
@@ -51,6 +52,12 @@ pub fn export_text_to_writer<W: Write>(
     format: TextExportFormat,
     writer: &mut W,
 ) -> Result<()> {
+    tracing::info!(
+        operation = "export",
+        format = ?format,
+        pages = doc.page_count(),
+        "text export started"
+    );
     let total = doc.page_count();
     let indices: Vec<usize> = match pages {
         Some(list) => {

@@ -17,6 +17,11 @@ pub mod accessibility;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
 mod attached;
+pub mod cbz;
+pub mod epub;
+pub mod markdown;
+mod publication;
+pub use publication::input_pdf;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod batch;
 mod bookmarks;

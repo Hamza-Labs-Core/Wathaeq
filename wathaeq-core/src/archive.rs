@@ -306,6 +306,12 @@ pub fn convert(
     stop: &AtomicBool,
     render: &dyn Fn(&Document, usize) -> Result<crate::DecodedImage>,
 ) -> Result<Archive> {
+    tracing::info!(
+        operation = "export",
+        format = "pdfa-2b",
+        pages = edit.page_count(),
+        "archive export started"
+    );
     if validator().is_none() {
         return Err(problem());
     }
