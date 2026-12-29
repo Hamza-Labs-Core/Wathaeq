@@ -6400,6 +6400,7 @@ version = "0.1.67"
 dependencies = [
  "fmv-macos-events",
  "i-slint-backend-testing",
+ "libc",
  "maktab-kit",
  "objc2 0.6.5",
  "rfd",
