@@ -5,7 +5,7 @@ use crate::export::{
     append_placed_form_ops, compute_booklet_spreads, finish_imposed_sheet,
     page_to_form_xobject_opts, placed_scale, PrintScale,
 };
-use crate::image_io::{DecodedImage, ImageColor};
+use crate::image_io::ImageColor;
 pub use crate::paper::{may_print, NotPrinted, PaperDocument, Rights};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
 use crate::{Document, Error, Limits, Result};
@@ -342,9 +342,12 @@ pub struct PagePicture {
 
 /// The same as [`write_sheets`] for pages that were drawn before: nothing but their pictures, each
 /// in the room of its page. It fails if a page has no picture, so none is left out in silence.
-pub fn write_pictures<'a>(
+///
+/// `picture` is asked once for each page and hands its picture over. Long jobs have very many, so
+/// they are not in memory twice.
+pub fn write_pictures(
     sheets: &[Sheet],
-    picture: &dyn Fn(usize) -> Option<&'a PagePicture>,
+    picture: &mut dyn FnMut(usize) -> Option<PagePicture>,
     scale: PrintScale,
     title: &str,
     rtl: bool,
@@ -367,7 +370,8 @@ pub fn write_pictures<'a>(
                 None => {
                     let missing = || Error::InvalidPdf("a page was not drawn".into());
                     let picture = picture(page).ok_or_else(missing)?;
-                    let form = (picture_form(&mut builder, picture, limits)?, picture.size);
+                    let size = picture.size;
+                    let form = (picture_form(&mut builder, picture)?, size);
                     forms.insert(page, form);
                     form
                 }
@@ -395,17 +399,10 @@ pub fn write_pictures<'a>(
 }
 
 /// A drawing with the size of the page and nothing but its picture.
-fn picture_form(builder: &mut PdfBuilder, page: &PagePicture, limits: Limits) -> Result<u32> {
-    let image = DecodedImage {
-        width: page.width,
-        height: page.height,
-        color: ImageColor::Rgb,
-        pixels: Vec::new(),
-        alpha: None,
-        raw_jpeg: Some(page.jpeg.clone()),
-    };
-    let image = PdfVal::obj_ref(builder.embed_image_with_limits(&image, limits)?);
+fn picture_form(builder: &mut PdfBuilder, page: PagePicture) -> Result<u32> {
     let (w, h) = page.size;
+    let dots = (page.width, page.height);
+    let image = PdfVal::obj_ref(builder.embed_jpeg(dots, ImageColor::Rgb, page.jpeg)?);
     let key = |name: &[u8], value| (name.to_vec(), value);
     let images = PdfVal::Dict(vec![key(b"Im", image)]);
     builder.try_add_object(PdfVal::Stream {
@@ -503,6 +500,47 @@ mod tests {
             pages.into_iter().map(|(page, _)| page).collect()
         };
         sheets.iter().map(left).collect()
+    }
+
+    fn drawn(jpeg: Vec<u8>) -> PagePicture {
+        PagePicture {
+            size: A4,
+            width: 1,
+            height: 1,
+            jpeg,
+        }
+    }
+
+    /// A long job has very many pictures, and none of them is in memory twice.
+    #[test]
+    fn the_picture_of_a_page_is_handed_over_and_not_copied() {
+        let jpeg = vec![7u8; 50_000];
+        let at = jpeg.as_ptr();
+        let mut builder = PdfBuilder::new();
+        picture_form(&mut builder, drawn(jpeg)).unwrap();
+        let same =
+            |value: &PdfVal| matches!(value, PdfVal::Stream { data, .. } if data.as_ptr() == at);
+        assert_eq!(builder.objects().values().filter(|v| same(v)).count(), 1);
+
+        // A page that is on several sheets is asked for once.
+        let room = [0., 0., A4.0, A4.1];
+        let sheet = |page| Sheet {
+            size: A4,
+            pages: vec![(page, room)],
+        };
+        let sheets = [sheet(0), sheet(1), sheet(0)];
+        let mut asked = Vec::new();
+        let mut picture = |page| {
+            asked.push(page);
+            Some(drawn(vec![0; 10]))
+        };
+        let limits = Limits::standalone();
+        let pdf = write_pictures(&sheets, &mut picture, PrintScale::Fit, "", false, limits);
+        let pdf = Document::open(pdf.unwrap(), limits).unwrap();
+        assert_eq!((asked, pdf.page_count()), (vec![0, 1], 3));
+        // One without a picture is not left out in silence.
+        let none = write_pictures(&sheets, &mut |_| None, PrintScale::Fit, "", false, limits);
+        assert!(none.is_err());
     }
 
     #[test]

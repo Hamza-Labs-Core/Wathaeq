@@ -344,9 +344,17 @@ impl Source for Paper {
                 let bad =
                     self.draw_pages(&paper, &plan.sizes, &sheets, scale, &mut drawn, cancel)?;
                 if bad.is_empty() {
-                    let picture = |page: usize| drawn.get(&page).map(|one| &one.picture);
+                    // Only one that is kept for the next choice has to be copied.
+                    let mut picture = |page: usize| {
+                        let one = drawn.remove(&page)?;
+                        Some(match Arc::try_unwrap(one) {
+                            Ok(one) => one.picture,
+                            Err(kept) => kept.picture.clone(),
+                        })
+                    };
                     let limits = self.doc.limits();
-                    let pdf = write_pictures(&sheets, &picture, scale, &self.title, rtl, limits)
+                    let title = &self.title;
+                    let pdf = write_pictures(&sheets, &mut picture, scale, title, rtl, limits)
                         .map_err(failed)?;
                     cancel.check()?;
                     break (pdf, sheets, good);

@@ -53,7 +53,20 @@ pub struct Limits {
     pub max_stand_in_bytes: usize,
 }
 
+/// A page that is laid on a sheet gets some commands around it: a few for its place, four for
+/// each comment ([`Limits::max_page_annotations`]), and a `Q` for each `q` that it leaves open.
+/// One that is within the limit by itself has to be within it there, too.
+pub(crate) const PLACING_OPS: usize = 100_000;
+
 impl Limits {
+    /// These, for one page that was within them and is on a sheet of its own now.
+    pub(crate) fn for_placed_page(self) -> Self {
+        Self {
+            max_ops_per_page: self.max_ops_per_page.saturating_add(PLACING_OPS),
+            ..self
+        }
+    }
+
     /// Strict profile for untrusted email attachments (Bareed default).
     pub const fn attachment() -> Self {
         Self {
@@ -130,7 +143,10 @@ impl Limits {
                 .max_total_decompressed_bytes
                 .clamp(1, cap.max_total_decompressed_bytes),
             max_image_pixels: self.max_image_pixels.clamp(1, cap.max_image_pixels),
-            max_ops_per_page: self.max_ops_per_page.clamp(1, cap.max_ops_per_page),
+            // With what laying a page on a sheet adds: see `for_placed_page`.
+            max_ops_per_page: self
+                .max_ops_per_page
+                .clamp(1, cap.max_ops_per_page + PLACING_OPS),
             max_page_text_bytes: self.max_page_text_bytes.clamp(1, cap.max_page_text_bytes),
             max_page_glyphs: self.max_page_glyphs.clamp(1, cap.max_page_glyphs),
             max_xobject_depth: self.max_xobject_depth.clamp(1, cap.max_xobject_depth),

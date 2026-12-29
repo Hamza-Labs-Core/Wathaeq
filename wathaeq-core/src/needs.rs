@@ -212,7 +212,8 @@ impl Needs {
     }
 
     /// What a drawing takes from the list around it: everything when it has none of its own.
-    /// Some readers also look there for names that its own list does not have.
+    /// Some readers also look there for names that its own list does not have, so a drawing that
+    /// cannot be read to its end may use anything there too.
     fn stream(&mut self, stream: &Stream<'_>, depth: usize, out: &mut Names) -> Option<()> {
         let dict = stream.dict();
         let group = dict.get::<Dict<'_>>(b"Group");
@@ -220,21 +221,13 @@ impl Needs {
         if let Some(space) = space {
             colors(&space, out, 0);
         }
-        let names = self.names(stream);
+        let names = self.names(stream)?;
         let Some(own) = dict.get::<Dict<'_>>(b"Resources") else {
-            out.extend(names?.iter().cloned());
+            out.extend(names.iter().cloned());
             return Some(());
         };
-        if let Some(names) = names {
-            self.beyond(
-                Some(stream.obj_id()),
-                Names::clone(&names),
-                &own,
-                depth,
-                out,
-            );
-        }
-        Some(())
+        let id = Some(stream.obj_id());
+        self.beyond(id, Names::clone(&names), &own, depth, out)
     }
 
     fn font(&mut self, font: &Dict<'_>, depth: usize, out: &mut Names) -> Option<()> {
@@ -245,11 +238,9 @@ impl Needs {
             return self.glyphs(font, depth, out);
         };
         let mut names = Names::new();
-        if self.glyphs(font, depth, &mut names).is_some() {
-            // Fonts written inside another object all have its number.
-            self.beyond(None, names, &own, depth, out);
-        }
-        Some(())
+        self.glyphs(font, depth, &mut names)?;
+        // Fonts written inside another object all have its number.
+        self.beyond(None, names, &own, depth, out)
     }
 
     fn glyphs(&mut self, font: &Dict<'_>, depth: usize, out: &mut Names) -> Option<()> {
@@ -274,19 +265,20 @@ impl Needs {
         own: &Dict<'_>,
         depth: usize,
         out: &mut Names,
-    ) {
+    ) -> Option<()> {
         if let Some(known) = id.and_then(|id| self.missing.get(&id)) {
             out.extend(known.iter().cloned());
-            return;
+            return Some(());
         }
+        // It is in itself. What it uses is counted where it was first met.
         if id.is_some_and(|id| !self.open.insert(id)) {
-            return;
+            return Some(());
         }
         let lost = self.reach(names, own, depth + 1);
         if let Some(id) = id {
             self.open.remove(&id);
         }
-        let Some(mut lost) = lost else { return };
+        let mut lost = lost?;
         lost.retain(|(table, name)| {
             let entries = own.get::<Dict<'_>>(table);
             !entries.is_some_and(|entries| entries.contains_key(name))
@@ -295,6 +287,7 @@ impl Needs {
         if let Some(id) = id {
             self.missing.insert(id, lost);
         }
+        Some(())
     }
 
     fn names(&mut self, stream: &Stream<'_>) -> Option<Arc<Names>> {
@@ -443,6 +436,61 @@ mod tests {
         for broken in ["/Im1 Do (never closed", "/Im1 Do [1 2", "BI /W 1 /H 1 ID x"] {
             assert_eq!(of(broken), None, "{broken}");
         }
+    }
+
+    /// What a page uses that draws `/Fm`, which has its own list and this content, and shows a
+    /// letter of `/T3`, which is a drawing with this other content.
+    fn page_with(drawing: &str, letter: &str) -> Option<Vec<String>> {
+        let stream = |dict: &str, data: &str| {
+            format!(
+                "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+                data.len()
+            )
+        };
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /Font << >> >>";
+        let bodies = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources \
+             << /XObject << /Fm 5 0 R >> /Font << /T3 6 0 R /Theirs 8 0 R /Other 8 0 R >> >> >>"
+                .to_string(),
+            stream("", "/Fm Do BT /T3 9 Tf (a) Tj ET"),
+            stream(form, drawing),
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 9 9] /FontMatrix [1 0 0 1 0 0] \
+             /FirstChar 97 /LastChar 97 /Widths [9] /Encoding << /Differences [97 /a] >> \
+             /CharProcs << /a 7 0 R >> /Resources << /Font << >> >> >>"
+                .to_string(),
+            stream("", letter),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut file = String::from("%PDF-1.7\n");
+        for (i, body) in bodies.iter().enumerate() {
+            file += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+        }
+        file += "trailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        let pdf = hayro_syntax::Pdf::new(file.into_bytes()).unwrap();
+        let page = pdf.pages()[0].raw();
+        let list = page.get::<Dict<'_>>(b"Resources").unwrap();
+        let names = Needs::new(Limits::standalone()).page(page, &list, true)?;
+        let text = |(_, name): &(&[u8], Vec<u8>)| String::from_utf8_lossy(name).into_owned();
+        Some(names.iter().map(text).collect())
+    }
+
+    /// Wathaeq does not look for a font in the list around a drawing that has its own, but other
+    /// readers do. Nobody knows what a broken one uses, so the page keeps everything.
+    #[test]
+    fn a_broken_drawing_with_its_own_list_may_use_anything_of_the_page() {
+        let (good, broken) = ("BT /Theirs 9 Tf (a) Tj ET", "BT /Theirs 9 Tf (never closed");
+        assert_eq!(
+            page_with(good, "0 0 1 1 re f"),
+            Some(vec!["T3".into(), "Theirs".into(), "Fm".into()])
+        );
+        assert_eq!(
+            page_with("", good),
+            Some(vec!["T3".into(), "Theirs".into(), "Fm".into()])
+        );
+        assert_eq!(page_with(broken, ""), None);
+        assert_eq!(page_with("", broken), None);
     }
 
     #[test]
