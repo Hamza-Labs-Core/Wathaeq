@@ -224,3 +224,40 @@ fn a_protected_file_opens_the_window_that_asks() {
     // Without a screen the window itself cannot open, which is another message.
     assert!(!said.contains("Failed to open PDF"), "{said}");
 }
+
+#[test]
+fn books_comments_and_text_exports_use_the_same_cli_input_guards() {
+    let profile = Profile::new();
+    let path = |name: &str| profile.0.join(name).to_str().unwrap().to_owned();
+    let md = path("source.MD");
+    let epub = path("out.epub");
+    let pdf = path("out.pdf");
+    let comments = path("review.annot.json");
+    let edited = path("review.pdf");
+    let xfdf = path("out.xfdf");
+    let html = path("out.html");
+    std::fs::write(&md, "# Heading\n\nReading canary").unwrap();
+    std::fs::write(&comments,br##"{"type":"Annotation","motivation":"commenting","body":{"type":"TextualBody","value":"Review"},"target":"#page=1&xywh=10,20,20,20"}"##).unwrap();
+    let run_ok = |args: &[&str]| {
+        let result = run_in(&profile, args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    run_ok(&["export-epub", "-o", &epub, &md]);
+    run_ok(&["export-pdf", "-o", &pdf, &epub]);
+    run_ok(&["export-text", "--format", "html", "-o", &html, &pdf]);
+    assert!(std::fs::read_to_string(html).unwrap().contains("canary"));
+    run_ok(&["import-comments", "-o", &edited, &pdf, &comments]);
+    run_ok(&["export-comments", "-o", &xfdf, &edited]);
+    assert!(std::fs::read_to_string(xfdf).unwrap().contains("Review"));
+    assert!(!run_in(&profile, ["export-epub", "-o", &md, &md])
+        .status
+        .success());
+    assert_eq!(
+        std::fs::read_to_string(md).unwrap(),
+        "# Heading\n\nReading canary"
+    );
+}

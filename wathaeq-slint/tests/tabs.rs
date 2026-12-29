@@ -102,7 +102,8 @@ fn both_opening_preferences_are_commands_in_an_empty_window_in_either_language()
             let (ui, _tabs, _, _) = common::tabbed(rtl);
             let changes = Rc::new(RefCell::new(Vec::new()));
             let seen = Rc::clone(&changes);
-            ui.global::<Tabs>().on_set_external_tabs(move |on| seen.borrow_mut().push(on));
+            ui.global::<Tabs>()
+                .on_set_external_tabs(move |on| seen.borrow_mut().push(on));
             for name in ["external-windows", "external-tabs"] {
                 let item = wathaeq_slint::palette_items()
                     .into_iter()
@@ -477,7 +478,10 @@ fn waiting(ui: &ViewerWindow) -> SharedString {
 
 /// Drives that answer, except for the file `slow` as long as the flag is not set.
 fn drives(tabs: &TabSet, slow: PathBuf) -> (Arc<AtomicBool>, Arc<Mutex<Vec<PathBuf>>>) {
-    let (awake, asked) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<_>>>::default());
+    let (awake, asked) = (
+        Arc::<AtomicBool>::default(),
+        Arc::<Mutex<Vec<_>>>::default(),
+    );
     let (flag, list) = (Arc::clone(&awake), Arc::clone(&asked));
     tabs.set_drives(move |path| {
         list.lock().unwrap().push(path.to_path_buf());
@@ -512,7 +516,10 @@ fn a_new_file_opens_while_the_drive_of_an_open_one_is_gone() {
         assert_eq!(ui.global::<Tabs>().get_current(), 1);
         assert_eq!(titles(&ui).len(), 2);
         let asked = asked.lock().unwrap();
-        assert!(asked.iter().all(|path| path.ends_with("form.pdf")), "{asked:?}");
+        assert!(
+            asked.iter().all(|path| path.ends_with("form.pdf")),
+            "{asked:?}"
+        );
         let _ = ui.hide();
     });
 }
@@ -541,7 +548,10 @@ fn a_drive_that_is_slow_does_not_hold_up_the_window() {
             tabs.select(0);
             awake.store(true, Ordering::SeqCst);
             wait_until("answer of the drive", || current() == 0);
-            assert_eq!((ui.get_status(), ui.get_error_text()), ("".into(), "".into()));
+            assert_eq!(
+                (ui.get_status(), ui.get_error_text()),
+                ("".into(), "".into())
+            );
             assert!(ui.get_pages() > 0);
             let _ = ui.hide();
 
@@ -1730,7 +1740,10 @@ fn the_tab_goes_along_when_a_later_save_takes_another_name() {
         // A plain save leaves the tab with the file that was opened.
         ui.invoke_organize_save(false, false);
         settle(ui.window());
-        assert_eq!((titles(&ui), tabs.path()), (vec!["a.pdf".to_string()], Some(original.clone())));
+        assert_eq!(
+            (titles(&ui), tabs.path()),
+            (vec!["a.pdf".to_string()], Some(original.clone()))
+        );
 
         let chosen = folder.0.join("y.pdf");
         tabs.save_as(&original, chosen.clone());
@@ -1861,7 +1874,8 @@ fn the_dialog_opens_from_the_button_the_keys_and_the_command() {
             common::key(ui.window(), letter);
             for key in held {
                 let text = key.into();
-                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text });
             }
             assert_eq!(asked.get(), 3 + i);
         }
@@ -1896,5 +1910,23 @@ fn a_note_never_gets_the_words_typed_in_another_file() {
             assert_eq!(texts, [words]);
         }
         let _ = ui.hide();
+    });
+}
+
+#[test]
+fn markdown_opens_in_a_normal_tab_and_suggests_a_separate_pdf() {
+    on_ui_thread(|| {
+        let folder = Folder::new("markdown");
+        let (ui, tabs, _, _) = common::tabbed(true);
+        let path = folder.file("book.MD", b"# Book\n\nSome text");
+        tabs.open(path.clone());
+        settle(ui.window());
+        assert_eq!(ui.get_pages(), 1);
+        assert_eq!(tabs.path(), Some(path.clone()));
+        assert_eq!(
+            tabs.name_to_save().unwrap().1,
+            path.with_file_name("book-edited.pdf")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"# Book\n\nSome text");
     });
 }
