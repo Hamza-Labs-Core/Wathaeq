@@ -231,6 +231,7 @@ fn books_comments_and_text_exports_use_the_same_cli_input_guards() {
     let path = |name: &str| profile.0.join(name).to_str().unwrap().to_owned();
     let md = path("source.MD");
     let epub = path("out.epub");
+    let comic = path("out.cbz");
     let pdf = path("out.pdf");
     let comments = path("review.annot.json");
     let edited = path("review.pdf");
@@ -248,6 +249,15 @@ fn books_comments_and_text_exports_use_the_same_cli_input_guards() {
     };
     run_ok(&["export-epub", "-o", &epub, &md]);
     run_ok(&["export-pdf", "-o", &pdf, &epub]);
+    run_ok(&["export-cbz", "-o", &comic, &pdf]);
+    let limits = wathaeq_core::Limits::attachment();
+    let pages = wathaeq_core::cbz::open_to_pdf(&std::fs::read(comic).unwrap(), limits).unwrap();
+    assert_eq!(
+        wathaeq_core::Document::open(pages, limits)
+            .unwrap()
+            .page_count(),
+        1
+    );
     run_ok(&["export-text", "--format", "html", "-o", &html, &pdf]);
     assert!(std::fs::read_to_string(html).unwrap().contains("canary"));
     run_ok(&["import-comments", "-o", &edited, &pdf, &comments]);
