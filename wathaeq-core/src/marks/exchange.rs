@@ -101,14 +101,11 @@ fn export_pdf_comments(rows: &[Mark], fdf: bool) -> Result<Vec<u8>> {
 
 type Batch = Vec<(usize, NewMark)>;
 fn xfdf(data: &[u8]) -> Option<Batch> {
-    let doc = roxmltree::Document::parse_with_options(
+    let doc = crate::publication::xml(
         std::str::from_utf8(data)
             .ok()?
             .trim_start_matches('\u{feff}'),
-        roxmltree::ParsingOptions {
-            nodes_limit: 100_000,
-            ..Default::default()
-        },
+        100_000,
     )
     .ok()?;
     let root = doc.root_element();

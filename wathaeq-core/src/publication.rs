@@ -12,6 +12,62 @@ pub(crate) fn limit() -> Error {
     Error::BudgetExceeded("publication exceeds reading limits".into())
 }
 
+/// Bound the work of roxmltree's duplicate attribute and namespace checks
+/// before it builds the tree. Leave XML grammar and name validation to it.
+fn check_attributes(mut input: &str) -> Result<()> {
+    'tags: while let Some((_, mut tag)) = input.split_once('<') {
+        for (prefix, end) in [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>"), ("/", ">")] {
+            if let Some(body) = tag.strip_prefix(prefix) {
+                input = body.split_once(end).ok_or_else(invalid)?.1;
+                continue 'tags;
+            }
+        }
+        if tag.starts_with('!') {
+            return Err(invalid());
+        }
+        let mut attributes = 0;
+        let mut namespaces = 0;
+        loop {
+            let end = tag.find(['=', '>']).ok_or_else(invalid)?;
+            if tag.as_bytes()[end] == b'>' {
+                input = &tag[end + 1..];
+                break;
+            }
+            // Before the first '=' the slice also contains the element name.
+            let name = tag[..end]
+                .split_ascii_whitespace()
+                .next_back()
+                .ok_or_else(invalid)?;
+            attributes += 1;
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                namespaces += 1;
+            }
+            if attributes > 4_096 || namespaces > 64 {
+                return Err(limit());
+            }
+            let value = tag[end + 1..].trim_ascii_start();
+            let Some(quote @ ('"' | '\'')) = value.chars().next() else {
+                return Err(invalid());
+            };
+            tag = value[1..].split_once(quote).ok_or_else(invalid)?.1;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn xml(input: &str, nodes_limit: u32) -> Result<roxmltree::Document<'_>> {
+    check_attributes(input)?;
+    roxmltree::Document::parse_with_options(
+        input,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| invalid())
+}
+
 pub(crate) fn traced<T>(
     format: &'static str,
     operation: &'static str,

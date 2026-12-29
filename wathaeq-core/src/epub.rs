@@ -4,7 +4,7 @@ use crate::create::flow::{Flow, Info, Style};
 use crate::publication::{invalid, limit, traced, unpack, Files, MAX_ENTRIES};
 use crate::{BookmarkSpec, ImageFormat, Limits, Result};
 use percent_encoding::percent_decode_str;
-use roxmltree::{Document as Xml, Node, ParsingOptions};
+use roxmltree::{Document as Xml, Node};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -30,15 +30,7 @@ fn source(bytes: &[u8]) -> Result<Cow<'_, str>> {
     }
 }
 fn xml(input: &str) -> Result<Xml<'_>> {
-    Xml::parse_with_options(
-        input,
-        ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 150_000,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| invalid())
+    crate::publication::xml(input, 150_000)
 }
 fn child<'a, 'b>(node: Node<'a, 'b>, tag: &str) -> Result<Node<'a, 'b>> {
     node.children()
@@ -130,11 +122,30 @@ fn navigation(files: &Files, path: &str, ncx: bool, limits: Limits) -> Result<Ve
             }
         })
         .ok_or_else(invalid)?;
-    let mut links = vec![];
-    for node in root
-        .descendants()
-        .filter(|n| n.has_tag_name(if ncx { "navPoint" } else { "a" }))
-    {
+    // Validate the whole TOC before walking any label's descendants. Empty
+    // labels and ignored destinations still consume the candidate budget.
+    let item = if ncx { "navPoint" } else { "a" };
+    let level = if ncx { "navPoint" } else { "ol" };
+    let mut candidates = Vec::new();
+    for node in root.descendants().filter(|n| n.has_tag_name(item)) {
+        if candidates.len() >= limits.max_outline_items {
+            return Err(limit());
+        }
+        // Bound actual nesting even when links occur outside lists. Only
+        // lists (or NCX points) determine the resulting PDF outline level.
+        let mut levels = 0usize;
+        for (depth, ancestor) in node.ancestors().take_while(|&n| n != root).enumerate() {
+            if depth >= limits.max_depth {
+                return Err(limit());
+            }
+            if ancestor.has_tag_name(level) {
+                levels += 1;
+            }
+        }
+        candidates.push((node, levels.saturating_sub(1)));
+    }
+    let mut links = Vec::new();
+    for (node, depth) in candidates {
         let (name, href) = if ncx {
             (
                 child(node, "navLabel")?,
@@ -150,14 +161,6 @@ fn navigation(files: &Files, path: &str, ncx: bool, limits: Limits) -> Result<Ve
         let title = label(name, limits)?;
         if title.is_empty() {
             continue;
-        }
-        let depth = node
-            .ancestors()
-            .filter(|n| n.has_tag_name(if ncx { "navPoint" } else { "ol" }))
-            .count()
-            .saturating_sub(1);
-        if depth >= limits.max_depth || links.len() >= limits.max_outline_items {
-            return Err(limit());
         }
         links.push(Link {
             title,
