@@ -7,76 +7,161 @@ use crate::error::Result;
 use crate::preflight::{preflight_page, PreflightReport};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
 use hayro_syntax::object::Dict;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Leaving out one picture can make room for another to be checked, so this is repeated.
 const ROUNDS: usize = 4;
 /// Largest copy of one page. [`crate::Limits::max_stand_in_bytes`] is for all pages together.
 const MAX_PAGE: usize = 64 * 1024 * 1024;
 
-/// The copies made so far, one place for each page.
+/// The copies that are kept, one place for each page.
+pub(crate) struct StandIns(Mutex<Kept>);
+
+struct Kept {
+    pages: Vec<Place>,
+    /// What the copies in `pages` take together.
+    bytes: usize,
+    /// Counts how often a copy was asked for, to know which was not needed for longest.
+    clock: u64,
+}
+
 #[derive(Default)]
-pub(crate) struct StandIns {
-    pages: Vec<OnceLock<Option<Box<Document>>>>,
-    bytes: AtomicUsize,
+enum Place {
+    /// Not made yet, or freed to make room for others.
+    #[default]
+    Missing,
+    /// No copy helps here, however much room there is.
+    Never,
+    Made {
+        copy: Arc<Document>,
+        size: usize,
+        seen: u64,
+    },
+}
+
+impl Kept {
+    /// The copy of a page, or that there never is one. `None` when it has to be made.
+    fn find(&mut self, page: usize) -> Option<Option<Arc<Document>>> {
+        self.clock += 1;
+        match self.pages.get_mut(page) {
+            Some(Place::Missing) => None,
+            Some(Place::Made { copy, seen, .. }) => {
+                *seen = self.clock;
+                Some(Some(Arc::clone(copy)))
+            }
+            Some(Place::Never) | None => Some(None),
+        }
+    }
+
+    /// Frees the copies that were not needed for longest, until `size` more bytes stay within
+    /// `most`. One that is being drawn stays. False, with nothing freed, if that is not enough.
+    fn make_room(&mut self, size: usize, most: usize) -> bool {
+        let mut idle: Vec<(u64, usize, usize)> = Vec::new();
+        for (page, place) in self.pages.iter().enumerate() {
+            match place {
+                // Others get theirs from here only, and not while this is locked.
+                Place::Made { copy, size, seen } if Arc::strong_count(copy) == 1 => {
+                    idle.push((*seen, page, *size));
+                }
+                _ => {}
+            }
+        }
+        let free: usize = idle.iter().map(|(_, _, size)| size).sum();
+        if (self.bytes - free).saturating_add(size) > most {
+            return false;
+        }
+        idle.sort_unstable();
+        let mut freed = 0usize;
+        for (_, page, old) in idle {
+            if self.bytes.saturating_add(size) <= most {
+                break;
+            }
+            self.pages[page] = Place::Missing;
+            self.bytes -= old;
+            freed += 1;
+        }
+        if freed > 0 {
+            tracing::debug!(
+                freed,
+                bytes = self.bytes,
+                "freed copies of pages not seen lately"
+            );
+        }
+        true
+    }
 }
 
 impl StandIns {
-    /// Count a copy of `size` bytes, if all of them together stay within `most`.
-    fn take(&self, size: usize, most: usize) -> bool {
-        let used = self.bytes.fetch_add(size, Ordering::Relaxed);
-        let fits = used.saturating_add(size) <= most;
-        if !fits {
-            self.bytes.fetch_sub(size, Ordering::Relaxed);
-        }
-        fits
+    pub(crate) fn new(pages: usize) -> Self {
+        Self(Mutex::new(Kept {
+            pages: (0..pages).map(|_| Place::Missing).collect(),
+            bytes: 0,
+            clock: 0,
+        }))
     }
 
-    pub(crate) fn new(pages: usize) -> Self {
-        Self {
-            pages: (0..pages).map(|_| OnceLock::new()).collect(),
-            ..Self::default()
-        }
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Document {
     /// A one-page copy of `page` without the pictures that `report` refused, or `None` when
-    /// they are not all that is wrong with it.
+    /// they are not all that is wrong with it. Copies are kept for the next time, as long as
+    /// they fit in [`crate::Limits::max_stand_in_bytes`]: the one that was not asked for longest
+    /// goes first. While all of them are being drawn there can be no room, and `None` is for
+    /// this time only.
     pub fn without_refused_images(
         &self,
         page: usize,
         report: &PreflightReport,
         cancel: &AtomicBool,
-    ) -> Result<Option<&Document>> {
-        let Some(place) = self.stand_ins.pages.get(page) else {
-            return Ok(None);
-        };
+    ) -> Result<Option<Arc<Document>>> {
         if report.refused_images.is_empty() {
             return Ok(None);
         }
-        if place.get().is_none() {
-            let made = match self.stand_in(page, report, cancel, ROUNDS) {
-                Ok(made) => made,
-                // Asked again when the page is next drawn.
-                Err(_) if cancel.load(Ordering::Relaxed) => {
-                    return Err(crate::Error::Cancelled);
-                }
-                Err(error) => {
-                    tracing::warn!(page, %error, "a page could not be drawn without its refused pictures");
-                    None
-                }
-            };
-            let most = self.limits().max_stand_in_bytes;
-            let made = made.filter(|(_, size)| self.stand_ins.take(*size, most));
-            let size = made.as_ref().map_or(0, |(_, size)| *size);
-            // Another thread may have been faster. Its copy is counted, this one is dropped.
-            if place.set(made.map(|(copy, _)| Box::new(copy))).is_err() {
-                self.stand_ins.bytes.fetch_sub(size, Ordering::Relaxed);
-            }
+        if let Some(known) = self.stand_ins.kept().find(page) {
+            return Ok(known);
         }
-        Ok(place.get().and_then(Option::as_deref))
+        // Other pages can be drawn while this one is made.
+        let made = match self.stand_in(page, report, cancel, ROUNDS) {
+            Ok(made) => made,
+            // Asked again when the page is next drawn.
+            Err(_) if cancel.load(Ordering::Relaxed) => {
+                return Err(crate::Error::Cancelled);
+            }
+            Err(error) => {
+                tracing::warn!(page, %error, "a page could not be drawn without its refused pictures");
+                None
+            }
+        };
+        let mut kept = self.stand_ins.kept();
+        // Another thread may have been faster. Its copy is counted, this one is dropped.
+        if let Some(known) = kept.find(page) {
+            return Ok(known);
+        }
+        let Some((copy, size)) = made else {
+            kept.pages[page] = Place::Never;
+            return Ok(None);
+        };
+        if !kept.make_room(size, self.limits().max_stand_in_bytes) {
+            tracing::warn!(
+                page,
+                size,
+                bytes = kept.bytes,
+                "no room for the copy of a page now"
+            );
+            return Ok(None);
+        }
+        let copy = Arc::new(copy);
+        kept.bytes += size;
+        kept.pages[page] = Place::Made {
+            copy: Arc::clone(&copy),
+            size,
+            seen: kept.clock,
+        };
+        Ok(Some(copy))
     }
 
     fn stand_in(
@@ -88,10 +173,7 @@ impl Document {
     ) -> Result<Option<(Document, usize)>> {
         let pdf = self.raw_pdf();
         let limits = self.limits();
-        let used = self.stand_ins.bytes.load(Ordering::Relaxed);
-        let most = MAX_PAGE
-            .min(limits.max_stand_in_bytes / 2)
-            .min(limits.max_stand_in_bytes.saturating_sub(used));
+        let most = MAX_PAGE.min(limits.max_stand_in_bytes / 2);
         let mut out = PdfBuilder::new();
         let mut copier = PdfCopier::new(pdf, limits);
         // Nothing is copied that would be thrown away.
@@ -201,41 +283,80 @@ mod tests {
         Document::open(pdf.finish(), limits).unwrap()
     }
 
-    /// How many pages get a copy, and how large all copies are.
-    fn copies(most: usize) -> (usize, usize) {
-        let limits = Limits {
+    /// Documents with room for this many bytes of copies.
+    fn with_room(most: usize) -> Document {
+        sample(Limits {
             max_stand_in_bytes: most,
             ..Limits::attachment()
-        };
-        let doc = sample(limits);
+        })
+    }
+
+    fn copy(doc: &Document, page: usize) -> Option<Arc<Document>> {
         let cancel = AtomicBool::new(false);
-        let count = || {
-            let made = |i: &usize| {
-                let page = &doc.raw_pdf().pages()[*i];
-                let report = preflight_page(page, limits, Some(&cancel)).unwrap();
-                assert_eq!(report.refused_images.len(), 1);
-                let copy = doc.without_refused_images(*i, &report, &cancel);
-                copy.unwrap().is_some()
-            };
-            (0..PAGES).filter(made).count()
-        };
-        let made = count();
-        assert_eq!(count(), made, "asked again");
-        (made, doc.stand_ins.bytes.load(Ordering::Relaxed))
+        let raw = &doc.raw_pdf().pages()[page];
+        let report = preflight_page(raw, doc.limits(), Some(&cancel)).unwrap();
+        assert_eq!(report.refused_images.len(), 1);
+        doc.without_refused_images(page, &report, &cancel).unwrap()
+    }
+
+    fn bytes(doc: &Document) -> usize {
+        doc.stand_ins.kept().bytes
+    }
+
+    fn kept(doc: &Document) -> Vec<usize> {
+        let kept = doc.stand_ins.kept();
+        let is_made = |page: &usize| matches!(kept.pages[*page], Place::Made { .. });
+        (0..PAGES).filter(is_made).collect()
+    }
+
+    /// The size of one copy.
+    fn one() -> usize {
+        let doc = with_room(Limits::attachment().max_stand_in_bytes);
+        assert!((0..PAGES).all(|page| copy(&doc, page).is_some()));
+        assert_eq!(kept(&doc).len(), PAGES);
+        let one = bytes(&doc) / PAGES;
+        assert!(one > 10_000);
+        one
+    }
+
+    /// Whoever reads a long file to its end sees all of its pages, and what is kept of those
+    /// before stays within the limit.
+    #[test]
+    fn copies_not_seen_lately_make_room_for_the_next_page() {
+        // Room for three and a half.
+        let most = one() * 7 / 2;
+        let doc = with_room(most);
+        for page in (0..PAGES).chain([0, 1]) {
+            assert!(copy(&doc, page).is_some(), "page {page}");
+            assert!(bytes(&doc) <= most, "page {page}");
+        }
+        assert_eq!(kept(&doc), [0, 1, 5]);
+        // One that is asked for again is not the oldest any more.
+        let again = copy(&doc, 5).unwrap();
+        drop(again);
+        assert!(copy(&doc, 2).is_some());
+        assert_eq!(kept(&doc), [1, 2, 5]);
     }
 
     #[test]
-    fn copies_of_all_pages_together_stay_within_the_limit() {
-        let (all, bytes) = copies(Limits::attachment().max_stand_in_bytes);
-        assert_eq!(all, PAGES);
-        let one = bytes / PAGES;
-        assert!(one > 10_000);
-        // Room for three and a half.
-        let most = one * 7 / 2;
-        let (some, bytes) = copies(most);
-        assert_eq!(some, 3);
-        assert!(bytes <= most);
-        // A page gets half of the limit at most.
-        assert_eq!(copies(one * 3 / 2), (0, 0));
+    fn a_copy_that_is_being_drawn_is_not_freed() {
+        let doc = with_room(one() * 7 / 2);
+        let drawn: Vec<_> = (0..3).map(|page| copy(&doc, page).unwrap()).collect();
+        assert!(copy(&doc, 3).is_none(), "there is no room now");
+        assert_eq!(kept(&doc), [0, 1, 2]);
+        // It is the same copy as long as it is kept.
+        assert!(Arc::ptr_eq(&drawn[1], &copy(&doc, 1).unwrap()));
+        drop(drawn);
+        assert!(copy(&doc, 3).is_some(), "the page is tried again");
+        assert_eq!(kept(&doc), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_page_gets_half_of_the_room_at_most() {
+        let doc = with_room(one() * 3 / 2);
+        for page in (0..PAGES).chain([0]) {
+            assert!(copy(&doc, page).is_none());
+        }
+        assert_eq!((kept(&doc).len(), bytes(&doc)), (0, 0));
     }
 }

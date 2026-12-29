@@ -618,7 +618,7 @@ fn render_pixmap<'a>(
     };
     let skip_interpret = preflight.has_render_violation() && copy.is_none();
     let copy_cache = RenderCache::new();
-    let (raw_page, cache) = match copy {
+    let (raw_page, cache) = match &copy {
         Some(copy) => (&copy.raw_pdf().pages()[0], &copy_cache),
         None => (raw_page, cache),
     };
@@ -958,7 +958,7 @@ fn render_region<'a>(
     };
     let skip_interpret = preflight.has_render_violation() && copy.is_none();
     let copy_cache = RenderCache::new();
-    let (raw_page, cache) = match copy {
+    let (raw_page, cache) = match &copy {
         Some(copy) => (&copy.raw_pdf().pages()[0], &copy_cache),
         None => (raw_page, cache),
     };
