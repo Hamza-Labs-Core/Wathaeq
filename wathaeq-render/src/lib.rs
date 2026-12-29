@@ -225,7 +225,10 @@ where
         Some(list) => {
             for &p in list {
                 if p >= total {
-                    return Err(Error::PageOutOfBounds { page: p, count: total });
+                    return Err(Error::PageOutOfBounds {
+                        page: p,
+                        count: total,
+                    });
                 }
             }
             list.to_vec()
@@ -544,7 +547,10 @@ pub fn render_screen_with_cache<'a>(
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> Result<ScreenRaster> {
-    let options = RenderOptions { rotation, ..Default::default() };
+    let options = RenderOptions {
+        rotation,
+        ..Default::default()
+    };
     render_pixmap(doc, page, scale, 8.0, options, cancel, cache)
 }
 
@@ -617,11 +623,6 @@ fn render_pixmap<'a>(
         None
     };
     let skip_interpret = preflight.has_render_violation() && copy.is_none();
-    let copy_cache = RenderCache::new();
-    let (raw_page, cache) = match &copy {
-        Some(copy) => (&copy.raw_pdf().pages()[0], &copy_cache),
-        None => (raw_page, cache),
-    };
 
     let mut ctx = RenderContext::new(width, height);
     let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
@@ -649,8 +650,7 @@ fn render_pixmap<'a>(
 
         let view_rot_transform = match norm_rot {
             90 => {
-                Affine::translate((width as f64, 0.0))
-                    * Affine::rotate(std::f64::consts::FRAC_PI_2)
+                Affine::translate((width as f64, 0.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2)
             }
             180 => {
                 Affine::translate((width as f64, height as f64))
@@ -663,19 +663,34 @@ fn render_pixmap<'a>(
             _ => Affine::IDENTITY,
         };
 
-        let transform = view_rot_transform
-            * Affine::scale_non_uniform(eff_scale, eff_scale)
-            * raw_page.initial_transform(true).to_kurbo();
-
         let render_settings = RenderSettings::default();
-        render_into(
-            raw_page,
-            cache,
-            &interpreter_settings,
-            &render_settings,
-            &mut ctx,
-            transform,
-        );
+        if let Some(copy) = &copy {
+            let copy_page = &copy.raw_pdf().pages()[0];
+            let copy_cache = RenderCache::new();
+            let transform = view_rot_transform
+                * Affine::scale_non_uniform(eff_scale, eff_scale)
+                * copy_page.initial_transform(true).to_kurbo();
+            render_into(
+                copy_page,
+                &copy_cache,
+                &interpreter_settings,
+                &render_settings,
+                &mut ctx,
+                transform,
+            );
+        } else {
+            let transform = view_rot_transform
+                * Affine::scale_non_uniform(eff_scale, eff_scale)
+                * raw_page.initial_transform(true).to_kurbo();
+            render_into(
+                raw_page,
+                cache,
+                &interpreter_settings,
+                &render_settings,
+                &mut ctx,
+                transform,
+            );
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -957,11 +972,6 @@ fn render_region<'a>(
         None
     };
     let skip_interpret = preflight.has_render_violation() && copy.is_none();
-    let copy_cache = RenderCache::new();
-    let (raw_page, cache) = match &copy {
-        Some(copy) => (&copy.raw_pdf().pages()[0], &copy_cache),
-        None => (raw_page, cache),
-    };
 
     let mut ctx = RenderContext::new(exp_w, exp_h);
     let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1003,15 +1013,8 @@ fn render_region<'a>(
             _ => Affine::IDENTITY,
         };
 
-        let page_transform = view_rot_transform
-            * Affine::scale_non_uniform(eff_scale, eff_scale)
-            * raw_page.initial_transform(true).to_kurbo();
-
         let exp_left = i64::from(region.left) - i64::from(bleed_u32);
         let exp_top = i64::from(region.top) - i64::from(bleed_u32);
-        let tile_transform =
-            Affine::translate((-(exp_left as f64), -(exp_top as f64))) * page_transform;
-
         let render_settings = RenderSettings {
             force_image_interpolation: exact,
             // Both move letters to whole or quarter pixels.
@@ -1019,14 +1022,37 @@ fn render_region<'a>(
             glyph_caching: !exact,
             ..RenderSettings::default()
         };
-        render_into(
-            raw_page,
-            cache,
-            &interpreter_settings,
-            &render_settings,
-            &mut ctx,
-            tile_transform,
-        );
+        if let Some(copy) = &copy {
+            let copy_page = &copy.raw_pdf().pages()[0];
+            let copy_cache = RenderCache::new();
+            let page_transform = view_rot_transform
+                * Affine::scale_non_uniform(eff_scale, eff_scale)
+                * copy_page.initial_transform(true).to_kurbo();
+            let tile_transform =
+                Affine::translate((-(exp_left as f64), -(exp_top as f64))) * page_transform;
+            render_into(
+                copy_page,
+                &copy_cache,
+                &interpreter_settings,
+                &render_settings,
+                &mut ctx,
+                tile_transform,
+            );
+        } else {
+            let page_transform = view_rot_transform
+                * Affine::scale_non_uniform(eff_scale, eff_scale)
+                * raw_page.initial_transform(true).to_kurbo();
+            let tile_transform =
+                Affine::translate((-(exp_left as f64), -(exp_top as f64))) * page_transform;
+            render_into(
+                raw_page,
+                cache,
+                &interpreter_settings,
+                &render_settings,
+                &mut ctx,
+                tile_transform,
+            );
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -1168,9 +1194,10 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
 /// Rec.709 luminance desaturation preserving alpha channel.
 fn apply_grayscale(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
-        let luma = (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
-            .round()
-            .clamp(0.0, 255.0) as u8;
+        let luma =
+            (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
+                .round()
+                .clamp(0.0, 255.0) as u8;
         px[0] = luma;
         px[1] = luma;
         px[2] = luma;
@@ -1398,9 +1425,18 @@ mod export_tests {
             );
             rendered_chars.push(img.rgba);
         }
-        assert_ne!(rendered_chars[0], rendered_chars[1], "'س' and 'ر' must render distinctly");
-        assert_ne!(rendered_chars[0], rendered_chars[2], "'س' and 'ي' must render distinctly");
-        assert_ne!(rendered_chars[1], rendered_chars[2], "'ر' and 'ي' must render distinctly");
+        assert_ne!(
+            rendered_chars[0], rendered_chars[1],
+            "'س' and 'ر' must render distinctly"
+        );
+        assert_ne!(
+            rendered_chars[0], rendered_chars[2],
+            "'س' and 'ي' must render distinctly"
+        );
+        assert_ne!(
+            rendered_chars[1], rendered_chars[2],
+            "'ر' and 'ي' must render distinctly"
+        );
 
         // 1b. Connected-word Arabic contextual joining pixel regressions (`"با"`, `"بلا"`, `"بسب"`,
         //     and isolated vs final Lam-Alef): verify continuous baseline ink across inter-glyph
@@ -1467,7 +1503,8 @@ mod export_tests {
                 let mut last_x: usize = 0;
                 for x in 0..w {
                     let off = (y * w + x) * 4;
-                    let is_dark = img.rgba[off] < 200 || img.rgba[off + 1] < 200 || img.rgba[off + 2] < 200;
+                    let is_dark =
+                        img.rgba[off] < 200 || img.rgba[off + 1] < 200 || img.rgba[off + 2] < 200;
                     if is_dark {
                         if first_x.is_none() {
                             first_x = Some(x);
@@ -1604,8 +1641,7 @@ mod export_tests {
                         assert_eq!((tile.width, tile.height), (w, h));
                         assert!(!tile.partial);
                         for row in 0..h as usize {
-                            let dst =
-                                ((top as usize + row) * full_w as usize + left as usize) * 4;
+                            let dst = ((top as usize + row) * full_w as usize + left as usize) * 4;
                             let src = row * w as usize * 4;
                             stitched[dst..dst + w as usize * 4]
                                 .copy_from_slice(&tile.rgba[src..src + w as usize * 4]);
@@ -1812,7 +1848,10 @@ mod export_tests {
             rpages,
             PdfVal::Dict(vec![
                 (b"Type".to_vec(), PdfVal::name(b"Pages")),
-                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(rpage)])),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(rpage)]),
+                ),
                 (b"Count".to_vec(), PdfVal::Int(1)),
             ]),
         );
@@ -1965,7 +2004,9 @@ mod export_tests {
         )
         .unwrap();
         assert!(zoom_edge.resolution_clamped);
-        assert!(zoom_edge.reasons.contains(&PartialReason::PixelBudgetClamped));
+        assert!(zoom_edge
+            .reasons
+            .contains(&PartialReason::PixelBudgetClamped));
         assert_eq!((zoom_edge.width, zoom_edge.height), (40, 50));
     }
 }
