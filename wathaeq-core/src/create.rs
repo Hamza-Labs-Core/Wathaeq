@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Start an editable document without a source PDF.
+pub(crate) mod flow;
 use crate::image_io::decode_image;
 use crate::sign_picture::{picture_matrix, upright};
 use crate::{Error, Limits, PageSize, PdfBuilder, PdfVal, Result};
@@ -158,10 +159,22 @@ impl Book {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<u8>> {
+    fn finish(self) -> Result<Vec<u8>> {
+        self.finish_with(|_, _, _| {})
+    }
+
+    fn finish_with(
+        mut self,
+        customize: impl FnOnce(&mut PdfBuilder, &[PdfVal], &mut PdfVal),
+    ) -> Result<Vec<u8>> {
         if self.kids.is_empty() {
             return Err(Error::InvalidPdf("no pictures selected".into()));
         }
+        let mut catalog = PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+            (b"Pages".to_vec(), PdfVal::obj_ref(self.tree)),
+        ]);
+        customize(&mut self.pdf, &self.kids, &mut catalog);
         self.pdf.set_object(
             self.tree,
             PdfVal::Dict(vec![
@@ -170,10 +183,7 @@ impl Book {
                 (b"Kids".to_vec(), PdfVal::Array(self.kids)),
             ]),
         );
-        let catalog = self.pdf.try_add_object(PdfVal::Dict(vec![
-            (b"Type".to_vec(), PdfVal::name(b"Catalog")),
-            (b"Pages".to_vec(), PdfVal::obj_ref(self.tree)),
-        ]))?;
+        let catalog = self.pdf.try_add_object(catalog)?;
         self.pdf.set_catalog_id(catalog);
         self.pdf.finish_compact(self.limits)
     }

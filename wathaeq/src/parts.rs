@@ -114,7 +114,16 @@ impl PartsWriter for BesideSource {
     fn exported(&self, source: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
         if !matches!(
             suffix,
-            "export.docx" | "export.xlsx" | "export.pptx" | "protected.pdf" | "archive.pdf"
+            "export.docx"
+                | "export.xlsx"
+                | "export.pptx"
+                | "protected.pdf"
+                | "archive.pdf"
+                | "export.epub"
+                | "export.cbz"
+                | "export.md"
+                | "export.txt"
+                | "export.html"
         ) {
             return Err(ErrorKind::InvalidInput.into());
         }

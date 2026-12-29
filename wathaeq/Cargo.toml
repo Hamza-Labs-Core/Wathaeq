@@ -31,8 +31,12 @@ wathaeq-slint = { workspace = true, features = ["test-probe"] }
 # Finds title-bar controls by their accessible names and drives them with window events.
 i-slint-backend-testing = "=1.19.1"
 
+# OS process counters for the crash and memory integration test only.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Shutdown", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Shutdown", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = "0.6"

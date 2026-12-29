@@ -910,6 +910,17 @@ impl TabSet {
 
     fn load(&self, path: &Path) -> Result<Held, String> {
         let bytes = read_bounded_local_file(path, self.limits).map_err(|e| e.to_string())?;
+        let extension = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        let bytes = wathaeq_core::input_pdf(bytes, extension, self.limits).map_err(|_| {
+            if self.weak.upgrade().is_some_and(|w| w.get_rtl()) {
+                "تعذّر فتح المستند. تحقّق من الصيغة والحجم.".to_owned()
+            } else {
+                "Could not open the document. Check its format and size.".to_owned()
+            }
+        })?;
         match Session::open_with_limits(bytes.clone(), self.limits, name(path)) {
             Ok(session) => Ok(self.held(path, session)),
             Err(Error::PasswordRequired | Error::CertificateRequired { .. }) => {

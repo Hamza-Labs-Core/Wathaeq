@@ -19,6 +19,12 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Keep the unoptimized dev/test profiles, debug assertions and overflow
+      # checks. Omit only symbols and incremental build data on hosted runners.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v6
       - name: Install Linux window and font development packages
@@ -73,6 +79,7 @@ jobs:
           path: ${{ runner.temp }}/drag
           if-no-files-found: warn
       - name: Prepare veraPDF for the PDF/A corpus and conversion tests
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -80,6 +87,46 @@ jobs:
           else
             python3 .github/verapdf.py
           fi
+      - name: Build the debug app
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -j 4 -p wathaeq
+      - name: Check app exits, page eviction and peak memory in debug and release
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          {
+            echo "### Wathaeq peak resident memory ($RUNNER_OS)"
+            echo
+            echo "| Profile | CLI max (MiB) | PDF/A export (MiB) | Slint viewer (MiB) | Range (MiB) |"
+            echo "|:---|---:|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Run both profiles even on a crash. Require a measured row from
+          # each one so a filter matching zero tests cannot turn the gate green.
+          result=0
+          check_profile() {
+            local profile="$1"
+            shift
+            cargo test --locked -j 4 -p wathaeq --test crash_and_memory "$@" -- --ignored --nocapture || result=1
+            if ! grep -Fq "| $profile |" "$GITHUB_STEP_SUMMARY"; then
+              echo "| $profile | Failed | — | — | — |" >> "$GITHUB_STEP_SUMMARY"
+              result=1
+            fi
+          }
+          check_profile Debug
+          check_profile Release --release
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            printf '\nThe PDF/A command peak can include the veraPDF validator.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$result"
+      - name: Test the workspace with debug assertions and overflow checks
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo test --locked --workspace -j 4 --no-fail-fast
+      - name: Free space for the release test binaries
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo clean --profile dev -p wathaeq -p wathaeq-core -p wathaeq-render -p wathaeq-slint
       - run: cargo test --release --locked -j 4 --no-fail-fast
         if: ${{ !cancelled() }}
         env:

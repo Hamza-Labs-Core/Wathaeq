@@ -600,6 +600,12 @@ export component CommentsPanel inherits Rectangle {
         VerticalLayout {
             padding: 5px;
             spacing: 4px;
+            if Markup.can-share: IconLabelButton {
+                icon: AppIcons.export;
+                label: root.rtl ? "تصدير تعليقات الويب (W3C)" : "Export W3C Web Annotations";
+                enabled: root.enabled && Markup.cards.length > 0;
+                clicked => { Markup.choose-comments(3); }
+            }
             ComboBox {
                 enabled: root.enabled;
                 accessible-label: root.rtl ? "أدوات الرسم والختم" : "Drawing and stamp tools";

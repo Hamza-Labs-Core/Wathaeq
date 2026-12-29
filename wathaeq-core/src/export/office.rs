@@ -2,6 +2,7 @@
 //! Editable, offline Office Open XML. One logical reading and one geometry
 //! pass feed the three writers. No macros, external relationships or formulas.
 
+pub(super) mod epub;
 mod slides;
 mod word;
 mod workbook;

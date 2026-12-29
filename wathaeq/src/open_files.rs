@@ -20,15 +20,19 @@ const MOST: usize = 50;
 fn pick(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     let Some(win) = weak.upgrade() else { return };
     let title = if win.get_rtl() {
-        "اختيار ملفات PDF"
+        "اختيار مستندات وكتب"
     } else {
-        "Choose PDF files"
+        "Choose documents and books"
     };
     let asking = asking::for_file(&win);
     let dialog = rfd::AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(title)
+        .add_filter("PDF, EPUB, CBZ, Markdown", &["pdf", "epub", "cbz", "md"])
         .add_filter("PDF", &["pdf"])
+        .add_filter("EPUB", &["epub"])
+        .add_filter("CBZ", &["cbz"])
+        .add_filter("Markdown", &["md"])
         .pick_files();
     let tabs = Rc::clone(tabs);
     let _ = slint::spawn_local(async move {

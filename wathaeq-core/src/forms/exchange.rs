@@ -257,14 +257,11 @@ impl Batch {
         Some(())
     }
     fn xfdf(&mut self, bytes: &[u8]) -> Option<()> {
-        let xml = roxmltree::Document::parse_with_options(
+        let xml = crate::publication::xml(
             std::str::from_utf8(bytes)
                 .ok()?
                 .trim_start_matches('\u{feff}'),
-            roxmltree::ParsingOptions {
-                nodes_limit: 150_000,
-                ..Default::default()
-            },
+            150_000,
         )
         .ok()?;
         let root = xml.root_element();
