@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Interchange of sticky notes and text markup in PDF user space.
 use super::*;
+mod web;
+use crate::publication::traced;
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use std::fmt::Write;
+pub use web::export_web;
 
 /// Maximum size of an interchange file, on disk.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -39,6 +42,12 @@ fn numbers(v: impl Iterator<Item = f64>, sep: &str) -> String {
 
 /// Export the supported top-level annotations in display order.
 pub fn export(rows: &[Mark], fdf: bool) -> Result<Vec<u8>> {
+    traced(if fdf { "fdf" } else { "xfdf" }, "export", || {
+        export_pdf_comments(rows, fdf)
+    })
+}
+
+fn export_pdf_comments(rows: &[Mark], fdf: bool) -> Result<Vec<u8>> {
     let mut out = String::from(if fdf {
         "%FDF-1.2\n1 0 obj\n<< /FDF << /Annots [\n"
     } else {
@@ -276,15 +285,30 @@ fn identity(
 
 /// Merge a complete batch as one undoable edit, ignoring annotations already present.
 pub fn import(edit: &mut EditSession, data: &[u8]) -> Result<usize> {
-    if data.len() > MAX_BYTES {
-        return Err(bad());
-    }
-    let mut rows = if data.starts_with(b"%FDF-") {
-        fdf(data)
+    let input_size = data.len();
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let format = if data.starts_with(b"%FDF-") {
+        "fdf"
+    } else if data.trim_ascii_start().starts_with(b"{") {
+        "annot.json"
     } else {
-        xfdf(data)
-    }
-    .ok_or_else(bad)?;
+        "xfdf"
+    };
+    traced(format, "import", || {
+        if input_size > MAX_BYTES {
+            return Err(bad());
+        }
+        let rows = match format {
+            "fdf" => fdf(data),
+            "annot.json" => web::parse(edit.live_document()?.as_ref(), data),
+            _ => xfdf(data),
+        }
+        .ok_or_else(bad)?;
+        merge(edit, rows)
+    })
+}
+
+fn merge(edit: &mut EditSession, mut rows: Batch) -> Result<usize> {
     if rows.is_empty() {
         return Err(bad());
     }
