@@ -23,10 +23,18 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     let ui = win.global::<Markup>();
     ui.set_can_share(true);
     let weak = win.as_weak();
+    let source = Rc::downgrade(tabs);
     ui.on_choose_comments(move |mode| {
         let Some(win) = weak.upgrade() else { return };
+        let Some(input) = source.upgrade().and_then(|tabs| tabs.path()) else {
+            return;
+        };
         let rtl = win.get_rtl();
-        let asking = crate::asking::for_file(&win);
+        let asking = if mode == 0 {
+            crate::asking::for_file(&win)
+        } else {
+            crate::asking::for_place(&win)
+        };
         let dialog = rfd::AsyncFileDialog::new().set_parent(&win.window().window_handle());
         let dialog = match mode {
             0 => dialog
@@ -35,7 +43,7 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
                 } else {
                     "Import comments"
                 })
-                .add_filter("XFDF, FDF", &["xfdf", "fdf"]),
+                .add_filter("XFDF, FDF, W3C Web Annotation", &["xfdf", "fdf", "json"]),
             1 => dialog
                 .set_title(if rtl {
                     "تصدير التعليقات"
@@ -44,6 +52,14 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
                 })
                 .add_filter("XFDF, FDF", &["xfdf", "fdf"])
                 .set_file_name("comments.xfdf"),
+            3 => dialog
+                .set_title(if rtl {
+                    "تصدير تعليقات الويب (W3C)"
+                } else {
+                    "Export W3C Web Annotations"
+                })
+                .add_filter("W3C Web Annotation", &["json"])
+                .set_file_name("comments.annot.json"),
             _ => dialog
                 .set_title(if rtl {
                     "حفظ الملخص"
@@ -54,6 +70,7 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
                 .set_file_name("comments.html"),
         };
         let weak = weak.clone();
+        let source = source.clone();
         let _ = slint::spawn_local(async move {
             let file = if mode == 0 {
                 dialog.pick_file().await
@@ -62,6 +79,20 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
             };
             drop(asking);
             if let (Some(file), Some(win)) = (file, weak.upgrade()) {
+                if source.upgrade().and_then(|tabs| tabs.path()).as_ref() != Some(&input) {
+                    return;
+                }
+                if mode != 0 && crate::check_output_not_input(&[input], file.path()).is_err() {
+                    win.set_error_text(
+                        if rtl {
+                            "اختر ملفًا آخر لحفظ التعليقات."
+                        } else {
+                            "Choose another file for the comments."
+                        }
+                        .into(),
+                    );
+                    return;
+                }
                 if let Some(path) = file.path().to_str() {
                     win.global::<Markup>().invoke_exchange(mode, path.into());
                 }

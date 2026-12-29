@@ -2536,6 +2536,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ),
     ("layers", "Layers", "الطبقات", "", false),
     ("about", "About Wathaeq", "حول وثائق", "", false),
+    (
+        "books",
+        "Export EPUB, CBZ, Markdown, text or HTML",
+        "تصدير إلى EPUB أو CBZ أو Markdown أو نص أو HTML",
+        "",
+        false,
+    ),
 ];
 
 /// This app in the Maktab suite.
@@ -2616,7 +2623,8 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 21] = [
+const TAB_COMMANDS: [&str; 22] = [
+    "books",
     "office",
     "archive",
     "recipients",

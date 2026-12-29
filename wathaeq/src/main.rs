@@ -81,7 +81,12 @@ const USAGE: &str = "Usage:
   wathaeq batch (--steps <steps> | --workflow <file>) [--save <new file>] [-o <folder> <files or folders>...] [--lang=ar]
   wathaeq verify-cert input.pdf [--ca roots.pem] [--lang=ar]
   wathaeq sign-cert input.pdf --cert chain.pem --key private.pem --output new.pdf [--reason text] [--location text] [--visible]
-  wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
+  wathaeq [--lang=ar|en] [--password <pw>] [file.pdf|file.epub|file.cbz|file.md]
+  wathaeq export-pdf -o <new.pdf> <document>
+  wathaeq <export-epub|export-cbz|export-pdfa> [--allow-decrypt] -o <new file> <document>
+  wathaeq export-text --format txt|md|html -o <new file> <document>
+  wathaeq export-comments -o <comments.xfdf|comments.annot.json> <document>
+  wathaeq import-comments -o <new.pdf> <document> <comments.xfdf|comments.annot.json>
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
   wathaeq <ocr|rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-office|export-text|extract-images|impose> [options]";
 
@@ -100,6 +105,12 @@ const SUBCOMMANDS: &[&str] = &[
     "replace",
     "page-labels",
     "export-images",
+    "export-pdf",
+    "export-epub",
+    "export-cbz",
+    "export-pdfa",
+    "export-comments",
+    "import-comments",
     "export-office",
     "export-text",
     "extract-images",
@@ -926,6 +937,10 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "--transparent",
             "--grayscale",
         ],
+        "export-epub" | "export-cbz" | "export-pdfa" | "export-comments" => {
+            &["-o", "--password", "--allow-decrypt"]
+        }
+        "export-pdf" | "import-comments" => &["-o", "--password"],
         "export-office" => &["-o", "--password", "--format", "--allow-decrypt"],
         "export-text" => &["-o", "--password", "--pages", "--format"],
         "extract-images" => &["-o", "--password", "--pages"],
@@ -1097,6 +1112,18 @@ fn signing_diagnostics_do_not_echo_arguments() {
     for ar in [false, true] {
         assert!(!failure.message(ar).contains(&marker));
     }
+}
+
+fn input_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+}
+
+fn read_document(path: &Path, limits: Limits) -> Result<Vec<u8>, String> {
+    let data = read_bounded(path, limits.max_input_bytes).map_err(|e| e.to_string())?;
+    wathaeq_core::input_pdf(data, input_extension(path), limits)
+        .map_err(|_| "Could not open document. Check the format and size.".to_owned())
 }
 
 fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
@@ -2012,7 +2039,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     return Err("unsupported --format value (expected png, jpeg, webp)".to_string());
                 }
             };
-            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let bytes = read_document(inp, limits)?;
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             let pages = match &pages_spec {
@@ -2061,6 +2088,77 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             Ok(msg)
         }
+        "export-pdf" | "export-epub" | "export-cbz" | "export-pdfa" | "import-comments"
+        | "export-comments" => {
+            use wathaeq_core::marks::exchange;
+            check_output_not_input(&inputs, &out_path)?;
+            let input = if subcmd == "import-comments" {
+                if inputs.len() != 2 {
+                    return Err("expected one document and one comment file".into());
+                }
+                &inputs[0]
+            } else {
+                require_single_input(subcmd, &inputs)?
+            };
+            let bytes = read_document(input, limits)?;
+            if subcmd == "export-pdf" {
+                // Imported publications already are complete PDFs. Preserve existing
+                // signatures and encryption when the source itself is a PDF.
+                Document::open_with_password(bytes.clone(), &password, limits)
+                    .map_err(|e| e.to_string())?;
+                write_pdf_safely(&inputs, &out_path, &bytes)?;
+                tracing::info!(
+                    format = "pdf",
+                    operation = "export",
+                    success = true,
+                    "saved document copy"
+                );
+                return Ok("Saved PDF copy".into());
+            }
+            let mut edit = EditSession::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            let stop = AtomicBool::new(false);
+            check_doc_rewrite_allowed(edit.base_document(), allow_decrypt)?;
+            if subcmd != "import-comments" && !edit.may_copy() {
+                return Err("This file restricts copying.".into());
+            }
+            let output = match subcmd {
+                "export-epub" => wathaeq_core::epub::export_epub(edit.base_document()),
+                "export-cbz" => wathaeq_render::formats::comic(edit.base_document(), &stop),
+                "export-pdfa" => wathaeq_render::formats::archive(&edit, allow_decrypt, &stop)
+                    .map(|archive| archive.bytes)
+                    .map_err(|_| {
+                        Error::InvalidPdf(
+                            "PDF/A-2b verification failed. Check Java and WATHAEQ_VERAPDF_JAR."
+                                .into(),
+                        )
+                    }),
+                "export-comments" => {
+                    let (rows, capped) = edit.marks();
+                    if capped {
+                        return Err("Too many comments to export.".into());
+                    }
+                    match input_extension(&out_path).to_ascii_lowercase().as_str() {
+                        "json" => exchange::export_web(edit.base_document(), &rows),
+                        "xfdf" => exchange::export(&rows, false),
+                        "fdf" => exchange::export(&rows, true),
+                        _ => return Err("expected .annot.json, .xfdf or .fdf".into()),
+                    }
+                }
+                _ => {
+                    if edit.comment_notice().is_refusal() {
+                        return Err("This document cannot accept comments.".into());
+                    }
+                    let data =
+                        read_bounded(&inputs[1], exchange::MAX_BYTES).map_err(|e| e.to_string())?;
+                    exchange::import(&mut edit, &data).map_err(|e| e.to_string())?;
+                    edit.save_checked(save_options).map(noted)
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            write_pdf_safely(&inputs, &out_path, &output)?;
+            Ok("Saved a new copy".into())
+        }
         "export-office" => {
             use wathaeq_core::export::{export_office, OfficeFormat};
             let input = require_single_input(subcmd, &inputs)?;
@@ -2075,7 +2173,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 &format_str
             })
             .ok_or_else(|| "expected docx, xlsx or pptx".to_string())?;
-            let bytes = read_bounded(input, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let bytes = read_document(input, limits)?;
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             check_doc_rewrite_allowed(&doc, allow_decrypt)?;
@@ -2098,7 +2196,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     return Err("unsupported --format value (expected txt, md, html)".to_string());
                 }
             };
-            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let bytes = read_document(inp, limits)?;
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             let pages = match &pages_spec {
@@ -2118,7 +2216,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
         "extract-images" => {
             let inp = require_single_input(subcmd, &inputs)?;
             check_output_not_input(&inputs, &out_path)?;
-            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let bytes = read_document(inp, limits)?;
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             let pages = match &pages_spec {
@@ -2439,6 +2537,17 @@ fn run() -> ExitCode {
         return show(&win, &tabs, owner);
     };
 
+    let bytes = match wathaeq_core::input_pdf(bytes, input_extension(&file_path), limits) {
+        Ok(data) => data,
+        Err(_) => {
+            report(if arabic.unwrap_or(false) {
+                "تعذّر فتح المستند. تحقّق من الصيغة والحجم."
+            } else {
+                "Could not open the document. Check its format and size."
+            });
+            return ExitCode::from(1);
+        }
+    };
     let password = cli.password.as_deref();
 
     if let Some(out_png) = cli.render_png {

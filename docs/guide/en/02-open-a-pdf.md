@@ -19,6 +19,16 @@ Choose a command on the welcome screen or the toolbar. You can also press <kbd>C
 
 A path in quotes works too. The largest file is 512 MB.
 
+## Open books and Markdown
+
+Press <kbd>Ctrl+O</kbd> and choose a PDF, an EPUB 2 or 3 book, a CBZ comic or a UTF-8 Markdown file. You can also drop it into the reader. Each file opens in a separate tab.
+
+Wathaeq lays out the text locally. The book’s contents or the Markdown headings become bookmarks. Styles and page breaks may differ from the original. Scripts stay inactive and remote pictures are skipped. CBZ pages follow the numbers in their names, so page 2 comes before page 10. Each PNG, JPEG or WebP picture becomes a page.
+
+Search and add comments as usual. Choose **Save As** to keep a PDF copy in a location you choose. Keep the original if you want to edit the Markdown or book later. From a terminal, use `wathaeq export-pdf -o book.pdf book.epub`.
+
+Markdown files can be up to 16 MiB. EPUB and CBZ archives can contain up to 8,192 entries with a total expanded size of 256 MiB and up to 64 MiB per entry. Encrypted archives and unsafe entry names cannot be opened.
+
 ## Open a recent file
 
 When Wathaeq is open with no file, **Recent files** lists the files you opened last, newest first, also those you saved under a new name.

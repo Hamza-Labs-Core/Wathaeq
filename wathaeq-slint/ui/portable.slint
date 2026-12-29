@@ -29,9 +29,10 @@ export component PortablePanel inherits VerticalLayout {
     private property <int> wanted: Portable.wanted;
     function take() {
         if self.wanted != 0 {
-            self.reveal(self.wanted == 2 ? check.y + check-row.y : self.wanted == 3 ? add.y + add-row.y : 0px);
+            self.reveal(self.wanted == 4 ? book.y + book-row.y : self.wanted == 2 ? check.y + check-row.y : self.wanted == 3 ? add.y + add-row.y : 0px);
             if self.wanted == 2 { check.focus-button(); }
             else if self.wanted == 3 { add.focus-button(); }
+            else if self.wanted == 4 { book.focus-button(); }
             else { word.focus-button(); }
             Portable.wanted = 0;
         }
@@ -70,6 +71,54 @@ export component PortablePanel inherits VerticalLayout {
             label: Tokens.rtl ? "باوربوينت (PPTX)" : "PowerPoint (PPTX)";
             icon: AppIcons.export;
             clicked => { Portable.run("pptx"); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+    Note {
+        font-weight: 600;
+        text: Tokens.rtl ? "الكتب والنصوص" : "Books and text";
+    }
+    Note {
+        text: Tokens.rtl ? "تتغيّر الأسطر في EPUB لتلائم الشاشة. يحفظ CBZ كل صفحة كصورة. تحتاج المستندات الممسوحة إلى تعرّف على النص قبل تصديره." : "EPUB text reflows to fit the screen. CBZ saves each page as a picture. For text exports, recognize the text in scans first.";
+    }
+    book-row := Across {
+        book := IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "كتاب إلكتروني (EPUB)" : "E-book (EPUB)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("epub"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "كتاب مصوّر (CBZ)" : "Comic book (CBZ)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("cbz"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "ماركداون (MD)" : "Markdown (MD)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("md"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "نص عادي (TXT)" : "Plain text (TXT)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("txt"); }
+        }
+    }
+    Across {
+        IconLabelButton {
+            enabled: root.ready;
+            label: Tokens.rtl ? "صفحة ويب (HTML)" : "Web page (HTML)";
+            icon: AppIcons.export;
+            clicked => { Portable.run("html"); }
         }
     }
     Rectangle { height: 1px; background: Tokens.border-card; }

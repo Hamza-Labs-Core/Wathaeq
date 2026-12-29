@@ -1063,11 +1063,11 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "page-numbers" { root.organize(); if root.organize-mode { root.inspector-open = true; Numbering.wanted = 1; } }
         else if id == "split" { root.organize(); if root.organize-mode { root.inspector-open = true; Splitting.wanted = 1; } }
         else if id == "sanitize" { root.organize(); if root.organize-mode { root.inspector-open = true; Cleaning.wanted = 1; } }
-        else if id == "office" || id == "archive" || id == "recipients" {
+        else if id == "books" || id == "office" || id == "archive" || id == "recipients" {
             root.organize();
             if root.organize-mode {
                 root.inspector-open = true;
-                Portable.wanted = id == "office" ? 1 : id == "archive" ? 2 : 3;
+                Portable.wanted = id == "books" ? 4 : id == "office" ? 1 : id == "archive" ? 2 : 3;
             }
         }
         else if id == "smaller" { root.organize(); if root.organize-mode { root.inspector-open = true; Shrinking.wanted = 1; } }

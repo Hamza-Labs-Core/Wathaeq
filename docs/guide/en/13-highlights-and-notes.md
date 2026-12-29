@@ -124,3 +124,11 @@ Open **Comments** and use <kbd>Tab</kbd> to reach **Find text or author**. Use @
 - Open another copy with the same page order and choose **Import comments**. Clear filters to review the result. Matching comments are skipped. Undo reverses the batch. Save the PDF to keep the changes.
 
 The list shows up to 5,000 comments. Import accepts files up to 16 MiB.
+
+## Share W3C Web Annotations
+
+In **Comments**, choose **Export W3C Web Annotations** to save the visible notes and text markup in `comments.annot.json`. Choose **Export comments** for XFDF. The file includes comment text, author names and locations. Review it before sharing.
+
+Open the matching document and choose **Import comments** for either format. Keep the same page sizes and order. Web annotations use page numbers starting at 1 and rectangles measured from the top left. Other readers may show one bounding box for several highlighted lines.
+
+From a terminal, use `wathaeq export-comments -o review.annot.json book.pdf` and `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. Use `review.xfdf` for XFDF.

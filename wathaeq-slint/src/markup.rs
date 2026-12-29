@@ -1887,6 +1887,11 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 .to_ascii_lowercase();
             let data = match (mode, ext.as_str()) {
                 (1, "xfdf" | "fdf") => exchange::export(&rows, ext == "fdf").ok(),
+                (1 | 3, "json") => s
+                    .edit
+                    .live_document()
+                    .and_then(|doc| exchange::export_web(&doc, &rows))
+                    .ok(),
                 (2, "html") => Some(summary(&rows, rtl)),
                 _ => None,
             };

@@ -74,3 +74,14 @@ Press <kbd>Ctrl+K</kbd> and choose **Export to Word, Excel or PowerPoint**. Use 
 Arabic paragraphs start on the right. Sheets with mostly Arabic text run from right to left. Check column boundaries, reading order and picture positions, especially on complex pages. Recognize the text in scans before exporting editable text.
 
 In a terminal, use `wathaeq export-office --format docx -o report.docx report.pdf`. For spreadsheets and slides, change both occurrences of `docx` to `xlsx` or `pptx`. Only use `--allow-decrypt` for a protected input when you have permission to save an unencrypted copy.
+
+## Export books, text and archival copies
+
+Press <kbd>Ctrl+K</kbd>, type **EPUB** and choose **Export EPUB, CBZ, Markdown, text or HTML**. Press <kbd>Tab</kbd> to reach the format and <kbd>Enter</kbd> to save a new copy. Look beside the original for a name such as `report-export.epub`.
+
+- **E-book (EPUB)** creates an EPUB 3 book with reflowable text, pictures and a table of contents. Check the reading order and picture positions.
+- **Comic book (CBZ)** saves each page as a PNG picture. Text in those pictures cannot be searched.
+- **Markdown (MD)**, **Plain text (TXT)** and **Web page (HTML)** export the text. Use text recognition first for scans.
+- For an archival copy, choose **Check or save PDF/A** in the command field, then **Save PDF/A-2b copy**. This requires Java and a local veraPDF CLI JAR configured with `WATHAEQ_VERAPDF_JAR`. Wathaeq saves the copy only if validation passes. The copy drops signatures and encryption and may use page images.
+
+From a terminal, use `wathaeq export-epub -o book.epub book.md`, `wathaeq export-cbz -o comic.cbz comic.pdf`, `wathaeq export-text --format md -o notes.md book.epub` or `wathaeq export-pdfa -o archive.pdf book.pdf`. Replace `md` with `txt` or `html` for the other text formats.

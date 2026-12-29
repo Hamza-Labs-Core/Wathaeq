@@ -167,31 +167,7 @@ impl Job {
                 if !archive::available() {
                     return unavailable();
                 }
-                let copy = archive::convert(&self.edit, self.consent, &self.stop, &|doc, index| {
-                    let page = wathaeq_render::render_checked(
-                        doc,
-                        index,
-                        2.5,
-                        Default::default(),
-                        &self.stop,
-                    )?;
-                    let (pixels, trailing) = page.rgba.as_chunks::<4>();
-                    if page.partial
-                        || !trailing.is_empty()
-                        || (page.width as usize).checked_mul(page.height as usize)
-                            != Some(pixels.len())
-                    {
-                        return Err(Error::InvalidPdf("incomplete page".into()));
-                    }
-                    Ok(wathaeq_core::DecodedImage {
-                        width: page.width,
-                        height: page.height,
-                        color: wathaeq_core::ImageColor::Rgb,
-                        pixels: pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect(),
-                        alpha: None,
-                        raw_jpeg: None,
-                    })
-                });
+                let copy = wathaeq_render::formats::archive(&self.edit, self.consent, &self.stop);
                 let Ok(copy) = copy else {
                     return failed(
                         "Could not verify a complete PDF/A-2b copy. Nothing was saved.",
@@ -200,6 +176,25 @@ impl Job {
                 };
                 rendered = copy.rendered;
                 ("archive.pdf".into(), copy.bytes)
+            }
+            kind @ ("epub" | "cbz" | "md" | "txt" | "html") => {
+                use wathaeq_core::{export_text, TextExportFormat};
+                if !self.edit.may_copy() {
+                    return failed("This file restricts copying.", "هذا الملف يقيّد النسخ.");
+                }
+                let Ok(bytes) = self.edit.live_document().and_then(|doc| {
+                    let format = match kind {
+                        "epub" => return wathaeq_core::epub::export_epub(&doc),
+                        "cbz" => return wathaeq_render::formats::comic(&doc, &self.stop),
+                        "md" => TextExportFormat::Markdown,
+                        "html" => TextExportFormat::Html,
+                        _ => TextExportFormat::PlainText,
+                    };
+                    export_text(&doc, None, format).map(String::into_bytes)
+                }) else {
+                    return error();
+                };
+                (format!("export.{kind}"), bytes)
             }
             kind => {
                 let Some(format) = OfficeFormat::parse(kind) else {
