@@ -271,3 +271,22 @@ fn books_comments_and_text_exports_use_the_same_cli_input_guards() {
         "# Heading\n\nReading canary"
     );
 }
+
+#[test]
+fn archive_command_never_publishes_without_local_validation() {
+    let profile = Profile::new();
+    let md = profile.0.join("archive.md");
+    let archive = profile.0.join("archive.pdf");
+    std::fs::write(&md, "# Reading").unwrap();
+    let result = profile
+        .command()
+        .env("WATHAEQ_VERAPDF_JAR", profile.0.join("missing.jar"))
+        .args(["export-pdfa", "-o"])
+        .arg(&archive)
+        .arg(md)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!archive.exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("PDF/A-2b"));
+}

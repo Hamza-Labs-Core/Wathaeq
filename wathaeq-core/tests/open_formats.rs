@@ -220,3 +220,52 @@ fn annotation_page_and_xfdf_share_geometry_deduplication_and_undo() {
     assert_eq!(exchange::import(&mut dest, standalone).unwrap(), 1);
     assert_eq!(dest.marks().0[0].quads[0][1], 777.);
 }
+
+#[test]
+fn chapters_resolve_fragments_after_pagination_and_reject_escaping_references() {
+    let limits = Limits::attachment();
+    let chapter = format!(
+        r#"<html><body>{}<h2 id="start">Start here</h2></body></html>"#,
+        "<p>Another paragraph</p>".repeat(90)
+    );
+    let doc = Document::open(
+        epub::open_to_pdf(&book(3, &chapter), limits).unwrap(),
+        limits,
+    )
+    .unwrap();
+    assert!(doc.reads_from_right());
+    assert!(doc.outline()[0].page.unwrap() > 0);
+    assert_eq!(doc.outline()[1].page, Some(doc.page_count() - 1));
+    let escape = r#"<html><body><p>content</p><img src="%2e%2e/../../outside.png"/></body></html>"#;
+    assert!(epub::open_to_pdf(&book(3, escape), limits).is_err());
+}
+
+#[test]
+fn an_empty_pdf_page_survives_an_epub_round_trip() {
+    let limits = Limits::attachment();
+    let blank = create::blank(2, PageSize::Letter, limits).unwrap();
+    let doc = Document::open(blank, limits).unwrap();
+    let book = epub::export_epub(&doc).unwrap();
+    let bytes = epub::open_to_pdf(&book, limits).unwrap();
+    assert_eq!(Document::open(bytes, limits).unwrap().page_count(), 2);
+}
+
+#[test]
+fn web_annotations_use_display_points_on_rotated_pages() {
+    let limits = Limits::attachment();
+    let blank = create::blank(1, PageSize::Letter, limits).unwrap();
+    let mut edit = EditSession::open(blank, limits).unwrap();
+    edit.rotate_pages(&[0], 90).unwrap();
+    let json=br##"{"type":"Annotation","motivation":"highlighting","target":{"type":"SpecificResource","source":"urn:example:doc","selector":{"type":"FragmentSelector","value":"page=1&xywh=30,40,60,20"}}}"##;
+    assert_eq!(exchange::import(&mut edit, json).unwrap(), 1);
+    let doc = edit.live_document().unwrap();
+    let rect = doc.quad_display(0, &edit.marks().0[0].quads[0]).unwrap();
+    assert_eq!((rect.x, rect.y, rect.w, rect.h), (30., 40., 60., 20.));
+    let data = exchange::export_web(&doc, &edit.marks().0).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert!(value["items"][0]["id"].is_string());
+    assert_eq!(
+        value["items"][0]["target"]["selector"]["value"],
+        "#page=1&xywh=30,40,60,20"
+    );
+}
