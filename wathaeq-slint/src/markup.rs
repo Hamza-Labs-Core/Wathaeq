@@ -239,11 +239,18 @@ impl Session {
         pending.iter().filter(changes).cloned().collect()
     }
 
+    /// The document as its copy keeps it while nothing waits for an answer.
+    pub(crate) fn to_keep(&self) -> EditSession {
+        let mut copy = self.edit.snapshot();
+        copy.set_pending_marks(self.marked.to_keep());
+        copy
+    }
+
     /// The document as its copy keeps it, in case the app stops: with the words that wait for
     /// the answer to a question. This document stays as it is, and so does the question. `None`
     /// when that is nothing more than the file has. Also whether all that waits is in there.
     pub(crate) fn with_waiting(&mut self, author: &str) -> (Option<EditSession>, bool) {
-        let mut copy = self.edit.snapshot();
+        let mut copy = self.to_keep();
         let before = copy.revision();
         let mut whole = true;
         for action in self.waiting() {
@@ -269,7 +276,7 @@ impl Session {
                 _ => false,
             };
         }
-        let has_work = self.edit.is_dirty() || copy.revision() != before;
+        let has_work = self.edit.is_dirty() || self.marked.is_unused() || copy.revision() != before;
         (has_work.then_some(copy), whole)
     }
 

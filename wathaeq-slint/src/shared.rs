@@ -56,6 +56,23 @@ pub fn in_arabic() -> bool {
     settings::look().is_some_and(|look| look.rtl)
 }
 
+/// What the Settings window says too when a choice could not be kept, in English and Arabic.
+const NOT_KEPT: [&str; 2] = [
+    "Changed in this app only. It could not be saved for the other Maktab apps.",
+    "تغيّر في هذا التطبيق فقط. تعذّر حفظه لباقي تطبيقات مكتب.",
+];
+
+/// Say after a command that its choice counts here only, until one is kept again.
+pub(crate) fn say_kept(win: &ViewerWindow, kept: bool) {
+    if !kept {
+        tracing::warn!("a choice could not be kept for the other apps");
+        // The command can just have changed the language.
+        win.set_error_text(NOT_KEPT[usize::from(win.get_rtl())].into());
+    } else if NOT_KEPT.contains(&win.get_error_text().as_str()) {
+        win.set_error_text("".into());
+    }
+}
+
 /// A version from before the shared settings closed for the update to this one, with these on
 /// screen. They count only where no Maktab app has a choice yet. That version always started light
 /// and in English, whatever the system said, so only dark and Arabic were chosen by someone.

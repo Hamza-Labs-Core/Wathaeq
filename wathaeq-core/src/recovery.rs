@@ -7,7 +7,7 @@
 //! An update must never cost anyone their unsaved changes. So every version reads the copies of
 //! all versions before it, and leaves a copy of a newer one as it is.
 
-use crate::document::Document;
+use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::image_io::{DecodedImage, ImageColor};
 use crate::limits::Limits;
@@ -22,6 +22,7 @@ use crate::pages::{
 };
 use crate::properties::Fields;
 use crate::protect::{Allowed, Protection};
+use crate::redact::{PendingMarks, RedactArea};
 use crate::sign_picture::SignPicture;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -31,7 +32,9 @@ use std::sync::Arc;
 const HEAD: &[u8] = b"wathaeq-unsaved ";
 /// To be raised with every change to what is packed. What is new says since when it is there, in
 /// [`packed!`], and a copy made by the version before is added to `tests/data`.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
+/// Since this version the check sum is about the number of the version, too.
+const SUMS_VERSION: u32 = 8;
 
 packed!(struct PdfBox { x0, y0, x1, y1 });
 packed!(enum PageOrigin {
@@ -93,6 +96,10 @@ packed!(enum SignPicture {
     2: Image { file: file, image: image, turn: turn },
 });
 
+packed!(struct Rect { x, y, w, h });
+packed!(struct RedactArea { page, rect });
+packed!(struct PendingMarks { areas, steps, lost, looked, divided, unchecked });
+
 /// Files from this size on are not copied before they are written.
 const LARGE: usize = 64 * 1024;
 
@@ -131,6 +138,15 @@ impl<'a> Plain<'a> {
     }
 }
 
+/// The beginning of what the check sum of a copy of this version is about.
+fn sum_of(version: u32) -> Sha256 {
+    let mut sum = Sha256::new();
+    if version >= SUMS_VERSION {
+        sum.update(version.to_le_bytes());
+    }
+    sum
+}
+
 /// The number goes up by one at a time. One that is far off is damaged, and no update would help.
 fn is_newer(version: u32) -> bool {
     (VERSION + 1..=VERSION + 100).contains(&version)
@@ -143,6 +159,17 @@ impl EditSession {
         let mut copy = self.with_marks(Arc::clone(&self.current.marks));
         copy.protection.clone_from(&self.protection);
         copy
+    }
+
+    /// Marks that a copy of unsaved changes made of this session is to hold. They are not part of
+    /// the document: nothing is blacked out, and saving leaves them out.
+    pub fn set_pending_marks(&mut self, marks: PendingMarks) {
+        self.to_black_out = marks.fitting(self.page_count());
+    }
+
+    /// The marks that came with a copy. They are not kept here any longer.
+    pub fn take_pending_marks(&mut self) -> PendingMarks {
+        std::mem::take(&mut self.to_black_out)
     }
 
     /// [`EditSession::recovery_copy`] in one piece.
@@ -197,13 +224,22 @@ impl EditSession {
         self.next_mark_id.pack(last);
         self.repaired.pack(last);
         self.protection.pack(last);
+        self.to_black_out.pack(last);
+        // Only places were marked. The document is as the file is, and comes back so.
+        let untouched = self.revision == 0 && !self.is_dirty();
+        untouched.pack(last);
+        tracing::debug!(
+            marks = self.to_black_out.areas.len(),
+            untouched,
+            "packed unsaved changes"
+        );
 
         let mut parts = vec![Cow::Owned(vec![u8::from(lock.is_some())])];
         match lock {
             Some(lock) => parts.push(Cow::Owned(lock.seal(&plain.done().concat())?)),
             None => parts.extend(plain.done()),
         }
-        let mut sum = Sha256::new();
+        let mut sum = sum_of(VERSION);
         parts.iter().for_each(|part| sum.update(part));
         let mut head = HEAD.to_vec();
         VERSION.pack(&mut head);
@@ -219,8 +255,9 @@ impl EditSession {
         version.is_some_and(|v| is_newer(u32::from_le_bytes(*v)))
     }
 
-    /// The document of [`EditSession::recovery_bytes`], with changes that are not saved. Copies
-    /// of older versions are read too. [`Error::PasswordRequired`] when it needs another
+    /// The document of [`EditSession::recovery_bytes`], with changes that are not saved, or with
+    /// nothing but marks for [`EditSession::take_pending_marks`]. Copies of older versions are
+    /// read too. [`Error::PasswordRequired`] when it needs another
     /// `password`, and [`Error::NewerVersion`] when only a newer version can read it.
     pub fn from_recovery(copy: &[u8], password: Option<&str>, limits: Limits) -> Result<Self> {
         let broken = || Error::InvalidPdf("this copy of unsaved changes is damaged".into());
@@ -234,7 +271,7 @@ impl EditSession {
             return Err(broken());
         }
         let (sum, body) = rest.split_at_checked(32).ok_or_else(broken)?;
-        if Sha256::digest(body).as_slice() != sum {
+        if sum_of(version).chain_update(body).finalize().as_slice() != sum {
             return Err(broken());
         }
         let plain = match body.split_first() {
@@ -301,6 +338,11 @@ impl EditSession {
         session.next_mark_id = next!(Pack::unpack(from));
         session.repaired = next!(Pack::unpack(from));
         session.protection = next!(Pack::unpack(from));
+        let mut untouched = false;
+        if from.version() >= 8 {
+            session.to_black_out = next!(Pack::unpack(from));
+            untouched = next!(bool::unpack(from));
+        }
         if !from.is_empty() {
             return Ok(None);
         }
@@ -335,7 +377,7 @@ impl EditSession {
             .sources()
             .into_iter()
             .all(|source| has(source, 0));
-        if !whole {
+        if !whole || !session.to_black_out.fits(session.current.pages.len()) {
             return Ok(None);
         }
         let none = Arc::new(DecodedImage {
@@ -350,6 +392,9 @@ impl EditSession {
             .into_iter()
             .map(|i| i.unwrap_or_else(|| Arc::clone(&none)));
         session.images = images.collect();
+        if untouched {
+            return Ok(Some(session));
+        }
         session.revision = 1;
         session.next_revision = 2;
         // Never saved by the person, whatever they undo.

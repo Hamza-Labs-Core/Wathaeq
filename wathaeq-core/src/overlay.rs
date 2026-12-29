@@ -429,6 +429,56 @@ pub(crate) const HELVETICA_WIDTHS: [u16; 95] = [
     222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
 ];
 
+/// Whether every reader has the letters of this text, so that no font has to be written for it.
+#[cfg(not(feature = "write-text"))]
+fn is_plain(text: &str, rtl: bool, font: Option<&[u8]>) -> bool {
+    font.is_none() && !rtl && is_pure_ascii_printable(text)
+}
+
+/// Says so when this build cannot write the text of `layer`. Nobody should find out at the save
+/// that a stamp they took for done keeps the whole file from being saved.
+pub(crate) fn check_text(layer: &OverlayLayer) -> Result<()> {
+    #[cfg(feature = "write-text")]
+    let _ = layer;
+    #[cfg(not(feature = "write-text"))]
+    {
+        let plain = match layer {
+            OverlayLayer::HeaderFooter(cfg) => {
+                let slots = [
+                    &cfg.header_left,
+                    &cfg.header_center,
+                    &cfg.header_right,
+                    &cfg.footer_left,
+                    &cfg.footer_center,
+                    &cfg.footer_right,
+                ];
+                slots.iter().all(|slot| {
+                    // Any number of pages has the same digits.
+                    let text =
+                        expand_overlay_tokens(slot, 1, 1, &cfg.filename, cfg.date_ymd, cfg.rtl);
+                    slot.trim().is_empty() || is_plain(&text, cfg.rtl, cfg.font_bytes.as_deref())
+                })
+            }
+            OverlayLayer::Watermark(cfg) => match &cfg.content {
+                WatermarkContent::Text { text, .. } => {
+                    is_plain(text, false, cfg.font_bytes.as_deref())
+                }
+                _ => true,
+            },
+            OverlayLayer::Bates(cfg) => is_plain(
+                &cfg.format_number(cfg.start_number),
+                false,
+                cfg.font_bytes.as_deref(),
+            ),
+        };
+        if !plain {
+            tracing::warn!("a stamp needs a font, and this build writes none");
+            return Err(Error::NoTextWriting);
+        }
+    }
+    Ok(())
+}
+
 fn is_pure_ascii_printable(s: &str) -> bool {
     s.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }

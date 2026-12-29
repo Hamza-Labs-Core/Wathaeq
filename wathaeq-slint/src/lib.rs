@@ -551,14 +551,15 @@ impl Session {
         limits: Limits,
         filename: String,
     ) -> Result<Self> {
-        let edit = EditSession::from_recovery(copy, password, limits)?;
+        let mut edit = EditSession::from_recovery(copy, password, limits)?;
+        let marks = edit.take_pending_marks();
         let base = Arc::clone(edit.base_document());
         let lock = EditSession::lock_of(&base, password.unwrap_or_default());
         let mut session = Self::from_document(base, Vec::new(), filename);
         session.edit = edit;
         session.lock = lock;
         session.sync_live_document()?;
-        session.marked = redact::Marked::on(&session.edit);
+        session.marked = redact::Marked::back(&session.edit, marks);
         Ok(session)
     }
 
@@ -2707,8 +2708,8 @@ fn new_window_inner_with_spawner(
         } else if let Some(name) = command_name(id) {
             // Theme and language are kept for all Maktab apps, not only set in this window.
             match name {
-                "theme" => _ = maktab_kit::settings::toggle_theme(),
-                "language" => _ = maktab_kit::settings::toggle_language(),
+                "theme" => shared::say_kept(&w, maktab_kit::settings::toggle_theme()),
+                "language" => shared::say_kept(&w, maktab_kit::settings::toggle_language()),
                 _ => w.invoke_run_command(name.into()),
             }
         }

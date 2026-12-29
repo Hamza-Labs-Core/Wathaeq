@@ -1718,6 +1718,9 @@ pub struct EditSession {
     /// Passwords for the files saved from here on, and those of the last one that was saved.
     pub(crate) protection: Option<Arc<Protection>>,
     saved_protection: Option<Arc<Protection>>,
+    /// Marks of a window that nothing was done with yet. They change nothing in the document, and
+    /// are here only on the way into a copy of unsaved changes and back.
+    pub(crate) to_black_out: crate::redact::PendingMarks,
 }
 
 impl EditSession {
@@ -1788,6 +1791,7 @@ impl EditSession {
             repaired: false,
             protection: None,
             saved_protection: None,
+            to_black_out: Default::default(),
         }
     }
 
@@ -1812,6 +1816,7 @@ impl EditSession {
             repaired: self.repaired,
             protection: None,
             saved_protection: None,
+            to_black_out: Default::default(),
         }
     }
 
@@ -2948,8 +2953,10 @@ impl EditSession {
     /// Attach a non-destructive overlay layer (Header/Footer, Watermark/Background, or Bates).
     /// Explicitly selected page indices are bound to stable page slot identities so subsequent
     /// page insertions, reorders, or deletions keep overlays attached to their intended pages.
+    /// Without the `write-text` feature, text that needs a font is refused before anything changes.
     pub fn add_overlay(&mut self, mut layer: OverlayLayer) -> Result<()> {
         self.ensure_base_editable("add overlay")?;
+        crate::overlay::check_text(&layer)?;
         self.push_undo_checkpoint();
         let target_slots = {
             let pages_opt = match &layer {
