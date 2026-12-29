@@ -269,3 +269,33 @@ fn web_annotations_use_display_points_on_rotated_pages() {
         "#page=1&xywh=30,40,60,20"
     );
 }
+
+#[test]
+fn xfdf_form_and_comment_readers_reject_excess_namespaces_before_editing() {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use wathaeq_core::{forms, ARABIC_FONT};
+
+    let limits = Limits::attachment();
+    let blank = create::blank(1, PageSize::Letter, limits).unwrap();
+    let mut edit = EditSession::open(blank, limits).unwrap();
+    let font = Arc::<[u8]>::from(ARABIC_FONT);
+    let mut attrs = String::new();
+    for i in 0..65 {
+        write!(attrs, " xmlns:p{i}='urn:example:{i}'").unwrap();
+    }
+    let xfdf = |attrs: &str| {
+        format!(
+        "<xfdf{attrs}><fields><field name='x'><value>yes</value></field></fields>\
+         <annots><text page='0' rect='10,10,30,30'><contents>Note</contents></text></annots></xfdf>"
+    )
+    };
+    let oversized = xfdf(&attrs);
+    assert!(forms::exchange::import(&mut edit, oversized.as_bytes(), &font).is_err());
+    assert!(exchange::import(&mut edit, oversized.as_bytes()).is_err());
+    assert!(edit.marks().0.is_empty());
+
+    let normal = xfdf("");
+    forms::exchange::import(&mut edit, normal.as_bytes(), &font).unwrap();
+    assert_eq!(exchange::import(&mut edit, normal.as_bytes()).unwrap(), 1);
+}

@@ -431,3 +431,98 @@ fn read(bytes: &[u8], limits: Limits) -> Result<Vec<u8>> {
         .collect();
     flow.finish(marks)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use std::fmt::Write as _;
+
+    fn toc(markup: &str, ncx: bool, limits: Limits) -> Result<Vec<Link>> {
+        let doc = if ncx {
+            format!("<ncx><navMap>{markup}</navMap></ncx>")
+        } else {
+            format!(
+                r#"<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc">{markup}</nav>"#
+            )
+        };
+        let files = Files::from([("nav".to_owned(), doc.into_bytes())]);
+        navigation(&files, "nav", ncx, limits)
+    }
+
+    #[test]
+    fn empty_nested_links_obey_depth_without_list_markup() {
+        let limits = Limits {
+            max_depth: 4,
+            ..Limits::attachment()
+        };
+        let nested = format!("{}{}", "<a href='c.xhtml'>".repeat(5), "</a>".repeat(5));
+        assert!(matches!(
+            toc(&nested, false, limits),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn every_toc_candidate_counts_before_filtering() {
+        let limits = Limits {
+            max_outline_items: 2,
+            ..Limits::attachment()
+        };
+        for (ncx, item) in [
+            (false, "<a href='c.xhtml'/>"),
+            (false, "<a/>"),
+            (
+                true,
+                "<navPoint><navLabel/><content src='c.xhtml'/></navPoint>",
+            ),
+        ] {
+            assert!(toc(&item.repeat(2), ncx, limits).unwrap().is_empty());
+            assert!(matches!(
+                toc(&item.repeat(3), ncx, limits),
+                Err(Error::BudgetExceeded(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn toc_keeps_list_depth_and_query_strings() {
+        let links = toc(
+            "<ol><li><a href='c.xhtml?q=x=y'>One</a><ol><li><a href='d.xhtml'>Two</a></li></ol></li></ol>",
+            false, Limits::attachment()
+        ).unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, "c.xhtml");
+        assert_eq!((links[0].depth, links[1].depth), (0, 1));
+    }
+
+    #[test]
+    fn xml_limits_attributes_per_tag_and_skips_quoted_values_and_text() {
+        let mut attrs = String::new();
+        for i in 0..4095 {
+            write!(attrs, " a{i}='v'").unwrap();
+        }
+        let tag = format!(r#"<a{attrs} href = "file?q=1=2>3"/>"#);
+        let text = "=".repeat(4097);
+        xml(&format!("<root>{tag}{text}{tag}</root>")).unwrap();
+        assert!(matches!(
+            xml(&format!("<root><a{attrs} b='>' c='v'/></root>")),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn xml_counts_default_and_prefixed_namespaces_only_on_real_tags() {
+        let mut attrs = String::from(" xmlns='urn:default' xmlns-extra='v'");
+        for i in 0..63 {
+            write!(attrs, " xmlns:p{i} = 'urn:example:{i}'").unwrap();
+        }
+        let over = format!("<a{attrs} xmlns:extra='urn:extra'/>");
+        let skipped = format!("<!--{over}--><![CDATA[{over}]]><?note {over}?>");
+        xml(&format!("<root>{skipped}<a{attrs}/></root>")).unwrap();
+        assert!(matches!(
+            xml(&format!("<root>{skipped}{over}</root>")),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+}
