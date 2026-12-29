@@ -265,6 +265,15 @@ impl Default for PdfBuilder {
     }
 }
 
+/// The colours of a picture without a profile.
+fn device_space(color: ImageColor) -> &'static [u8] {
+    match color {
+        ImageColor::Gray => b"DeviceGray",
+        ImageColor::Rgb => b"DeviceRGB",
+        ImageColor::Cmyk => b"DeviceCMYK",
+    }
+}
+
 impl PdfBuilder {
     /// Highest object ID that can be allocated while leaving room for a trailing XRef stream
     /// object and `/Size <= u32::MAX`.
@@ -487,49 +496,40 @@ impl PdfBuilder {
         self.embed_image_with_limits(img, Limits::attachment())
     }
 
+    /// A JPEG file as it is. It is taken over, since a print job can have very many of them.
+    pub(crate) fn embed_jpeg(
+        &mut self,
+        (width, height): (u32, u32),
+        color: ImageColor,
+        jpeg: Vec<u8>,
+    ) -> Result<u32> {
+        let mut dict = vec![
+            (b"Type".to_vec(), PdfVal::name(b"XObject")),
+            (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+            (b"Width".to_vec(), PdfVal::Int(i64::from(width))),
+            (b"Height".to_vec(), PdfVal::Int(i64::from(height))),
+            (b"ColorSpace".to_vec(), PdfVal::name(device_space(color))),
+            (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+            (b"Filter".to_vec(), PdfVal::name(b"DCTDecode")),
+        ];
+        if color == ImageColor::Cmyk && crate::image_io::adobe_jpeg(&jpeg) {
+            // Adobe CMYK and YCCK use inverted samples. Plain CMYK does not.
+            let inverted = [1, 0, 1, 0, 1, 0, 1, 0].map(PdfVal::Int);
+            dict.push((b"Decode".to_vec(), PdfVal::Array(inverted.to_vec())));
+        }
+        self.try_add_object(PdfVal::Stream { dict, data: jpeg })
+    }
+
     /// Our own readers, with these `limits`, never refuse the picture.
     pub(crate) fn embed_image_with_limits(
         &mut self,
         img: &DecodedImage,
         limits: Limits,
     ) -> Result<u32> {
-        let cs = match img.color {
-            ImageColor::Gray => b"DeviceGray".as_slice(),
-            ImageColor::Rgb => b"DeviceRGB".as_slice(),
-            ImageColor::Cmyk => b"DeviceCMYK".as_slice(),
-        };
-
         if let Some(jpeg) = &img.raw_jpeg {
-            let mut dict = vec![
-                (b"Type".to_vec(), PdfVal::name(b"XObject")),
-                (b"Subtype".to_vec(), PdfVal::name(b"Image")),
-                (b"Width".to_vec(), PdfVal::Int(i64::from(img.width))),
-                (b"Height".to_vec(), PdfVal::Int(i64::from(img.height))),
-                (b"ColorSpace".to_vec(), PdfVal::name(cs)),
-                (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
-                (b"Filter".to_vec(), PdfVal::name(b"DCTDecode")),
-            ];
-            if img.color == ImageColor::Cmyk && crate::image_io::adobe_jpeg(jpeg) {
-                // Adobe CMYK and YCCK use inverted samples. Plain CMYK does not.
-                dict.push((
-                    b"Decode".to_vec(),
-                    PdfVal::Array(vec![
-                        PdfVal::Int(1),
-                        PdfVal::Int(0),
-                        PdfVal::Int(1),
-                        PdfVal::Int(0),
-                        PdfVal::Int(1),
-                        PdfVal::Int(0),
-                        PdfVal::Int(1),
-                        PdfVal::Int(0),
-                    ]),
-                ));
-            }
-            return self.try_add_object(PdfVal::Stream {
-                dict,
-                data: jpeg.clone(),
-            });
+            return self.embed_jpeg((img.width, img.height), img.color, jpeg.clone());
         }
+        let cs = device_space(img.color);
 
         let mut plane = |pixels: &[u8], color: &[u8], mask: Option<u32>| {
             let mut dict = vec![

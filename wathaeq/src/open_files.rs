@@ -2,10 +2,14 @@
 //! What tabs need from this computer: a dialog to choose files, and the list of files to open
 //! again the next time, kept only when the person asks for that.
 
+use crate::edited_copy::{failure, Chosen};
 use crate::{asking, path_occupied, signing::own_file};
 use slint::{ComponentHandle, SharedString, Weak};
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 use wathaeq_core::write_atomic;
 use wathaeq_slint::update::{default_managed_install_dir, safe_default_output_dir};
 use wathaeq_slint::{drives, Comparing, TabSet, Tabs, ViewerWindow};
@@ -141,36 +145,126 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
         let file = dialog.await;
         drop(asking);
         let Some(file) = file else { return };
+        let Some(rtl) = weak.upgrade().map(|win| win.get_rtl()) else {
+            return;
+        };
+        let chosen = file.path().to_path_buf();
+        let to = if is_pdf(&chosen) {
+            Ok(chosen)
+        } else {
+            // Its drive can be gone, and the window goes on while nobody knows.
+            let waits = say_waiting(&weak, rtl);
+            let asked = chosen.clone();
+            let named = drives::beside(move || {
+                as_pdf(&asked, drives::PATIENT).map_err(|refused| refused.said(rtl))
+            });
+            let named = named.await;
+            drop(waits);
+            named.unwrap_or_else(|| {
+                Err(failure(
+                    &chosen,
+                    &ErrorKind::Other.into(),
+                    Chosen::ByHand,
+                    rtl,
+                ))
+            })
+        };
         let Some(win) = weak.upgrade() else { return };
-        match as_pdf(file.path()) {
+        match to {
             Ok(to) => tabs.save_as(&from, to),
-            Err(taken) => {
-                let taken = format!("\u{2068}{taken}\u{2069}");
-                let said = if win.get_rtl() {
-                    format!("يوجد ملف باسم {taken}. اختر اسمًا آخر.")
-                } else {
-                    format!("There is already a file named {taken}. Choose another name.")
-                };
-                win.set_error_text(said.into());
-            }
+            Err(said) => win.set_error_text(said.into()),
         }
     });
 }
 
+/// Said in the status bar while a drive takes its time, in English and Arabic.
+const WAITING: [&str; 2] = ["Waiting for the drive…", "في انتظار القرص…"];
+
+/// Says that a drive is waited for, as long as this is there, but not for a moment only.
+struct Waiting {
+    weak: Weak<ViewerWindow>,
+    _soon: slint::Timer,
+}
+
+fn say_waiting(weak: &Weak<ViewerWindow>, rtl: bool) -> Waiting {
+    let (soon, win) = (slint::Timer::default(), weak.clone());
+    soon.start(slint::TimerMode::SingleShot, drives::SOON, move || {
+        if let Some(win) = win.upgrade() {
+            win.set_status(WAITING[usize::from(rtl)].into());
+        }
+    });
+    Waiting {
+        weak: weak.clone(),
+        _soon: soon,
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let win = self.weak.upgrade();
+        if let Some(win) = win.filter(|win| WAITING.contains(&win.get_status().as_str())) {
+            win.set_status("".into());
+        }
+    }
+}
+
+/// Why nothing can be saved under the name from the dialog.
+#[derive(Debug)]
+enum Refused {
+    /// A file has this name, and nobody agreed to replace it.
+    Taken(String),
+    /// Nobody can say whether one has it.
+    Unknown(PathBuf, Error),
+}
+
+impl Refused {
+    /// In words for the window. This can ask the drive once more.
+    fn said(&self, rtl: bool) -> String {
+        match self {
+            Self::Taken(name) if rtl => {
+                format!("يوجد ملف باسم \u{2068}{name}\u{2069}. اختر اسمًا آخر.")
+            }
+            Self::Taken(name) => {
+                format!(
+                    "There is already a file named \u{2068}{name}\u{2069}. Choose another name."
+                )
+            }
+            Self::Unknown(path, err) => failure(path, err, Chosen::ByHand, rtl),
+        }
+    }
+}
+
+fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
 /// The chosen file, ending in `.pdf`. Not every dialog adds that, and then it has not asked about
-/// a file that already has the longer name, which is the error.
-fn as_pdf(chosen: &Path) -> Result<PathBuf, String> {
-    if chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+/// a file that already has the longer name. A drive that says nothing in `time` is given up.
+fn as_pdf(chosen: &Path, time: Duration) -> Result<PathBuf, Refused> {
+    if is_pdf(chosen) {
         return Ok(chosen.to_path_buf());
     }
     let mut name = chosen.file_name().unwrap_or_default().to_os_string();
     name.push(".pdf");
     let path = chosen.with_file_name(&name);
-    // The save says so when the drive is gone.
-    if path_occupied(&path).unwrap_or(false) {
-        return Err(name.to_string_lossy().into_owned());
+    let (tell, said) = mpsc::channel();
+    let asked = path.clone();
+    let look = std::thread::Builder::new().spawn(move || {
+        let _ = tell.send(path_occupied(&asked));
+    });
+    let taken = look.and_then(|_| {
+        let late = |_| Err(ErrorKind::TimedOut.into());
+        said.recv_timeout(time).unwrap_or_else(late)
+    });
+    match taken {
+        Ok(false) => Ok(path),
+        Ok(true) => Err(Refused::Taken(name.to_string_lossy().into_owned())),
+        Err(err) => {
+            tracing::warn!(kind = ?err.kind(), "nobody can say whether a chosen name is free");
+            Err(Refused::Unknown(path, err))
+        }
     }
-    Ok(path)
 }
 
 /// Let `win` ask for files, and say whether the last ones come back.
@@ -324,12 +418,49 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("wathaeq-names-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("عقد.pdf"), "").unwrap();
-        let name = |name: &str| as_pdf(&folder.join(name));
-        assert_eq!(name("عقد.pdf"), Ok(folder.join("عقد.pdf")));
-        assert_eq!(name("b.PDF"), Ok(folder.join("b.PDF")));
-        assert_eq!(name("v1.2"), Ok(folder.join("v1.2.pdf")));
-        assert_eq!(name("عقد"), Err("عقد.pdf".to_string()));
+        let name = |name: &str| as_pdf(&folder.join(name), drives::PATIENT);
+        assert_eq!(name("عقد.pdf").unwrap(), folder.join("عقد.pdf"));
+        assert_eq!(name("b.PDF").unwrap(), folder.join("b.PDF"));
+        assert_eq!(name("v1.2").unwrap(), folder.join("v1.2.pdf"));
+        let taken = name("عقد").unwrap_err();
+        assert!(matches!(&taken, Refused::Taken(name) if name == "عقد.pdf"));
+        assert_eq!(
+            taken.said(false),
+            "There is already a file named \u{2068}عقد.pdf\u{2069}. Choose another name."
+        );
+        assert!(taken.said(true).starts_with("يوجد ملف باسم"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Nobody agreed to replace a file that may be there, so nothing is saved then.
+    #[test]
+    fn a_name_on_a_drive_that_is_gone_is_given_up_in_time() {
+        let home = std::env::temp_dir().join(format!("wathaeq-far-{}", std::process::id()));
+        let time = Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        for how in [None, Some(ErrorKind::HostUnreachable)] {
+            // Each its own drive, because the first is still being asked.
+            let folder = home.join(format!("{how:?}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let gone = match how {
+                None => drives::silence(&folder),
+                Some(kind) => drives::fail(&folder, kind),
+            };
+            let refused = as_pdf(&folder.join("عقد"), time).unwrap_err();
+            assert!(matches!(refused, Refused::Unknown(..)));
+            assert_eq!(
+                refused.said(false),
+                "The drive does not answer. Choose another folder."
+            );
+            assert_eq!(refused.said(true), "القرص لا يستجيب. اختر مجلدًا آخر.");
+            drop(gone);
+        }
+        // A name that ends in .pdf was asked about by the dialog itself.
+        let gone = drives::silence(&home);
+        assert!(as_pdf(&home.join("عقد.pdf"), time).is_ok());
+        drop(gone);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

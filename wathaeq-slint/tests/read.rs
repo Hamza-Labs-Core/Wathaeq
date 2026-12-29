@@ -280,6 +280,36 @@ fn language_bridge_leaves_other_nodes_alone() {
     assert_eq!(node.language(), Some("fr"));
 }
 
+/// NVDA starts with what has the keyboard. Without a role and a name of its own that was only the
+/// window, and its keys did not reach the page.
+#[test]
+fn the_keyboard_starts_on_the_document_and_not_on_the_window() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = common::window(pdf(&[&["Agreement"]]), "Agreement.pdf", rtl);
+            settle(ui.window());
+            let starts = || {
+                let item = WindowInner::from_pub(ui.window())
+                    .focus_item
+                    .borrow()
+                    .upgrade();
+                let item = item.expect("something has the keyboard");
+                let name = item.accessible_string_property(AccessibleStringProperty::Label);
+                assert_eq!(item.accessible_role(), AccessibleRole::Groupbox);
+                assert_eq!(name.unwrap_or_default(), "Agreement.pdf");
+            };
+            starts();
+            // The same after the person was in another window.
+            for active in [false, true] {
+                ui.window()
+                    .dispatch_event(WindowEvent::WindowActiveChanged(active));
+                settle(ui.window());
+            }
+            starts();
+        }
+    });
+}
+
 #[test]
 fn a_page_without_text_says_so() {
     on_ui_thread(|| {

@@ -648,26 +648,21 @@ fn many_busy_pages_for_low_quality_share_a_sheet() {
     }
 }
 
-/// Printing adds a few commands to a page. One that is just within the limit is printed or refused,
-/// and never white.
+/// Printing adds a few commands to a page. One that is just within the limit is printed all the
+/// same, and one that is over it is refused. Neither is white.
 #[test]
-fn a_page_just_within_the_limit_is_not_printed_white() {
-    let mut printed = Vec::new();
+fn a_page_just_within_the_limit_is_printed() {
     for count in [900, 985, 990, 994, 996, 998, 999, 1000, 1001, 1010, 1100] {
         let session = busy(&[count]);
         match Paper::new(&session, 0).build(&Setup::default(), &Cancel::default()) {
             Ok(job) => {
                 assert!(!job.partial && ink(&job.pdf, 0) > 95, "{count}");
-                printed.push(true);
+                assert!(count <= 1000, "{count} is over the limit");
             }
-            Err(Error::Document(_)) => printed.push(false),
+            Err(Error::Document(_)) => assert!(count > 1000, "{count} was refused"),
             Err(error) => panic!("{count}: {error:?}"),
         }
     }
-    assert_eq!(
-        (printed.first(), printed.last()),
-        (Some(&true), Some(&false))
-    );
 }
 
 /// A PDF file with these objects, the first of which is the catalog.

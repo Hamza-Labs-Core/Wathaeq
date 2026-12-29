@@ -23,7 +23,7 @@ use std::time::Duration;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
     is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, CloseWaits, Forms, Markup,
-    PrintState, Protecting, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    PrintState, Protecting, Recover, RecoverAnswer, Redacting, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -1187,6 +1187,119 @@ fn a_file_with_changes_of_its_own_stays_beside_the_copy() {
     });
 }
 
+/// Mark two places on the first page, one after the other.
+fn mark_places(ui: &ViewerWindow) {
+    let red = ui.global::<Redacting>();
+    let before = red.get_count();
+    red.invoke_add_area(0, 10., 10., 60., 40.);
+    red.invoke_add_area(0, 10., 60., 60., 90.);
+    settle(ui.window());
+    assert_eq!(red.get_count(), before + 2);
+}
+
+/// Marking can take long, and none of it is in the document before the new file is made.
+#[test]
+fn marks_to_black_out_come_back() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new("marks");
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(rtl, &[&path]);
+            mark_places(&ui);
+            assert!(!ui.get_dirty(), "nothing is blacked out yet");
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(20)));
+            assert_eq!(folder.copies().len(), 1);
+            tabs.stop_at_once();
+            ui.hide().unwrap();
+
+            let (ui, tabs, _) = folder.window(rtl, &[]);
+            assert!(asked(&ui));
+            ui.global::<Recover>().invoke_answer(RecoverAnswer::GetBack);
+            settle(ui.window());
+            let red = ui.global::<Redacting>();
+            assert_eq!((count(&ui), red.get_count()), (1, 2));
+            // There is nothing to save.
+            assert!(!ui.get_dirty());
+            let said = if rtl {
+                "عادت المواضع المحددة للحجب. لم يُحجب شيء بعد."
+            } else {
+                "The marks to black out are back. Nothing is blacked out yet."
+            };
+            assert_eq!(ui.get_status(), said);
+            assert_eq!(folder.copies().len(), 1, "it is not used yet");
+            // Each press is one step still. Without a mark there is nothing to keep.
+            red.invoke_undo();
+            settle(ui.window());
+            assert_eq!(red.get_count(), 1);
+            red.invoke_undo();
+            settle(ui.window());
+            assert_eq!(red.get_count(), 0);
+            wait_until("end of the copy", || folder.copies().is_empty());
+            tabs.finish();
+            assert!(folder.is_empty());
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn marks_come_back_with_the_changes_and_go_when_they_are_not_wanted() {
+    on_ui_thread(|| {
+        let folder = Folder::new("marks-changes");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        tabs.keep_now();
+        wait_until("a copy", || folder.copies().len() == 1);
+        // Marks alone make the copy one that is behind.
+        mark_places(&ui);
+        assert!(tabs.keep_for_shutdown(Duration::from_secs(20)));
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert!(ui.get_dirty() && place(&ui).1 == "Mona");
+        assert_eq!(ui.global::<Redacting>().get_count(), 2);
+        assert_eq!(
+            ui.get_status(),
+            "The changes and the marks to black out are back. Save the file to keep the changes."
+        );
+        // They go with the file that is closed over them, and nobody is asked again.
+        let question = ui.global::<CloseQuestion>();
+        tabs.close(0);
+        assert!(question.get_open());
+        question.invoke_answer(CloseAnswer::Discard);
+        settle(ui.window());
+        assert_eq!(count(&ui), 0);
+        tabs.finish();
+        assert!(folder.is_empty());
+        ui.hide().unwrap();
+    });
+}
+
+/// The bar about the copy is open while the person already marks something in the same file.
+#[test]
+fn a_file_with_marks_of_its_own_stays_beside_the_copy() {
+    on_ui_thread(|| {
+        let folder = Folder::new("marks-beside");
+        let path = folder.form("a.pdf");
+        folder.stopped(&path, "Mona");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        mark_places(&ui);
+        ui.global::<Recover>().invoke_answer(RecoverAnswer::GetBack);
+        settle(ui.window());
+        assert_eq!(count(&ui), 2);
+        assert_eq!(ui.global::<Redacting>().get_count(), 0);
+        tabs.select(0);
+        settle(ui.window());
+        assert_eq!(ui.global::<Redacting>().get_count(), 2);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
 #[test]
 fn later_asks_again_and_not_keeping_deletes_the_copies() {
     on_ui_thread(|| {
@@ -1547,6 +1660,8 @@ fn copies_of_other_versions_are_not_lost() {
         settle(ui.window());
         assert_eq!((ui.get_doc_title().as_str(), ui.get_pages()), ("a.pdf", 3));
         assert!(ui.get_dirty());
+        // The file that shows now does not take the line about the other one away.
+        assert!(ui.get_error_text().contains(said));
         tabs.finish();
         ui.hide().unwrap();
 

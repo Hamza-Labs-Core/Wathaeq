@@ -124,7 +124,7 @@ pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use protect::{may_be_refused, Allowed, PasswordProblem, Protection};
 pub use reading::paragraph_from_right;
-pub use redact::{RedactArea, RedactError, RedactOptions, Redacted};
+pub use redact::{PendingMarks, RedactArea, RedactError, RedactOptions, Redacted};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{
     classify_link, decode_pdf_string, decode_pdf_string_bounded, sanitize_external_url,

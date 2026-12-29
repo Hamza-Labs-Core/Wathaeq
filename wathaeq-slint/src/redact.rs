@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{
     covers, find_divided, Divided, Document, EditSession, Error, GlyphBox, OverlayLayer, PagePlace,
-    PageText, Rect, RedactArea, RedactError, RedactOptions, Redacted, WatermarkContent,
+    PageText, PendingMarks, Rect, RedactArea, RedactError, RedactOptions, Redacted,
+    WatermarkContent,
 };
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -133,6 +134,43 @@ impl Marked {
             places: edit.page_places(),
             layers: edit.overlays().to_vec(),
             ..Self::default()
+        }
+    }
+
+    /// The marks that came back with a copy of unsaved changes, on the pages of `edit`.
+    pub(crate) fn back(edit: &EditSession, kept: PendingMarks) -> Self {
+        let marks = kept.areas.len();
+        if marks > 0 {
+            tracing::info!(marks, "marks to black out came back");
+        }
+        Self {
+            areas: kept.areas,
+            steps: kept.steps,
+            lost: kept.lost.into_iter().collect(),
+            looked: kept.looked,
+            divided: kept.divided.into_iter().collect(),
+            unchecked: kept.unchecked.into_iter().collect(),
+            ..Self::on(edit)
+        }
+    }
+
+    /// What a copy keeps in case the app stops. The rest is worked out again, and a question that
+    /// was open is asked again.
+    pub(crate) fn to_keep(&self) -> PendingMarks {
+        let sorted = |pages: &HashSet<u64>| {
+            let mut pages: Vec<u64> = pages.iter().copied().collect();
+            pages.sort_unstable();
+            pages
+        };
+        let mut lost: Vec<_> = self.lost.iter().map(|(page, n)| (*page, *n)).collect();
+        lost.sort_unstable();
+        PendingMarks {
+            areas: self.areas.clone(),
+            steps: self.steps.clone(),
+            lost,
+            looked: self.looked,
+            divided: sorted(&self.divided),
+            unchecked: sorted(&self.unchecked),
         }
     }
 
@@ -668,9 +706,14 @@ impl Pen {
         let Some(win) = self.window() else {
             return false;
         };
-        let mut s = self.state.borrow_mut();
-        let changed = act(&mut s);
-        sync(&win, &mut s);
+        let changed = {
+            let mut s = self.state.borrow_mut();
+            let changed = act(&mut s);
+            sync(&win, &mut s);
+            changed
+        };
+        // The copy in case the app stops holds the marks, too.
+        win.global::<crate::Recover>().invoke_edited();
         changed
     }
 
@@ -1291,6 +1334,8 @@ impl Maker {
         let still = tabs.path().as_ref() == Some(&running.source);
         if still {
             sync(&win, &mut running.state.borrow_mut());
+            // The marks are done with, so nobody is asked about them later.
+            win.global::<crate::Recover>().invoke_edited();
             ui.invoke_close();
             // Whoever is reading another file by now is not taken away from it.
             tabs.open(path.clone());
@@ -1316,6 +1361,8 @@ impl Maker {
             if tabs.path().as_ref() == Some(&running.source) {
                 sync(win, &mut s);
             }
+            drop(s);
+            win.global::<crate::Recover>().invoke_edited();
         }
         crate::close::left_out_changed(win);
     }

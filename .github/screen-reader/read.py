@@ -45,6 +45,8 @@ SEEN = {
 }
 # The text comment on each sample. It is in the list of comments, so the page does not read it.
 COMMENT = {"en": "Confirm studio access", "ar": "يرجى تأكيد موعد التركيب"}
+# The title of each sample, which names the document for a screen reader.
+TITLE = {"en": "Recording equipment agreement", "ar": "عقد توريد أجهزة مختبرية"}
 LINK = "https://example.com/terms?a=1"
 PAGE = re.compile(r"(?:Page|صفحة) (\d+)(.*)")
 failures = []
@@ -342,6 +344,20 @@ def follow(view, app, file):
         view.close(app)
 
 
+def starts_on_document(view, app, name, title):
+    """A screen reader starts where the keyboard is: on the document, not on the window (#219)."""
+    view.focus(app)
+    window = view.window(app).CurrentName or ""
+    for _ in range(20):
+        keyboard = view.has_keyboard()
+        if keyboard == title:
+            break
+        time.sleep(0.25)
+    print(f"{name}: the window is {window!r}, the keyboard is on {keyboard!r}")
+    check(f"{name}: the keyboard is on the document and not on the window",
+          keyboard == title != window, keyboard)
+
+
 def written(app, file, out):
     text = out / (file.stem + ".txt")
     subprocess.run([str(app), "export-text", "-o", str(text), str(file)], check=True, timeout=60)
@@ -470,6 +486,8 @@ def main():
         first = "ar" if lang == "ar" else "en"
         try:
             lines = compare(name, first, elements, 1, wanted[first], view)
+            if os.name == "nt" and file != both:
+                starts_on_document(view, app, name, TITLE[lang])
             if file == both:
                 for _ in range(3):
                     view.page_down(app)

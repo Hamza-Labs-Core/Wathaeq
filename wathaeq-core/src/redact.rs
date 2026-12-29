@@ -77,6 +77,55 @@ pub struct RedactArea {
     pub rect: Rect,
 }
 
+impl RedactArea {
+    fn is_on(&self, pages: usize) -> bool {
+        let Rect { x, y, w, h } = self.rect;
+        self.page < pages && [x, y, w, h].iter().all(|side| side.is_finite()) && w >= 0. && h >= 0.
+    }
+}
+
+/// Places that are marked to be blacked out, and what goes with them, as a copy of unsaved changes
+/// keeps them. Pages in the lists go by their own numbers, which stay when pages move.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PendingMarks {
+    /// The places, in the order they were marked.
+    pub areas: Vec<RedactArea>,
+    /// How many of them each step marked, so that one step takes them away again.
+    pub steps: Vec<usize>,
+    /// How many marks were removed from a page because it changed.
+    pub lost: Vec<(u64, usize)>,
+    /// Search results were marked.
+    pub looked: bool,
+    /// Pages where something that was looked for may be divided.
+    pub divided: Vec<u64>,
+    /// Pages that there was no time to look at.
+    pub unchecked: Vec<u64>,
+}
+
+impl PendingMarks {
+    /// Whether every mark is a place on one of so many pages, and belongs to a step.
+    pub(crate) fn fits(&self, pages: usize) -> bool {
+        let steps = self
+            .steps
+            .iter()
+            .try_fold(0usize, |all, n| all.checked_add(*n));
+        steps == Some(self.areas.len()) && self.areas.iter().all(|area| area.is_on(pages))
+    }
+
+    /// Without what does not fit, which nobody could read again.
+    pub(crate) fn fitting(mut self, pages: usize) -> Self {
+        if !self.fits(pages) {
+            let before = self.areas.len();
+            self.areas.retain(|area| area.is_on(pages));
+            self.steps = vec![self.areas.len()];
+            self.steps.retain(|step| *step > 0);
+            let left = self.areas.len();
+            tracing::warn!(before, left, "marks to black out did not fit the pages");
+        }
+        self
+    }
+}
+
 /// What was taken out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {

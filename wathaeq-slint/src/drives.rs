@@ -27,9 +27,35 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    fn is(&self, other: &Self) -> bool {
-        (self.id.is_some() && self.id == other.id) || is_one_name(&self.real, &other.real)
+    /// Whether both are one file. Some network drives give one number to several files, so
+    /// `fresh` ones, whose drives have just answered, are looked at once more. Otherwise the
+    /// number counts: rather a save under another name than one over a file that is open.
+    fn is(&self, other: &Self, fresh: bool) -> bool {
+        if is_one_name(&self.real, &other.real) {
+            return true;
+        }
+        if self.id.is_none() || self.id != other.id {
+            return false;
+        }
+        let apart = fresh && are_apart(&self.real, &other.real);
+        if apart {
+            tracing::warn!("a drive gave one number to two files");
+        }
+        !apart
     }
+}
+
+/// Whether two names with one number are certainly two files: these have another size or were
+/// written at another time. Each is read twice, because one file can change in between.
+fn are_apart(a: &Path, b: &Path) -> bool {
+    let facts = |path: &Path| {
+        let meta = path.metadata().ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    };
+    let (Some(one), Some(two)) = (facts(a), facts(b)) else {
+        return false;
+    };
+    one != two && facts(a) == Some(one) && facts(b) == Some(two)
 }
 
 #[derive(Default)]
@@ -159,7 +185,9 @@ fn identity(path: &Path) -> Option<Identity> {
             })
             .collect();
         // Another file can have got the number since.
-        let first = same.into_iter().find(|known| id_of(&known.real) == id);
+        let first = same
+            .into_iter()
+            .find(|known| id_of(&known.real) == id && !are_apart(&known.real, path));
         Some(first.map_or_else(|| whole(path), |known| known.real))
     })?;
     Some(Identity { real, id })
@@ -261,11 +289,18 @@ pub fn is_same_file(a: &Path, b: &Path) -> bool {
             id: None,
         })
     };
-    of(a).is(&of(b))
+    of(a).is(&of(b), true)
 }
 
-/// Files that must not be written over.
-pub struct InUse(Vec<Identity>);
+/// Do something that asks a drive beside the window, which goes on meanwhile. `None` when it could
+/// not be done at all.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    crate::selection::worker(work).await
+}
+
+/// Files that must not be written over, and whether the drive of each has just answered.
+pub struct InUse(Vec<(Identity, bool)>);
 
 impl InUse {
     /// Their drives are asked once, all together, and only for a short time. When one does not
@@ -274,12 +309,16 @@ impl InUse {
         let paths: Vec<&PathBuf> = paths.into_iter().collect();
         paths.iter().for_each(|path| ask(path));
         let identities = paths.iter().map(|path| {
-            wait(path, SOON);
-            let known = files().get(*path).and_then(|entry| entry.known.clone());
-            known.unwrap_or_else(|| Identity {
+            let answered = wait(path, SOON);
+            let files = files();
+            let entry = files.get(*path);
+            let fresh = answered && entry.is_some_and(|entry| entry.failed.is_none());
+            let known = entry.and_then(|entry| entry.known.clone());
+            let known = known.unwrap_or_else(|| Identity {
                 real: whole(path),
                 id: None,
-            })
+            });
+            (known, fresh)
         });
         Self(identities.collect())
     }
@@ -292,9 +331,9 @@ impl InUse {
             id: None,
         };
         let real = look(target).ok().flatten();
-        self.0
-            .iter()
-            .any(|file| file.is(&named) || real.as_ref().is_some_and(|real| file.is(real)))
+        self.0.iter().any(|(file, fresh)| {
+            file.is(&named, *fresh) || real.as_ref().is_some_and(|real| file.is(real, *fresh))
+        })
     }
 }
 
@@ -387,6 +426,47 @@ impl Drop for Gone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two files of a drive that numbers them alike are two files, once it can be asked.
+    #[test]
+    fn one_number_for_two_files_does_not_make_them_one() {
+        let folder = std::env::temp_dir().join(format!("wathaeq-numbers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            Identity {
+                real: path.canonicalize().unwrap(),
+                id: Some((7, 7)),
+            }
+        };
+        let (a, b) = (file("a.pdf", "a"), file("b.pdf", "longer"));
+        assert!(a.is(&a, true) && !a.is(&b, true) && !b.is(&a, true));
+        // Nobody can look: rather another name than one file over the other.
+        assert!(a.is(&b, false));
+        let gone = Identity {
+            real: folder.join("gone.pdf"),
+            ..a.clone()
+        };
+        assert!(a.is(&gone, true));
+        // One file with two names has one number and nothing that tells them apart.
+        let hard = folder.join("hard.pdf");
+        std::fs::hard_link(&a.real, &hard).unwrap();
+        let hard = Identity {
+            real: hard.canonicalize().unwrap(),
+            ..a.clone()
+        };
+        assert!(a.is(&hard, true) && hard.is(&a, true));
+        // The save itself does not refuse the other file either.
+        let real = |of: &Identity| Identity {
+            id: id_of(&b.real),
+            ..of.clone()
+        };
+        assert!(!InUse(vec![(real(&a), true)]).has(&b.real));
+        assert!(InUse(vec![(real(&a), false)]).has(&b.real));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_file_is_known_by_all_its_names() {

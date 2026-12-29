@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
-use wathaeq_core::{EditSession, Error, Protection};
+use wathaeq_core::{EditSession, Error, PendingMarks, Protection};
 
 /// The extension of a copy that could not be read. It stays, and is not offered again.
 const UNREAD: &str = "unreadable";
@@ -117,8 +117,9 @@ enum Outcome {
     Refused,
 }
 
-/// The edits, the passwords for the saved file, and what waits for the answer to a question.
-type State = (u64, Option<Protection>, Vec<Action>);
+/// The edits, the passwords for the saved file, what waits for the answer to a question, and the
+/// marks to black out.
+type State = (u64, Option<Protection>, Vec<Action>, PendingMarks);
 
 fn state(session: &Session) -> State {
     let edit = &session.edit;
@@ -126,12 +127,13 @@ fn state(session: &Session) -> State {
         edit.revision(),
         edit.protection().cloned(),
         session.waiting(),
+        session.marked.to_keep(),
     )
 }
 
 /// Something would be lost if the app stopped now.
 fn is_changed(session: &Session) -> bool {
-    session.edit.is_dirty() || !session.waiting().is_empty()
+    session.edit.is_dirty() || session.marked.is_unused() || !session.waiting().is_empty()
 }
 
 /// The number of a copy, what became of it, and how long to wait before the next one.
@@ -187,6 +189,8 @@ struct Lost {
 pub(super) struct Recovery {
     store: RefCell<Option<Store>>,
     lost: RefCell<Vec<Lost>>,
+    /// Files with changes that only a newer version can bring back.
+    newer: RefCell<Vec<String>>,
 }
 
 fn lock_beside(folder: &Path) -> PathBuf {
@@ -518,6 +522,7 @@ impl TabSet {
         if !newer.is_empty() {
             win.set_error_text(for_newer(&newer, win.get_rtl()).into());
         }
+        *self.recovery.newer.borrow_mut() = newer;
     }
 
     fn ask_lost(&self, win: &ViewerWindow) {
@@ -589,7 +594,7 @@ impl TabSet {
         let mut first = None;
         // Those that cannot be read, and those that are offered again.
         let (mut unread, mut failed) = (Vec::new(), Vec::new());
-        let mut late = false;
+        let (mut late, mut changed, mut marked) = (false, false, false);
         let mut no_adobe = false;
         for left in lost {
             for file in &left.files {
@@ -597,10 +602,12 @@ impl TabSet {
                     Ok(i) => {
                         first = first.or(Some(i));
                         late |= file.late;
-                        no_adobe |= matches!(
-                            &self.tabs.borrow()[i].held,
-                            Held::Open(open) if open.state.borrow().lost_adobe_copy()
-                        );
+                        if let Held::Open(open) = &self.tabs.borrow()[i].held {
+                            let session = open.state.borrow();
+                            no_adobe |= session.lost_adobe_copy();
+                            changed |= session.edit.is_dirty();
+                            marked |= session.has_marks_to_black_out();
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, "a copy of unsaved changes cannot be opened");
@@ -620,17 +627,7 @@ impl TabSet {
             self.edited();
         }
         if first.is_some_and(|i| !self.tabs.borrow()[i].back_unsaved) {
-            win.set_status(
-                match (late, win.get_rtl()) {
-                    (false, true) => "عادت التغييرات. احفظ الملف لتبقى.",
-                    (false, false) => "The changes are back. Save the file to keep them.",
-                    (true, true) => "عادت التغييرات إلا آخرها. احفظ الملف لتبقى.",
-                    (true, false) => {
-                        "The changes are back, but not the latest. Save the file to keep them."
-                    }
-                }
-                .into(),
-            );
+            win.set_status(are_back(late, changed, marked, win.get_rtl()).into());
         }
         let mut said: Vec<String> = [(unread, false), (failed, true)]
             .into_iter()
@@ -640,6 +637,11 @@ impl TabSet {
         if no_adobe {
             // The question about it may have been open when the app stopped.
             said.push(crate::forms::copy_warning(win.get_rtl()).into());
+        }
+        // Showing a file took the line about them away.
+        let newer = self.recovery.newer.borrow();
+        if !newer.is_empty() {
+            said.push(for_newer(&newer, win.get_rtl()));
         }
         if !said.is_empty() {
             win.set_error_text(said.join(" ").into());
@@ -657,7 +659,7 @@ impl TabSet {
                 (self.held(source, session), state)
             }
             Err(Error::PasswordRequired | Error::CertificateRequired { .. }) => {
-                (Held::Locked(bytes), (0, None, Vec::new()))
+                (Held::Locked(bytes), State::default())
             }
             // It belongs to a newer version, and stays for it.
             Err(err @ Error::NewerVersion) => return Err(err.to_string()),
@@ -690,7 +692,7 @@ impl TabSet {
         tab.real.clone_from(&real);
         let clean = self
             .find(source, real.as_deref())
-            .filter(|i| !self.tabs.borrow()[*i].unsaved() && !self.tabs.borrow()[*i].back_unsaved);
+            .filter(|i| !self.tabs.borrow()[*i].asks() && !self.tabs.borrow()[*i].back_unsaved);
         let mut tabs = self.tabs.borrow_mut();
         Ok(match clean {
             Some(i) => {
@@ -955,7 +957,7 @@ impl TabSet {
             let number = kept.number;
             let lock = session.lock.clone().map(Box::new);
             let (copy, whole) = if state.2.is_empty() {
-                (Some(session.edit.snapshot()), true)
+                (Some(session.to_keep()), true)
             } else {
                 drop(session);
                 open.state.borrow_mut().with_waiting(&author)
@@ -1033,6 +1035,27 @@ impl TabSet {
                 let _ = writer.join();
             }
         }
+    }
+}
+
+/// What came back: changes, all but the latest ones if `late`, and marks to black out. Marks alone
+/// are nothing to save.
+fn are_back(late: bool, changed: bool, marked: bool, rtl: bool) -> &'static str {
+    match (late, changed || !marked, marked, rtl) {
+        (true, .., true) => "عادت التغييرات إلا آخرها. احفظ الملف لتبقى.",
+        (true, .., false) => {
+            "The changes are back, but not the latest. Save the file to keep them."
+        }
+        (false, true, false, true) => "عادت التغييرات. احفظ الملف لتبقى.",
+        (false, true, false, false) => "The changes are back. Save the file to keep them.",
+        (false, true, true, true) => {
+            "عادت التغييرات والمواضع المحددة للحجب. احفظ الملف لتبقى التغييرات."
+        }
+        (false, true, true, false) => {
+            "The changes and the marks to black out are back. Save the file to keep the changes."
+        }
+        (false, false, _, true) => "عادت المواضع المحددة للحجب. لم يُحجب شيء بعد.",
+        (false, false, _, false) => "The marks to black out are back. Nothing is blacked out yet.",
     }
 }
 

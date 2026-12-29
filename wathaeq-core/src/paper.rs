@@ -120,8 +120,9 @@ impl PaperDocument {
             size,
             pages: vec![(page, [0., 0., size.0, size.1])],
         };
+        // This checks the page itself, so what is added below is only what places it.
         let pdf = write_sheets(self, &[sheet], PrintScale::Fit, "", false, cancelled)?;
-        Document::open(pdf, doc.limits())
+        Document::open(pdf, doc.limits().for_placed_page())
     }
 
     /// What of `pages` does not get on the paper.

@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use wathaeq_core::{
     encode_png, Allowed, BatesConfig, CropSpec, Document, EditSession, Error, HeaderFooterConfig,
-    Limits, MarkKind, NewMark, OverlayLayer, PageLabelRange, PageLabelStyle, PageSize, Protection,
-    Rect, SaveMode, SaveOptions, SignPicture, WatermarkConfig, WatermarkContent,
+    Limits, MarkKind, NewMark, OverlayLayer, PageLabelRange, PageLabelStyle, PageSize,
+    PendingMarks, Protection, Rect, RedactArea, SaveMode, SaveOptions, SignPicture,
+    WatermarkConfig, WatermarkContent,
 };
 
 fn sample() -> Vec<u8> {
@@ -205,6 +206,141 @@ fn comes_back(copy: &[u8]) {
     let copy = new.recovery_bytes(None).unwrap();
     let saved = back(&copy, None).unwrap().save_bytes(SaveMode::Compact);
     assert_eq!(outline(saved.unwrap()), ["Two", "ملحق"]);
+}
+
+/// Two places marked at once and one more, and what the window knows about them.
+fn marks() -> PendingMarks {
+    let area = |page, x| RedactArea {
+        page,
+        rect: Rect {
+            x,
+            y: 20.5,
+            w: 60.0,
+            h: 12.25,
+        },
+    };
+    PendingMarks {
+        areas: vec![area(0, 10.0), area(0, 30.0), area(0, 90.0)],
+        steps: vec![2, 1],
+        lost: vec![(2, 3)],
+        looked: true,
+        divided: vec![1],
+        unchecked: vec![2, 3],
+    }
+}
+
+/// Nothing is blacked out yet, so they are not in the document, only beside it.
+#[test]
+fn marks_to_black_out_come_back_beside_the_changes() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let mut copy = edit.snapshot();
+    copy.set_pending_marks(marks());
+    let bytes = copy.recovery_bytes(None).unwrap();
+    let mut new = back(&bytes, None).unwrap();
+    assert!(new.is_dirty());
+    assert_eq!(new.take_pending_marks(), marks());
+    assert_eq!(new.take_pending_marks(), PendingMarks::default());
+    let saved = |edit: &EditSession| edit.save_bytes(SaveMode::Compact).unwrap();
+    assert!(saved(&new) == saved(&edit) && saved(&copy) == saved(&edit));
+    // A later copy has only what it is given.
+    assert_eq!(
+        edit.snapshot().take_pending_marks(),
+        PendingMarks::default()
+    );
+}
+
+/// Whoever only marked something changed nothing, and must not be told to save.
+#[test]
+fn a_copy_with_marks_alone_is_no_changed_document() {
+    let mut edit = session(sample(), None);
+    edit.set_pending_marks(marks());
+    assert!(!edit.is_dirty());
+    let mut new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    assert!(!new.is_dirty() && !new.can_undo());
+    assert_eq!(new.take_pending_marks(), marks());
+    // Work goes on from there.
+    mark(&mut new);
+    assert!(new.is_dirty() && new.undo() && !new.is_dirty());
+
+    // What was changed and saved is not in the file that was opened, so it comes back changed.
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    edit.mark_saved();
+    let mut copy = edit.snapshot();
+    copy.set_pending_marks(marks());
+    let new = back(&copy.recovery_bytes(None).unwrap(), None).unwrap();
+    assert!(new.is_dirty());
+}
+
+/// A mark that is nowhere would make the whole copy one that cannot be read.
+#[test]
+fn a_mark_that_fits_no_page_costs_nothing_else() {
+    let mut edit = session(sample(), None);
+    let mut wrong = marks();
+    wrong.areas[1].page = 1000;
+    wrong.areas[2].rect.w = f32::NAN;
+    edit.set_pending_marks(wrong);
+    mark(&mut edit);
+    let mut new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    let left = new.take_pending_marks();
+    assert_eq!((left.areas, left.steps), (vec![marks().areas[0]], vec![1]));
+    assert_eq!(new.marks().0.len(), edit.marks().0.len());
+}
+
+#[test]
+fn marks_in_the_copy_of_a_locked_file_are_locked_too() {
+    let bytes = locked(&word(1), &word(5), Allowed::default());
+    let mut edit = session(bytes, Some(&word(1)));
+    edit.set_pending_marks(marks());
+    let lock = EditSession::lock_of(edit.base_document(), &word(1)).unwrap();
+    let copy = edit.recovery_bytes(Some(&lock)).unwrap();
+    // The place of the first mark, as it is packed.
+    let mut place = 10.0f32.to_le_bytes().to_vec();
+    place.extend(20.5f32.to_le_bytes());
+    assert!(!copy.windows(8).any(|w| w == place));
+    assert!(matches!(back(&copy, None), Err(Error::PasswordRequired)));
+    let mut new = back(&copy, Some(&word(1))).unwrap();
+    assert_eq!(new.take_pending_marks(), marks());
+    assert!(!new.is_dirty());
+}
+
+/// Where the number of the version, the check sum and the rest of a copy begin.
+const PARTS: [usize; 3] = [16, 20, 52];
+/// What version 8 added at the end of a copy without marks: five empty lists and two answers.
+const ADDED: usize = 5 * 8 + 2;
+
+/// A copy as version 7 made it, which had no marks and did not check its number.
+fn from_version_7(edit: &EditSession) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut copy = edit.recovery_bytes(None).unwrap();
+    let end = copy.len() - ADDED;
+    assert!(copy[end..].iter().all(|byte| *byte == 0));
+    copy.truncate(end);
+    let [number, sum, body] = PARTS;
+    copy[number..sum].copy_from_slice(&7u32.to_le_bytes());
+    let new = Sha256::digest(&copy[body..]);
+    copy[sum..body].copy_from_slice(&new);
+    copy
+}
+
+#[test]
+fn a_copy_from_before_the_marks_comes_back() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let old = from_version_7(&edit);
+    let mut new = back(&old, None).unwrap();
+    assert!(new.is_dirty());
+    assert_eq!(new.marks().0.len(), edit.marks().0.len());
+    assert_eq!(new.take_pending_marks(), PendingMarks::default());
+
+    // Another number would have the rest read in another way, so it is checked from now on.
+    let mut copy = edit.recovery_bytes(None).unwrap();
+    copy[PARTS[0]..PARTS[1]].copy_from_slice(&7u32.to_le_bytes());
+    assert!(matches!(back(&copy, None), Err(Error::InvalidPdf(_))));
+    let mut old = old;
+    old[PARTS[0]..PARTS[1]].copy_from_slice(&8u32.to_le_bytes());
+    assert!(matches!(back(&old, None), Err(Error::InvalidPdf(_))));
 }
 
 #[test]

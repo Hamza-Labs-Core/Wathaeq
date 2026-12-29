@@ -4,8 +4,9 @@
 #![cfg(not(feature = "write-text"))]
 
 use wathaeq_core::{
-    find_matches, measure_text, untypable_letters, Document, EditSession, Error, FieldValue,
-    Limits, OverlayLayer, SaveMode, SignPicture, WatermarkConfig, WatermarkContent,
+    find_matches, measure_text, untypable_letters, BatesConfig, Document, EditSession, Error,
+    FieldValue, HeaderFooterConfig, Limits, OverlayLayer, SaveMode, SignPicture, WatermarkConfig,
+    WatermarkContent,
 };
 
 const DATE: &str = "D:20261224101500Z";
@@ -74,18 +75,56 @@ fn typed_text_is_refused_before_anything_changes() {
     assert_eq!(signature.checked().err(), Some(Error::NoTextWriting));
 }
 
-#[test]
-fn a_stamp_that_needs_a_font_is_an_error_and_never_missing() {
-    for mode in MODES {
-        // Every reader has a font for these letters.
-        let mut edit = open(&sample("en"));
-        edit.add_overlay(watermark("DRAFT")).unwrap();
-        let plain = edit.save_bytes(mode).unwrap();
-        assert!(read(plain, 0).contains("DRAFT"));
+fn header(text: &str) -> HeaderFooterConfig {
+    HeaderFooterConfig {
+        header_center: text.into(),
+        filename: "عقد.pdf".into(),
+        ..HeaderFooterConfig::default()
+    }
+}
 
-        let mut edit = open(&sample("en"));
-        edit.add_overlay(watermark("مسودة")).unwrap();
-        assert_eq!(edit.save_bytes(mode).err(), Some(Error::NoTextWriting));
+fn bates(prefix: &str, font: Option<Vec<u8>>) -> OverlayLayer {
+    OverlayLayer::Bates(BatesConfig {
+        prefix: prefix.into(),
+        font_bytes: font,
+        ..BatesConfig::default()
+    })
+}
+
+/// Nobody finds out at the save that a stamp keeps the file from being saved.
+#[test]
+fn a_stamp_that_needs_a_font_is_refused_at_once() {
+    let right_to_left = HeaderFooterConfig {
+        rtl: true,
+        ..header("Contract")
+    };
+    let refused = [
+        watermark("مسودة"),
+        watermark("Entwurf für alle"),
+        OverlayLayer::HeaderFooter(header("سري")),
+        // The name of the file is not in the letters that every reader has.
+        OverlayLayer::HeaderFooter(header("<<Filename>>")),
+        OverlayLayer::HeaderFooter(right_to_left),
+        bates("قضية-", None),
+        // It was chosen, so nothing else may take its place.
+        bates("CASE-", Some(vec![0])),
+    ];
+    let mut edit = open(&sample("en"));
+    for layer in refused {
+        assert_eq!(edit.add_overlay(layer).err(), Some(Error::NoTextWriting));
+        assert!(!edit.is_dirty() && !edit.can_undo());
+    }
+
+    // Every reader has a font for these letters.
+    edit.add_overlay(watermark("DRAFT")).unwrap();
+    edit.add_overlay(OverlayLayer::HeaderFooter(header("Contract <<Date>>")))
+        .unwrap();
+    edit.add_overlay(bates("CASE-", None)).unwrap();
+    for mode in MODES {
+        let text = read(edit.save_bytes(mode).unwrap(), 0);
+        for stamp in ["DRAFT", "Contract ", "CASE-000001"] {
+            assert!(text.contains(stamp), "{stamp}: {text}");
+        }
     }
 }
 
