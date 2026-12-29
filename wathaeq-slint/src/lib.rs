@@ -19,6 +19,7 @@ mod bookmarks;
 mod close;
 mod compare;
 mod composing;
+mod content;
 mod data;
 mod exports;
 mod files;
@@ -26,7 +27,6 @@ mod forms;
 mod layout;
 #[cfg(feature = "winit")]
 pub mod leaving;
-mod content;
 mod links;
 mod markup;
 mod numbering;
@@ -37,7 +37,6 @@ mod picture;
 mod places;
 mod portable;
 mod properties;
-mod workflows;
 mod protect;
 mod read;
 #[cfg(feature = "recent-files")]
@@ -53,6 +52,7 @@ mod speech;
 mod tabs;
 mod waiting;
 mod watermark;
+mod workflows;
 mod writing;
 pub use close::{file_window_closed, is_closing};
 pub use data::data_folder;
@@ -86,8 +86,7 @@ use wathaeq_core::{
     classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
     CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
     OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
-    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
-    Written,
+    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent, Written,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -201,7 +200,8 @@ impl LruCache {
                     self.entries.iter().position(|e| {
                         e.key.scale_q != key.scale_q
                             || e.key.rotation != key.rotation
-                            || e.key.invert_paper != key.invert_paper || e.key.paper != key.paper
+                            || e.key.invert_paper != key.invert_paper
+                            || e.key.paper != key.paper
                     })
                 })
                 .unwrap_or(0);
@@ -377,7 +377,10 @@ impl RenderQueueState {
         self.epoch
     }
 
-    fn start_for_epoch(&mut self, cached_epoch: u64) -> Option<(u64, u64, RenderKey, Arc<AtomicBool>)> {
+    fn start_for_epoch(
+        &mut self,
+        cached_epoch: u64,
+    ) -> Option<(u64, u64, RenderKey, Arc<AtomicBool>)> {
         if self.epoch != cached_epoch {
             return None;
         }
@@ -929,11 +932,7 @@ impl Session {
         pages: Option<&[usize]>,
         at: usize,
     ) -> Result<usize> {
-        let src = Arc::new(Document::open_with(
-            bytes,
-            password,
-            self.edit.limits(),
-        )?);
+        let src = Arc::new(Document::open_with(bytes, password, self.edit.limits())?);
         let page_list: Vec<usize> = match pages {
             Some(sel) => sel.to_vec(),
             None => (0..src.page_count()).collect(),
@@ -1058,11 +1057,9 @@ impl Session {
             return Ok(0);
         }
         let limits = self.edit.limits();
-        let min_queued_pages: usize = items
-            .iter()
-            .fold(0usize, |acc, item| {
-                acc.saturating_add(item.pages.as_ref().map_or(1, Vec::len))
-            });
+        let min_queued_pages: usize = items.iter().fold(0usize, |acc, item| {
+            acc.saturating_add(item.pages.as_ref().map_or(1, Vec::len))
+        });
         if self.edit.page_count().saturating_add(min_queued_pages) > limits.max_pages {
             self.merge_queue = items;
             return Err(Error::BudgetExceeded(format!(
@@ -1082,18 +1079,19 @@ impl Session {
                         ));
                     }
                 }
-                let doc = match Document::open_with_password(
-                    item.bytes.to_vec(),
-                    &item.password,
-                    limits,
-                ) {
-                    Ok(d) => Arc::new(d),
-                    Err(err) => {
-                        self.merge_queue = items;
-                        return Err(err);
-                    }
-                };
-                let add_n = item.pages.as_ref().map_or_else(|| doc.page_count(), Vec::len);
+                let doc =
+                    match Document::open_with_password(item.bytes.to_vec(), &item.password, limits)
+                    {
+                        Ok(d) => Arc::new(d),
+                        Err(err) => {
+                            self.merge_queue = items;
+                            return Err(err);
+                        }
+                    };
+                let add_n = item
+                    .pages
+                    .as_ref()
+                    .map_or_else(|| doc.page_count(), Vec::len);
                 running_pages = running_pages.saturating_add(add_n);
                 if running_pages > limits.max_pages {
                     self.merge_queue = items;
@@ -1478,7 +1476,11 @@ impl Session {
             .iter()
             .map(|m| m.w)
             .fold(1.0f32, f32::max);
-        if self.rows.two { widest * 2.0 } else { widest }
+        if self.rows.two {
+            widest * 2.0
+        } else {
+            widest
+        }
     }
 
     /// Clamp a requested render scale strictly downward so the resulting RGBA bitmap fits
@@ -1682,7 +1684,12 @@ impl Session {
             return String::new();
         }
         let mut found = self.format_matches(rtl);
-        if let Some(more) = self.matches.is_empty().then(|| self.may_be_missed(rtl)).flatten() {
+        if let Some(more) = self
+            .matches
+            .is_empty()
+            .then(|| self.may_be_missed(rtl))
+            .flatten()
+        {
             found = format!("{found} · {more}");
         }
         // Only pages that were searched are asked, so nothing is read here.
@@ -2014,7 +2021,14 @@ pub fn compute_visible_pages(
     scale: f32,
     gap: f32,
 ) -> (Vec<usize>, Option<usize>) {
-    visible_in_rows(metrics, layout::Rows::default(), view_top, view_h, scale, gap)
+    visible_in_rows(
+        metrics,
+        layout::Rows::default(),
+        view_top,
+        view_h,
+        scale,
+        gap,
+    )
 }
 
 fn visible_in_rows(
@@ -2111,9 +2125,27 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ),
     ("first-page", "First page", "الصفحة الأولى", "Home", false),
     ("last-page", "Last page", "الصفحة الأخيرة", "End", false),
-    ("go-to-page", "Go to page", "الانتقال إلى صفحة", "Ctrl+G", false),
-    ("go-back", "Back to where you were", "الرجوع إلى حيث كنت", "Alt+Left", false),
-    ("go-forward", "Forward again", "التقدم مرة أخرى", "Alt+Right", false),
+    (
+        "go-to-page",
+        "Go to page",
+        "الانتقال إلى صفحة",
+        "Ctrl+G",
+        false,
+    ),
+    (
+        "go-back",
+        "Back to where you were",
+        "الرجوع إلى حيث كنت",
+        "Alt+Left",
+        false,
+    ),
+    (
+        "go-forward",
+        "Forward again",
+        "التقدم مرة أخرى",
+        "Alt+Right",
+        false,
+    ),
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
     ("zoom-area", "Zoom to area", "تكبير منطقة", "", false),
     ("magnifier", "Magnifier", "عدسة مكبرة", "", false),
@@ -2144,8 +2176,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("open", "Open a file", "فتح ملف", "Ctrl+O", false),
-    ("close-tab", "Close this file", "إغلاق هذا الملف", "Ctrl+W", false),
-    ("next-tab", "Next open file", "الملف المفتوح التالي", "Ctrl+Tab", false),
+    (
+        "close-tab",
+        "Close this file",
+        "إغلاق هذا الملف",
+        "Ctrl+W",
+        false,
+    ),
+    (
+        "next-tab",
+        "Next open file",
+        "الملف المفتوح التالي",
+        "Ctrl+Tab",
+        false,
+    ),
     (
         "previous-tab",
         "Previous open file",
@@ -2153,8 +2197,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+Shift+Tab",
         false,
     ),
-    ("external-tabs", "Open files in new tabs", "فتح الملفات في علامات تبويب جديدة", "", false),
-    ("external-windows", "Open files in separate windows", "فتح الملفات في نوافذ منفصلة", "", false),
+    (
+        "external-tabs",
+        "Open files in new tabs",
+        "فتح الملفات في علامات تبويب جديدة",
+        "",
+        false,
+    ),
+    (
+        "external-windows",
+        "Open files in separate windows",
+        "فتح الملفات في نوافذ منفصلة",
+        "",
+        false,
+    ),
     (
         "reopen-tabs",
         "Open these files next time, or stop",
@@ -2162,8 +2218,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("fit-page", "Fit whole page", "ملاءمة الصفحة كاملة", "Ctrl+9", false),
-    ("two-pages", "Two pages side by side", "صفحتان متجاورتان", "Ctrl+2", false),
+    (
+        "fit-page",
+        "Fit whole page",
+        "ملاءمة الصفحة كاملة",
+        "Ctrl+9",
+        false,
+    ),
+    (
+        "two-pages",
+        "Two pages side by side",
+        "صفحتان متجاورتان",
+        "Ctrl+2",
+        false,
+    ),
     (
         "rotate-cw",
         "Rotate view clockwise",
@@ -2182,7 +2250,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("sidebar", "Sidebar", "الشريط الجانبي", "", false),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
-    ("edit-content", "Edit page content", "تحرير محتوى الصفحة", "", false),
+    (
+        "edit-content",
+        "Edit page content",
+        "تحرير محتوى الصفحة",
+        "",
+        false,
+    ),
     ("speech-play", "Read aloud", "القراءة بصوت عالٍ", "F8", false),
     (
         "speech-stop",
@@ -2193,7 +2267,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ),
     ("edit-links", "Edit links", "تحرير الروابط", "", false),
     ("add-title", "Add a title", "إضافة عنوان", "", false),
-    ("attachments", "Attached files", "الملفات المرفقة", "", false),
+    (
+        "attachments",
+        "Attached files",
+        "الملفات المرفقة",
+        "",
+        false,
+    ),
     ("signatures", "Signatures", "التوقيعات", "", false),
     ("reader", "Reader mode", "وضع القراءة", "", false),
     ("organize", "Organize mode", "وضع التنظيم", "", false),
@@ -2204,20 +2284,8 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    (
-        "highlight",
-        "Highlight",
-        "تظليل",
-        "Ctrl+Shift+H",
-        false,
-    ),
-    (
-        "underline",
-        "Underline",
-        "تسطير",
-        "Ctrl+Shift+U",
-        false,
-    ),
+    ("highlight", "Highlight", "تظليل", "Ctrl+Shift+H", false),
+    ("underline", "Underline", "تسطير", "Ctrl+Shift+U", false),
     (
         "strike",
         "Strikethrough",
@@ -2267,7 +2335,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("batch-actions", "Batch actions", "معالجة ملفات متعددة", "", false),
+    (
+        "batch-actions",
+        "Batch actions",
+        "معالجة ملفات متعددة",
+        "",
+        false,
+    ),
     (
         "accessibility",
         "Check and repair accessibility",
@@ -2276,13 +2350,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("password", "File password", "كلمة مرور للملف", "", false),
-    (
-        "redact",
-        "Black out for good",
-        "حجب نهائي",
-        "",
-        false,
-    ),
+    ("redact", "Black out for good", "حجب نهائي", "", false),
     (
         "compare",
         "Compare with another file",
@@ -2915,7 +2983,10 @@ where
 }
 
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
-pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+pub fn window(
+    session: Session,
+    rtl: bool,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     let (win, binding) = new_window_inner(update::UpdaterSetup::Production {
         active_doc_path: None,
     })?;
@@ -2935,8 +3006,9 @@ pub struct ExportTarget {
     pub rtl: bool,
 }
 
-type ExportPageSink =
-    Arc<dyn Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String> + Send + Sync>;
+type ExportPageSink = Arc<
+    dyn Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String> + Send + Sync,
+>;
 /// An export that waits for an answer: whether to replace files.
 type PendingExport = Box<dyn FnOnce(bool)>;
 type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
@@ -3405,77 +3477,69 @@ fn bind_session(
 
     if let Err(err) = std::thread::Builder::new()
         .name("wathaeq-render".to_string())
-        .spawn(move || {
-            'worker: loop {
-                let (cached_epoch, doc_arc) = {
-                    let Ok(guard) = worker_queue.lock() else {
-                        return;
-                    };
-                    (guard.epoch, Arc::clone(&guard.doc))
+        .spawn(move || 'worker: loop {
+            let (cached_epoch, doc_arc) = {
+                let Ok(guard) = worker_queue.lock() else {
+                    return;
                 };
-                let render_cache = RenderCache::new();
+                (guard.epoch, Arc::clone(&guard.doc))
+            };
+            let render_cache = RenderCache::new();
+            loop {
                 loop {
-                    loop {
-                        let next = {
-                            let Ok(mut guard) = worker_queue.lock() else {
-                                return;
-                            };
-                            guard.start_for_epoch(cached_epoch)
+                    let next = {
+                        let Ok(mut guard) = worker_queue.lock() else {
+                            return;
                         };
-                        let Some((epoch, gen, job, stop)) = next else {
-                            let epoch_changed = worker_queue
-                                .lock()
-                                .map(|g| g.epoch != cached_epoch)
-                                .unwrap_or(false);
-                            if epoch_changed {
-                                continue 'worker;
-                            }
-                            break;
-                        };
-                        let opts = RenderOptions {
-                            rotation: job.rotation,
-                            invert_paper: job.invert_paper,
-                            ..Default::default()
-                        };
-                        let res = paper::render(
-                            &doc_arc,
-                            job,
-                            opts,
-                            &stop,
-                            &render_cache,
-                        );
-                        let outcome = match res {
-                            Ok((pixels, partial)) => RenderOutcome::Ready {
-                                epoch,
-                                gen,
-                                key: job,
-                                pixels,
-                                partial,
-                            },
-                            Err(Error::Cancelled) => RenderOutcome::Cancelled {
-                                epoch,
-                                gen,
-                                key: job,
-                            },
-                            Err(err) => {
-                                tracing::warn!(page = job.page, %err, "page render failed");
-                                RenderOutcome::Failed { epoch, gen }
-                            }
-                        };
-                        if let Ok(mut guard) = worker_queue.lock() {
-                            guard.finish_for_epoch(epoch, gen, job);
+                        guard.start_for_epoch(cached_epoch)
+                    };
+                    let Some((epoch, gen, job, stop)) = next else {
+                        let epoch_changed = worker_queue
+                            .lock()
+                            .map(|g| g.epoch != cached_epoch)
+                            .unwrap_or(false);
+                        if epoch_changed {
+                            continue 'worker;
                         }
-                        let _ = done_tx.send(outcome);
-                        let weak_clone = weak_for_worker.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_clone.upgrade() {
-                                w.invoke_drain();
-                            }
-                        });
+                        break;
+                    };
+                    let opts = RenderOptions {
+                        rotation: job.rotation,
+                        invert_paper: job.invert_paper,
+                        ..Default::default()
+                    };
+                    let res = paper::render(&doc_arc, job, opts, &stop, &render_cache);
+                    let outcome = match res {
+                        Ok((pixels, partial)) => RenderOutcome::Ready {
+                            epoch,
+                            gen,
+                            key: job,
+                            pixels,
+                            partial,
+                        },
+                        Err(Error::Cancelled) => RenderOutcome::Cancelled {
+                            epoch,
+                            gen,
+                            key: job,
+                        },
+                        Err(err) => {
+                            tracing::warn!(page = job.page, %err, "page render failed");
+                            RenderOutcome::Failed { epoch, gen }
+                        }
+                    };
+                    if let Ok(mut guard) = worker_queue.lock() {
+                        guard.finish_for_epoch(epoch, gen, job);
                     }
-                    if wake_rx.recv().is_err() {
-                        break 'worker;
-                    }
+                    let _ = done_tx.send(outcome);
+                    let weak_clone = weak_for_worker.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_clone.upgrade() {
+                            w.invoke_drain();
+                        }
+                    });
+                }
+                if wake_rx.recv().is_err() {
+                    break 'worker;
                 }
             }
         })
@@ -3599,7 +3663,9 @@ fn bind_session(
                                     }
                                 }
                             };
-                            if !summary.partial_pages.is_empty() || !summary.clamped_pages.is_empty() {
+                            if !summary.partial_pages.is_empty()
+                                || !summary.clamped_pages.is_empty()
+                            {
                                 msg.push_str(if rtl_now {
                                     " (تحذير: بعض الصفحات غير مكتملة أو مقيدة الدقة)"
                                 } else {
@@ -3661,7 +3727,8 @@ fn bind_session(
                         }
                         let mut s = state.borrow_mut();
                         if key.rotation != s.options.rotation
-                            || key.invert_paper != s.options.invert_paper || key.paper != s.paper
+                            || key.invert_paper != s.options.invert_paper
+                            || key.paper != s.paper
                         {
                             continue;
                         }
@@ -3674,12 +3741,23 @@ fn bind_session(
                         };
                         if !inserted {
                             // Never bump versions if insertion failed; avoids infinite render loops.
-                            tracing::warn!(page = key.page, thumb = key.thumbnail, "rendered bitmap exceeded cache budget");
+                            tracing::warn!(
+                                page = key.page,
+                                thumb = key.thumbnail,
+                                "rendered bitmap exceeded cache budget"
+                            );
                             continue;
                         }
                         if !key.thumbnail || partial {
                             let existing = s.partial_pages.get(&key.page).copied().unwrap_or(false);
-                            s.partial_pages.insert(key.page, if key.thumbnail { existing || partial } else { partial });
+                            s.partial_pages.insert(
+                                key.page,
+                                if key.thumbnail {
+                                    existing || partial
+                                } else {
+                                    partial
+                                },
+                            );
                         }
                         let slot = key.page * 2 + usize::from(key.thumbnail);
                         if let Some(v) = versions.row_data(slot) {
@@ -3938,7 +4016,7 @@ fn bind_session(
                 s.row_mates(idx)
             } else {
                 let metrics = s.page_metrics();
-                let (vis, dominant) = 
+                let (vis, dominant) =
                     visible_in_rows(&metrics, s.rows, view_top, view_h, scale, gap);
                 // A page keeps being the current one while its row is, first in it or not.
                 let current = cur_page_1based.max(1) as usize - 1;
@@ -4010,9 +4088,11 @@ fn bind_session(
         let state = Rc::clone(&state);
         let marks = Rc::clone(&marks);
         win.on_select_range_again(move |page, from, to| {
-            let (Ok(page), Ok(from), Ok(to)) =
-                (usize::try_from(page), usize::try_from(from), usize::try_from(to))
-            else {
+            let (Ok(page), Ok(from), Ok(to)) = (
+                usize::try_from(page),
+                usize::try_from(from),
+                usize::try_from(to),
+            ) else {
                 return;
             };
             let mut s = state.borrow_mut();
@@ -5147,7 +5227,10 @@ fn bind_session(
                 let compact = compact || s.edit.protection().is_some();
                 let mut unclear = false;
                 let written = s
-                    .save_edited_checked(SaveOptions { mode, allow_decrypt })
+                    .save_edited_checked(SaveOptions {
+                        mode,
+                        allow_decrypt,
+                    })
                     .map_err(|err| format!("{err}"))
                     .and_then(|new| {
                         unclear = new.unclear;
@@ -5295,7 +5378,11 @@ fn bind_session(
                     let weak = weak.clone();
                     Box::new(move |replace| {
                         let rtl = weak.upgrade().is_some_and(|w| w.get_rtl());
-                        let target = ExportTarget { inputs, replace, rtl };
+                        let target = ExportTarget {
+                            inputs,
+                            replace,
+                            rtl,
+                        };
                         if let Some(prev) = export_cancel.borrow_mut().take() {
                             prev.store(true, Ordering::Relaxed);
                         }
@@ -5347,7 +5434,9 @@ fn bind_session(
                                     &cancel,
                                     |img| {
                                         let _guard = write_lock.lock().map_err(|_| {
-                                            Error::InvalidPdf("export writer lock poisoned".to_string())
+                                            Error::InvalidPdf(
+                                                "export writer lock poisoned".to_string(),
+                                            )
                                         })?;
                                         if cancel.load(Ordering::Relaxed) {
                                             return Err(Error::Cancelled);
@@ -5377,7 +5466,9 @@ fn bind_session(
                             });
                         if let Err(err) = spawn_res {
                             if let Some(w) = weak.upgrade() {
-                                w.set_error_text(format!("Could not start background export: {err}").into());
+                                w.set_error_text(
+                                    format!("Could not start background export: {err}").into(),
+                                );
                             }
                         }
                     })
@@ -5506,7 +5597,10 @@ mod queue_and_cache_tests {
 
         let (g0, started, stop0) = reqs.start().expect("job starts");
         assert_eq!(started, k0);
-        assert!(!reqs.request(k0), "active non-cancelled in-flight job coalesces");
+        assert!(
+            !reqs.request(k0),
+            "active non-cancelled in-flight job coalesces"
+        );
 
         // Scroll away cancels in-flight job; returning BEFORE worker retires it MUST re-enqueue!
         reqs.prune_offscreen(&[10]);
@@ -5529,7 +5623,11 @@ mod queue_and_cache_tests {
     fn scale_quantizes_downward_and_lru_cache_strictly_obeys_budget() {
         // 0.1874 * 64 = 11.9936 -> must floor to 11/64 (0.171875), never round up to 12/64!
         let k = RenderKey::new(0, 0.1874, true, RenderOptions::default());
-        assert!(k.scale() <= 0.1874, "scale must quantize downward: {}", k.scale());
+        assert!(
+            k.scale() <= 0.1874,
+            "scale must quantize downward: {}",
+            k.scale()
+        );
 
         let mut cache = LruCache::new(400);
         let make_px = |w: u32, h: u32| SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
@@ -5546,7 +5644,10 @@ mod queue_and_cache_tests {
 
         assert!(cache.insert(k2, make_px(10, 5), false, &[0]));
         assert!(cache.used_bytes() <= 400);
-        assert!(cache.get(k0).is_some(), "pinned visible page 0 must stay resident");
+        assert!(
+            cache.get(k0).is_some(),
+            "pinned visible page 0 must stay resident"
+        );
         assert!(cache.get(k1).is_none(), "unpinned page 1 should be evicted");
         assert!(cache.get(k2).is_some());
     }
@@ -5587,9 +5688,18 @@ mod queue_and_cache_tests {
         assert!(reqs.is_desired(k_b));
 
         reqs.mark_satisfied(k_a);
-        assert!(stop_b.load(Ordering::Relaxed), "returning to cached A must cancel stale in-flight B");
-        assert!(reqs.is_desired(k_a), "desired key must update to A on cache hit");
-        assert!(!reqs.is_desired(k_b), "stale B must fail desired check if it finishes");
+        assert!(
+            stop_b.load(Ordering::Relaxed),
+            "returning to cached A must cancel stale in-flight B"
+        );
+        assert!(
+            reqs.is_desired(k_a),
+            "desired key must update to A on cache hit"
+        );
+        assert!(
+            !reqs.is_desired(k_b),
+            "stale B must fail desired check if it finishes"
+        );
 
         // Stale scale of pinned visible page 0 must be evicted before current scale of visible page 1.
         let mut cache = LruCache::new(400);
@@ -5603,7 +5713,10 @@ mod queue_and_cache_tests {
         // NOT p1_cur (current scale 2.0)!
         assert!(cache.insert(p0_cur, make_px(10, 5), false, &[0, 1]));
         assert!(cache.get(p0_old).is_none(), "stale scale must evict first");
-        assert!(cache.get(p1_cur).is_some(), "current scale of visible page must remain");
+        assert!(
+            cache.get(p1_cur).is_some(),
+            "current scale of visible page must remain"
+        );
         assert!(cache.get(p0_cur).is_some());
     }
 
@@ -5640,7 +5753,13 @@ mod queue_and_cache_tests {
                 ]),
             );
             b.set_catalog_id(cat);
-            Arc::new(Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap())
+            Arc::new(
+                Document::open(
+                    b.finish_compact(Limits::standalone()).unwrap(),
+                    Limits::standalone(),
+                )
+                .unwrap(),
+            )
         };
 
         let mut q = RenderQueueState::new(make_doc());
