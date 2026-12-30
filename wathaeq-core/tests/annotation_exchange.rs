@@ -520,6 +520,9 @@ fn two_people_may_have_used_the_same_name() {
     }
 }
 
+/// Makes a file with a comment of this name.
+type Write<'a> = &'a dyn Fn(&str) -> String;
+
 /// Only the app itself says that a name stands for another one.
 #[test]
 fn names_that_differ_by_a_number_are_two_names() {
@@ -530,7 +533,7 @@ fn names_that_differ_by_a_number_are_two_names() {
         ))
     };
     // How many comments there are before the second of the two comes.
-    let kinds: [(&dyn Fn(&str) -> String, usize); 2] = [(&note, 1), (&reply, 2)];
+    let kinds: [(Write, usize); 2] = [(&note, 1), (&reply, 2)];
     for (write, count) in kinds {
         for [first, second] in [["n", "n.1"], ["n.1", "n"], ["n.1", "n.2"]] {
             let (first, second) = (write(first), write(second));
@@ -808,7 +811,7 @@ fn an_answer_that_comes_alone_in_the_web_format_finds_its_comment() {
 
 /// A note named `a`, and what people decided about it one after the other. What is said about it
 /// names no page.
-fn decided(format: Format, list: &[(&str, &str)]) -> Vec<u8> {
+fn decided(format: Format, list: Said) -> Vec<u8> {
     let each = |write: &dyn Fn(usize, &str, &str) -> String| -> String {
         let list = list.iter().enumerate();
         list.map(|(i, (author, state))| write(i, author, state))
@@ -856,9 +859,12 @@ fn decided(format: Format, list: &[(&str, &str)]) -> Vec<u8> {
     }
 }
 
+/// Who said what, one after the other.
+type Said<'a> = &'a [(&'a str, &'a str)];
+
 #[test]
 fn the_last_decision_counts_and_what_was_decided_here_stands() {
-    let cases: [(&[(&str, &str)], ReviewState, &str); 6] = [
+    let cases: [(Said, ReviewState, &str); 6] = [
         (
             &[("Sara", "Accepted"), ("Omar", "Rejected")],
             ReviewState::Rejected,
@@ -968,6 +974,17 @@ fn long_comments_are_whole_in_fdf_or_refused() {
     assert_eq!(count(file(reply)).unwrap(), 2);
     assert!(count(file(&reply.replace("inreplyto", "page=\"x\" inreplyto"))).is_err());
     assert!(count(file(r#"<text rect="1,1,9,9"/>"#)).is_err());
+    // What is not read does not need one either.
+    for other in [
+        "<< /Subtype /Link /Rect [1 1 9 9] >>",
+        "<< /Subtype /FileAttachment /Rect [1 1 9 9] >>",
+        "<< /Subtype /Stamp /Name /Seal /Rect [1 1 9 9] >>",
+    ] {
+        assert_eq!(count(fdf("/Page 0", other)).unwrap(), 1, "{other}");
+    }
+    for other in ["<link/>", "<sound page=\"x\"/>", "<stamp icon=\"Seal\"/>"] {
+        assert_eq!(count(file(other)).unwrap(), 1, "{other}");
+    }
 }
 
 /// A small file can say the same long thing in many places.
