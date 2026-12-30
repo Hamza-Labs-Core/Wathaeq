@@ -40,6 +40,8 @@ pub use typed::{fonts_read, measure_text, typed_text, untypable_letters, TEXT_SI
 
 /// Longest text kept in one note or comment, in characters.
 pub const MAX_MARK_TEXT: usize = 32_000;
+/// Room for a comment of [`MAX_MARK_TEXT`] characters in any encoding, with the mark before it.
+const MAX_CONTENTS_BYTES: usize = 4 * MAX_MARK_TEXT + 8;
 /// Most marks listed for one document. More are still drawn and kept.
 pub const MAX_LISTED_MARKS: usize = 5_000;
 /// Side of a note's icon, in points.
@@ -277,12 +279,14 @@ struct Added {
     answers: Option<MarkRef>,
     state: Option<ReviewState>,
     file: Option<attachments::File>,
-    /// The name it had in the file it was imported from.
+    /// The name it had in the file it was imported from, empty when that gave it none. `None` for
+    /// what was made here.
     name: Option<String>,
 }
 
 impl Added {
-    /// Its name without what tells the tools of this app.
+    /// Its name without what tells the tools of this app. Empty when it was imported without one,
+    /// and then a saved file gives it none either.
     fn plain_name(&self) -> String {
         match (&self.name, self.typed) {
             (Some(name), _) => name.clone(),
@@ -569,10 +573,36 @@ fn read_color_at(dict: &HDict<'_>, key: &[u8]) -> Option<[u8; 3]> {
 
 fn read_text(dict: &HDict<'_>, key: &[u8], limits: Limits) -> String {
     dict.get::<HString<'_>>(key)
-        .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
+        .map(|s| decode_text(s.as_bytes(), limits.max_string_bytes))
         .unwrap_or_default()
+}
+
+fn decode_text(bytes: &[u8], most: usize) -> String {
+    decode_pdf_string_bounded(bytes, most)
         .replace("\r\n", "\n")
         .replace('\r', "\n")
+}
+
+/// How many bytes of what the comments of a document say are read, all together.
+fn contents_room(limits: Limits) -> usize {
+    let most = limits.max_page_text_bytes.saturating_mul(16);
+    most.clamp(MAX_CONTENTS_BYTES, exchange::MAX_BYTES)
+}
+
+/// What a comment says. Many of them can share one long string, so what is read of all of them is
+/// taken from the room that is left on the page and in the document.
+fn read_contents(dict: &HDict<'_>, on_page: &mut usize, in_document: &mut usize) -> String {
+    let allowed = MAX_CONTENTS_BYTES.min(*on_page).min(*in_document);
+    if allowed == 0 {
+        return String::new();
+    }
+    let Some(s) = dict.get::<HString<'_>>(b"Contents") else {
+        return String::new();
+    };
+    let used = s.as_bytes().len().min(allowed);
+    *on_page -= used;
+    *in_document -= used;
+    decode_text(s.as_bytes(), allowed)
 }
 
 fn read_quads(dict: &HDict<'_>, kind: MarkKind) -> Vec<Quad> {
@@ -601,7 +631,7 @@ fn read_quads(dict: &HDict<'_>, kind: MarkKind) -> Vec<Quad> {
 }
 
 fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
-    read_page(doc, page).0
+    read_page(doc, page, &mut contents_room(doc.limits())).0
 }
 
 /// What each annotation of a page names. A save keeps or drops all of them, so none is left out.
@@ -637,9 +667,11 @@ pub(crate) fn with_followers(
     taken_along(&read_links(doc, page), deleted)
 }
 
-/// The comments of a page, and the decisions about them.
-fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
+/// The comments of a page, and the decisions about them. `room` is what [`contents_room`] left
+/// for this page and the next ones.
+fn read_page(doc: &Document, page: usize, room: &mut usize) -> (Vec<Existing>, Vec<Decision>) {
     let limits = doc.limits();
+    let mut on_page = limits.max_page_text_bytes.max(MAX_CONTENTS_BYTES);
     let (mut out, mut decisions) = (Vec::new(), Vec::new());
     let Some(raw) = doc.raw_pdf().pages().get(page) else {
         return (out, decisions);
@@ -716,7 +748,7 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
             kind,
             quads,
             color,
-            text: read_text(&dict, b"Contents", limits),
+            text: read_contents(&dict, &mut on_page, room),
             author: read_text(&dict, b"T", limits),
             date: read_text(&dict, b"M", limits),
             flags,
@@ -961,7 +993,9 @@ fn new_annotation(
     d.dict_set(b"C", color_array(mark.color));
     d.dict_set(b"F", PdfVal::Int(4));
     d.dict_set(b"P", PdfVal::Ref(page.0, page.1));
-    d.dict_set(b"NM", PdfVal::text_str(&name));
+    if !name.is_empty() {
+        d.dict_set(b"NM", PdfVal::text_str(&name));
+    }
     d.dict_set(b"Contents", PdfVal::text_str(&mark.text));
     if !mark.author.is_empty() {
         d.dict_set(b"T", PdfVal::text_str(&mark.author));
@@ -1214,7 +1248,7 @@ pub(crate) fn apply_to_source(
             }
         }
 
-        let (comments, decisions) = read_page(doc, page);
+        let (comments, decisions) = read_page(doc, page, &mut contents_room(limits));
         let threads = Threads::new(&comments, &decisions, &links);
         let mut written: HashMap<u64, u32> = HashMap::new();
         for added in marks
@@ -1382,12 +1416,13 @@ impl EditSession {
     pub fn marks(&self) -> (Vec<Mark>, bool) {
         let mut out = Vec::new();
         let mut documents = HashMap::new();
+        let mut room = contents_room(self.limits);
         for page in 0..self.current.pages.len() {
             if out.len() >= MAX_LISTED_MARKS {
                 out.truncate(MAX_LISTED_MARKS);
                 return (out, true);
             }
-            self.page_marks_into(page, &mut out, &mut documents);
+            self.page_marks_into(page, &mut out, &mut documents, &mut room);
         }
         (out, false)
     }
@@ -1397,6 +1432,7 @@ impl EditSession {
         page: usize,
         out: &mut Vec<Mark>,
         documents: &mut HashMap<usize, Arc<Document>>,
+        room: &mut usize,
     ) {
         let Ok(Some((source, source_page))) = self.mark_target(page) else {
             return;
@@ -1411,7 +1447,7 @@ impl EditSession {
                 e.insert(doc)
             }
         };
-        let (comments, decisions) = read_page(doc, source_page);
+        let (comments, decisions) = read_page(doc, source_page, room);
         let links = read_links(doc, source_page);
         let threads = Threads::new(&comments, &decisions, &links);
         let mut list = Vec::new();
@@ -1750,7 +1786,8 @@ impl EditSession {
         let index = (0..self.current.pages.len())
             .find(|&i| self.mark_target(i).ok().flatten() == Some((id.source, id.page)))?;
         let mut found = Vec::new();
-        self.page_marks_into(index, &mut found, &mut HashMap::new());
+        let mut room = contents_room(self.limits);
+        self.page_marks_into(index, &mut found, &mut HashMap::new(), &mut room);
         found.into_iter().find(|m| m.id == id)
     }
 

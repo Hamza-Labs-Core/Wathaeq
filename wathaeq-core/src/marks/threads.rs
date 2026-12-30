@@ -3,8 +3,8 @@
 //! notes of their own that name the comment they answer (`/IRT`).
 
 use super::{
-    clean_text, quads_bounds, read_links, read_page, Added, EditSession, Existing, Mark, MarkId,
-    MarkKind, MarkRef, Marks, NewMark,
+    clean_text, contents_room, quads_bounds, read_links, read_page, Added, EditSession, Existing,
+    Mark, MarkId, MarkKind, MarkRef, Marks, NewMark,
 };
 use crate::error::{Error, Result};
 use crate::writer::{PdfBuilder, PdfVal};
@@ -68,7 +68,8 @@ const DEEPEST: usize = 256;
 pub(super) struct Decision {
     pub(super) object: Option<u32>,
     pub(super) answers: Option<u32>,
-    /// `None` for the check mark one person gives a comment for themselves.
+    /// `None` for the check mark one person gives a comment for themselves, and for what is not
+    /// known here.
     state: Option<ReviewState>,
     author: String,
 }
@@ -83,7 +84,8 @@ impl Decision {
             object,
             answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
             state: (text(b"StateModel") == "Review")
-                .then(|| ReviewState::parse_word(&text(b"State")).unwrap_or_default()),
+                .then(|| ReviewState::parse_word(&text(b"State")))
+                .flatten(),
             author: text(b"T"),
         }
     }
@@ -372,13 +374,16 @@ pub(super) fn annotation(
         (b"F".to_vec(), PdfVal::Int(flags)),
         (b"P".to_vec(), PdfVal::Ref(page.0, page.1)),
         (b"Name".to_vec(), PdfVal::name(b"Comment")),
-        (b"NM".to_vec(), PdfVal::text_str(&added.plain_name())),
         (b"Contents".to_vec(), PdfVal::text_str(&mark.text)),
         (
             b"AP".to_vec(),
             PdfVal::Dict(vec![(b"N".to_vec(), PdfVal::obj_ref(ap))]),
         ),
     ]);
+    let name = added.plain_name();
+    if !name.is_empty() {
+        d.dict_set(b"NM", PdfVal::text_str(&name));
+    }
     if let Some(state) = added.state {
         d.dict_set(b"StateModel", PdfVal::text_str("Review"));
         d.dict_set(b"State", PdfVal::text_str(state.word()));
@@ -493,7 +498,8 @@ impl EditSession {
 
     /// Whether this is what `author` says about the comment now, and the last word on it.
     fn stands(&self, id: MarkId, state: ReviewState, author: &str) -> bool {
-        let (comments, decisions) = read_page(&self.sources[id.source], id.page);
+        let mut room = contents_room(self.limits);
+        let (comments, decisions) = read_page(&self.sources[id.source], id.page, &mut room);
         let links = read_links(&self.sources[id.source], id.page);
         let decided = Threads::new(&comments, &decisions, &links).decided();
         let new = self.current.marks.added.iter();

@@ -20,14 +20,15 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 2 * MAX_LISTED_MARKS;
 /// Most XML nodes in a file, read or written.
 const MAX_XFDF_NODES: usize = 100_000;
-/// Room for a comment of [`MAX_MARK_TEXT`] characters in any encoding, with the mark before it.
-const MAX_FDF_TEXT_BYTES: usize = 4 * MAX_MARK_TEXT + 8;
 /// Room for a name, an author, a date or a decision.
 const MAX_FDF_META_BYTES: usize = 16 * 1024;
 /// Longest text of a stamp that is transferred, in characters.
 const MAX_STAMP: usize = 1_000;
 /// Longest name of an annotation that is kept, in characters.
 const MAX_NAME: usize = 256;
+/// Between a name that was taken already and the number that tells the second one apart. No other
+/// app writes this, so `note` and `note.1` stay two names.
+const COLLISION: &str = "-wathaeq-dup-";
 /// Longest chain of answers followed.
 const DEEPEST: usize = 256;
 /// Files round coordinates.
@@ -198,6 +199,12 @@ struct Key {
     text: String,
 }
 
+/// As much of a name as is kept with `more` characters after it.
+fn head(name: &str, more: usize) -> &str {
+    let end = name.char_indices().nth(MAX_NAME.saturating_sub(more));
+    end.map_or(name, |(end, _)| &name[..end])
+}
+
 /// Gives every annotation a name of its own.
 #[derive(Default)]
 struct Names(HashMap<String, usize>);
@@ -207,7 +214,8 @@ impl Names {
         while self.0.contains_key(&own) {
             let count = self.0.entry(name.to_owned()).or_default();
             *count += 1;
-            own = format!("{name}.{count}");
+            own = format!("{COLLISION}{count}");
+            own.insert_str(0, head(name, own.len()));
         }
         self.0.insert(own.clone(), 1);
         own
@@ -231,25 +239,26 @@ impl Own {
         })
     }
 
-    /// Whether both can be the name of one annotation. One of them may have got a number, see
-    /// [`Names::take`].
-    fn agrees(&self, other: &Self) -> bool {
-        let numbered = |long: &str, short: &str| {
-            let rest = long.strip_prefix(short).and_then(|r| r.strip_prefix('.'));
-            rest.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        };
-        self.iri == other.iri
-            || numbered(&self.name, &other.name)
-            || numbered(&other.name, &self.name)
+    /// Whether this name in the document is what [`Names::take`] made of one in a file.
+    fn renamed_from(&self, incoming: &Self) -> bool {
+        self.name
+            .rsplit_once(COLLISION)
+            .is_some_and(|(kept, number)| {
+                !number.is_empty()
+                    && number.bytes().all(|b| b.is_ascii_digit())
+                    && (kept == head(&incoming.name, COLLISION.len() + number.len())
+                        || web::iri(kept) == incoming.iri)
+            })
     }
 }
 
 /// What looks the same in the document, by where it is, with its name.
 type Known<T> = Vec<(T, Option<Own>, MarkId)>;
 
-/// The one of `known` that a comment of a file is, if any. The one with its name comes first, and
-/// one with another name is never it. `claimed` has the names in the file of those found before,
-/// so that two comments of a file do not become one.
+/// The one of `known` that a comment of a file is, if any. The one with its name comes first, then
+/// one without a name or with one that was made of its name. One with another name is never it.
+/// `claimed` has the names in the file of those found before, so that two comments of a file do
+/// not become one.
 fn find_same<T>(
     known: &[(T, Option<Own>, MarkId)],
     own: Option<&Own>,
@@ -265,7 +274,7 @@ fn find_same<T>(
     });
     let found = exact.or_else(|| {
         known.iter().find(|(at, name, id)| {
-            name.as_ref().is_none_or(|name| name.agrees(own)) && free(id) && near(at)
+            name.as_ref().is_none_or(|name| name.renamed_from(own)) && free(id) && near(at)
         })
     });
     let id = found?.2;
@@ -936,11 +945,7 @@ fn fdf_text(d: &HDict<'_>, key: &[u8], most: usize) -> Option<String> {
         return Some(String::new());
     };
     let bytes = s.as_bytes();
-    (bytes.len() <= most).then(|| {
-        decode_pdf_string_bounded(bytes, most)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-    })
+    (bytes.len() <= most).then(|| decode_text(bytes, most))
 }
 
 // FDF omits the PDF cross-reference table. Read dictionary objects in order,
@@ -1022,7 +1027,7 @@ fn fdf(mut data: &[u8]) -> Option<Vec<Item>> {
             kind,
             quads: Vec::new(),
             color: read_color(d).unwrap_or(default),
-            text: fdf_text(d, b"Contents", MAX_FDF_TEXT_BYTES)?,
+            text: fdf_text(d, b"Contents", MAX_CONTENTS_BYTES)?,
             author: string(b"T")?,
             date: string(b"M")?,
         };
@@ -1201,7 +1206,11 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
         there.entry(web::iri(&item.name)).or_insert(m.id);
         there.entry(item.name).or_insert(m.id);
     }
-    let mut own_name = |own: &Option<Own>| own.as_ref().map(|own| names.take(&own.name));
+    // Empty, and not `None`, for what has none: it is not from here.
+    let mut own_name = |own: &Option<Own>| {
+        let own = own.as_ref().map(|own| names.take(&own.name));
+        Some(own.unwrap_or_default())
+    };
 
     // Nothing changes until all of it is accepted.
     edit.ensure_base_editable("add comments")?;
