@@ -1691,3 +1691,122 @@ fn signed_copy_reopens_with_both_approval_results() {
         assert_eq!(d.digest_algorithm, Some("SHA-256"));
     }
 }
+
+/// Appends validation material, if wanted, and a document timestamp that no field holds.
+fn archive(pdf: &mut Vec<u8>, dss: bool) {
+    let text = String::from_utf8_lossy(pdf).into_owned();
+    let trailer = text.rsplit_once("trailer").unwrap().1;
+    let size = trailer.split_once("/Size ").unwrap().1;
+    let size: u32 = size.split_whitespace().next().unwrap().parse().unwrap();
+    let info = if trailer.contains("/Info 5 6 R") {
+        "/Info 5 6 R"
+    } else {
+        ""
+    };
+    let catalog = text.rsplit_once("\n1 2 obj").unwrap().1;
+    let catalog = catalog.split_once("endobj").unwrap().0.trim();
+    let catalog = format!(
+        "{} /DSS << /Certs [{} 0 R] >> >>",
+        catalog.strip_suffix(">>").unwrap(),
+        size + 1
+    );
+    let stamp =
+        format!("<< /Type /DocTimeStamp /SubFilter /ETSI.RFC3161 {PLACEHOLDER} /Contents {HEX} >>");
+    let mut rows = vec![(size, 0, Some(stamp.as_str()))];
+    if dss {
+        rows.insert(0, (1, 2, Some(&catalog)));
+        rows.push((
+            size + 1,
+            0,
+            Some("<< /Length 5 >>\nstream\n0\x03\x02\x01\x01\nendstream"),
+        ));
+    }
+    let prev = last_xref(pdf);
+    append(pdf, &rows, size + 2, &format!("/Prev {prev} {info}"));
+    patch_gap(pdf);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn second_signer_succeeds_after_standalone_doc_timestamp_and_p3_certification() {
+    let pdf = two_slots();
+    let first = Signer::new("Sara").sign(&pdf, &slots(&pdf)[0], SignatureStatement::default());
+    let before = verify_offline(&first, None).unwrap().document;
+    for dss in [true, false] {
+        let mut stamped = first.clone();
+        archive(&mut stamped, dss);
+        let slot = slots(&stamped).remove(1);
+        assert!(slot.is_open());
+        VerifiedBase::new(stamped.clone(), LIMITS).unwrap();
+        let both = Signer::new("Omar").sign(&stamped, &slot, SignatureStatement::default());
+        assert!(both.starts_with(&stamped));
+        let after = verify_offline(&both, None).unwrap().document;
+        let [a, stamp, b] = &after.signatures[..] else {
+            panic!("two signatures and a timestamp")
+        };
+        assert_eq!(stamp.kind, SignatureKind::DocTimeStamp);
+        assert_eq!(a.byte_range, before.signatures[0].byte_range);
+        assert_eq!(a.range_digest, before.signatures[0].range_digest);
+        for s in [a, b] {
+            assert_eq!(s.crypto_integrity, VerificationStatus::Valid);
+            assert_eq!(s.profile, PadesProfile::BB);
+        }
+        for s in [a, stamp] {
+            assert_eq!(
+                s.later_changes,
+                ChangeClassification::AllowedFormOrSignature
+            );
+        }
+        assert_eq!(b.field_name.as_deref(), Some("two"));
+        assert!(b.covers_whole_document);
+    }
+
+    // A certification that leaves comments and forms open.
+    let mut certified = fixture(false, 0, "", "");
+    certification(&mut certified, 20, "");
+    let at = certified.windows(4).rposition(|w| w == b"/P 2").unwrap();
+    certified[at + 3] = b'3';
+    let slot = slots(&certified).remove(1);
+    let signed = Signer::new("Omar").sign(&certified, &slot, SignatureStatement::default());
+    let report = verify_offline(&signed, None).unwrap().document;
+    assert_eq!(report.signatures.len(), 2);
+    assert_eq!(report.signatures[0].kind, SignatureKind::Certification);
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+    assert_eq!(
+        report.signatures[1].crypto_integrity,
+        VerificationStatus::Valid
+    );
+}
+
+#[test]
+fn a_document_timestamp_alone_keeps_the_form_as_it_is() {
+    let mut pdf = two_slots();
+    archive(&mut pdf, false);
+    let signed = finish(fill(&pdf, &slots(&pdf)[0]).unwrap(), DER);
+    // Neither the catalog nor the form may be written again under the timestamp.
+    let tail = String::from_utf8_lossy(&signed.bytes[pdf.len()..]).into_owned();
+    assert!(!tail.contains("\n1 2 obj") && !tail.contains("/AcroForm"));
+    let report = inspect_signatures(&signed.bytes, LIMITS).unwrap();
+    assert_eq!(report.signatures.len(), 2);
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+
+    // Nor can a new field come after it.
+    let base = VerifiedBase::new(pdf, LIMITS).unwrap();
+    assert!(prepare(&base, &plan(3), HexCapacity::KiB32).is_err());
+
+    // A signature that no field holds is still not accepted.
+    let mut loose = two_slots();
+    archive(&mut loose, false);
+    let at = loose
+        .windows(12)
+        .rposition(|w| w == b"DocTimeStamp")
+        .unwrap();
+    loose[at..at + 12].copy_from_slice(b"Sig         ");
+    assert!(VerifiedBase::new(loose, LIMITS).is_err());
+}

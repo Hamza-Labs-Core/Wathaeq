@@ -976,3 +976,353 @@ fn a_box_apart_from_its_field_takes_a_signature_and_nothing_else() {
         }
     }
 }
+
+/// A fresh picture for a field or a comment.
+const DRAWN: &str =
+    "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Length 1 >>\nstream\nQ\nendstream";
+
+/// Every one of `changes` in one update after a certification with this permission.
+fn check_edit(
+    what: &str,
+    lock: &str,
+    permission: u8,
+    objects: &[(u32, &str)],
+    changes: &[(u32, &str)],
+    allowed: bool,
+) {
+    let mut pdf = Pdf::certified_with(lock, permission, objects);
+    pdf.append(changes);
+    let report = verify_signatures(&pdf.bytes, LIMITS, &Passing).unwrap();
+    let first = &report.signatures[0];
+    assert_eq!(first.crypto_integrity, Valid);
+    if allowed {
+        assert_eq!(
+            first.later_changes,
+            ChangeClassification::AllowedFormOrSignature,
+            "/P {permission}: {what}"
+        );
+        assert_eq!(report.overall, Valid, "/P {permission}: {what}");
+    } else {
+        assert!(
+            matches!(
+                first.later_changes,
+                ChangeClassification::DisallowedModification(_)
+            ),
+            "/P {permission}: {what}"
+        );
+        assert!(matches!(report.overall, Invalid(_)));
+    }
+}
+
+#[test]
+fn docmdp_p2_and_p3_allow_checkbox_and_ap_form_fills_with_fresh_appearances() {
+    const LOCK: &str = "<< /TransformMethod /FieldMDP /Data 1 0 R /TransformParams << /V /1.2 /Action /Include /Fields [(check) (text)] >> >>";
+    let objects = [
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots [6 0 R 8 0 R 12 0 R 13 0 R 15 0 R 16 0 R 18 0 R 19 0 R 21 0 R] >>"),
+        (5, "<< /Fields [6 0 R 8 0 R 9 0 R 12 0 R 13 0 R 14 0 R 16 0 R 18 0 R 19 0 R 20 0 R] /DR << /Font << /Helv 17 0 R >> >> >>"),
+        (12, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (text) /V (old) /AP << /N 11 0 R >> >>"),
+        (13, "<< /Type /Annot /Subtype /Widget /FT /Btn /T (check) /V /Off /AS /Off >>"),
+        (14, "<< /FT /Btn /T (apart) /Kids [15 0 R] >>"),
+        (15, "<< /Type /Annot /Subtype /Widget /Parent 14 0 R /AS /Off >>"),
+        (16, "<< /Type /Annot /Subtype /Widget /FT /Ch /T (list) >>"),
+        (17, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        (18, "<< /Type /Annot /Subtype /Widget /FT /Btn /T (fixed) /Ff 1 /AS /Off >>"),
+        (19, "<< /Type /Annot /Subtype /Widget /FT /Btn /T (push) /Ff 65536 >>"),
+        (20, "<< /FT /Tx /T (box) /Kids [21 0 R] >>"),
+        (21, "<< /Type /Annot /Subtype /Widget /Parent 20 0 R >>"),
+        (22, DRAWN),
+    ];
+    let text = |value: &str, look: &str| {
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (text) /V ({value}) {look} >>")
+    };
+    let check =
+        |more: &str| format!("<< /Type /Annot /Subtype /Widget /FT /Btn /T (check) {more} >>");
+    let list = |value: &str| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /T (list) /V {value} /AP << /N 30 0 R >> >>"
+        )
+    };
+    let with_font = DRAWN.replace(
+        "/Length",
+        "/Resources << /Font << /Helv 17 0 R >> >> /Length",
+    );
+    let with_old = DRAWN.replace(
+        "/Length",
+        "/Resources << /XObject << /X 22 0 R >> >> /Length",
+    );
+    let with_page = DRAWN.replace(
+        "/Length",
+        "/Resources << /XObject << /X 4 0 R >> >> /Length",
+    );
+    let active = DRAWN.replace(
+        "/Length",
+        "/AA << /O << /S /JavaScript /JS (x) >> >> /Length",
+    );
+    let new_text = text("new", "/AP << /N 30 0 R >>");
+    let ticked = check("/V /Yes /AS /Yes");
+    let apart = "<< /Type /Annot /Subtype /Widget /Parent 14 0 R /AS /Yes >>";
+    type Object = (u32, String);
+    let cases: Vec<(&str, Vec<Object>, bool)> = vec![
+        (
+            "text with a picture",
+            vec![(12, new_text.clone()), (30, DRAWN.into())],
+            true,
+        ),
+        (
+            "text in the font of the form",
+            vec![(12, new_text.clone()), (30, with_font)],
+            true,
+        ),
+        ("choice", vec![(16, list("(a)")), (30, DRAWN.into())], true),
+        (
+            "several choices",
+            vec![(16, list("[(a) (b)]")), (30, DRAWN.into())],
+            true,
+        ),
+        ("tick", vec![(13, ticked.clone())], true),
+        (
+            "tick with pictures",
+            vec![
+                (
+                    13,
+                    check("/V /Yes /AS /Yes /AP << /N << /Yes 30 0 R /Off 31 0 R >> >>"),
+                ),
+                (30, DRAWN.into()),
+                (31, DRAWN.into()),
+            ],
+            true,
+        ),
+        (
+            "tick apart from its field",
+            vec![
+                (
+                    14,
+                    "<< /FT /Btn /T (apart) /Kids [15 0 R] /V /Yes >>".into(),
+                ),
+                (15, apart.into()),
+            ],
+            true,
+        ),
+        ("only the box of a tick", vec![(15, apart.into())], true),
+        (
+            "text apart from its box",
+            vec![
+                (20, "<< /FT /Tx /T (box) /Kids [21 0 R] /V (new) >>".into()),
+                (
+                    21,
+                    "<< /Type /Annot /Subtype /Widget /Parent 20 0 R /AP << /N 30 0 R >> >>".into(),
+                ),
+                (30, DRAWN.into()),
+            ],
+            true,
+        ),
+        (
+            "a box that shows what its field does not say",
+            vec![
+                (
+                    21,
+                    "<< /Type /Annot /Subtype /Widget /Parent 20 0 R /AP << /N 30 0 R >> >>".into(),
+                ),
+                (30, DRAWN.into()),
+            ],
+            false,
+        ),
+        (
+            "picture of the author",
+            vec![(12, text("new", "/AP << /N 22 0 R >>"))],
+            false,
+        ),
+        (
+            "picture in a picture",
+            vec![(12, new_text.clone()), (30, with_old)],
+            false,
+        ),
+        (
+            "the page in a picture",
+            vec![(12, new_text.clone()), (30, with_page)],
+            false,
+        ),
+        ("active picture", vec![(12, new_text), (30, active)], false),
+        (
+            "active field",
+            vec![(
+                12,
+                text(
+                    "new",
+                    "/AA << /K << /S /JavaScript /JS (x) >> >> /AP << /N 11 0 R >>",
+                ),
+            )],
+            false,
+        ),
+        (
+            "another picture for the same text",
+            vec![(12, text("old", "/AP << /N 30 0 R >>")), (30, DRAWN.into())],
+            false,
+        ),
+        ("no picture any more", vec![(12, text("new", ""))], false),
+        (
+            "tick that is a text",
+            vec![(13, check("/V (Yes) /AS /Yes"))],
+            false,
+        ),
+        (
+            "tick that moved",
+            vec![(13, check("/V /Yes /AS /Yes /Rect [0 0 9 9]"))],
+            false,
+        ),
+        (
+            "read-only tick",
+            vec![(
+                18,
+                "<< /Type /Annot /Subtype /Widget /FT /Btn /T (fixed) /Ff 1 /AS /Yes >>".into(),
+            )],
+            false,
+        ),
+        (
+            "button with a value",
+            vec![(
+                19,
+                "<< /Type /Annot /Subtype /Widget /FT /Btn /T (push) /Ff 65536 /V /Yes >>".into(),
+            )],
+            false,
+        ),
+    ];
+    for permission in [2, 3] {
+        for (what, changes, allowed) in &cases {
+            let changes: Vec<_> = changes.iter().map(|(id, v)| (*id, v.as_str())).collect();
+            check_edit(what, "", permission, &objects, &changes, *allowed);
+        }
+        for (id, value) in [(13, &ticked), (12, &text("new", "/AP << /N 11 0 R >>"))] {
+            let changes = [(id, value.as_str())];
+            check_edit("locked", LOCK, permission, &objects, &changes, false);
+        }
+    }
+}
+
+#[test]
+fn docmdp_p3_permits_passive_annotation_edits_while_p2_rejects_them() {
+    let page = |annots: &str| {
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots {annots} >>")
+    };
+    let first = page("[6 0 R 8 0 R 12 0 R 14 0 R]");
+    let objects = [
+        (3, first.as_str()),
+        (12, "<< /Type /Annot /Subtype /Highlight /P 3 0 R /Rect [10 10 90 30] /Contents (a) /AP << /N 13 0 R >> >>"),
+        (13, DRAWN),
+        (14, "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest [3 0 R /Fit] >>"),
+    ];
+    let note = "<< /Type /Annot /Subtype /Text /P 3 0 R /Rect [50 50 70 70] /Contents (new) /Popup 21 0 R /AP << /N 22 0 R >> >>";
+    let popup = "<< /Type /Annot /Subtype /Popup /P 3 0 R /Parent 20 0 R /Rect [80 50 200 150] >>";
+    let changed = "<< /Type /Annot /Subtype /Highlight /P 3 0 R /Rect [10 10 99 30] /Contents (b) /AP << /N 22 0 R >> >>";
+    let more = page("[6 0 R 8 0 R 12 0 R 14 0 R 20 0 R 21 0 R]");
+    let one = page("[6 0 R 8 0 R 12 0 R 14 0 R 20 0 R]");
+    let fewer = page("[6 0 R 8 0 R 14 0 R]");
+    let edits: [(&str, Vec<(u32, &str)>); 3] = [
+        (
+            "add",
+            vec![(3, more.as_str()), (20, note), (21, popup), (22, DRAWN)],
+        ),
+        ("change", vec![(12, changed), (22, DRAWN)]),
+        ("delete", vec![(3, fewer.as_str())]),
+    ];
+    for (what, changes) in &edits {
+        for permission in [1, 2, 3] {
+            check_edit(what, "", permission, &objects, changes, permission == 3);
+        }
+    }
+
+    // One after the other, with an approval at the end.
+    let mut pdf = Pdf::certified_with("", 3, &objects);
+    pdf.append(&edits[0].1);
+    let reply = "<< /Type /Annot /Subtype /Text /P 3 0 R /Rect [50 50 70 70] /Contents (more) /Popup 21 0 R /IRT 12 0 R /AP << /N 22 0 R >> >>";
+    pdf.append(&[(20, reply)]);
+    pdf.append(&[(3, one.as_str())]);
+    pdf.approval();
+    let report = verify_signatures(&pdf.bytes, LIMITS, &Passing).unwrap();
+    assert_eq!(report.overall, Valid);
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+
+    let text = |more: &str| {
+        format!("<< /Type /Annot /Subtype /Text /P 3 0 R /Rect [50 50 70 70] {more} >>")
+    };
+    let widget = "<< /Type /Annot /Subtype /Widget /P 3 0 R /Rect [50 50 70 70] >>";
+    let no_box = page("[6 0 R 12 0 R 14 0 R]");
+    let turned = page("[8 0 R 6 0 R 12 0 R 14 0 R]");
+    let no_link = page("[6 0 R 8 0 R 12 0 R]");
+    let resources = one.replace("/Contents 4 0 R", "/Contents 4 0 R /Resources << >>");
+    let content = one.replace("/Contents 4 0 R", "/Contents 22 0 R");
+    let active = [
+        text("/A << /S /JavaScript /JS (x) >>"),
+        text("/AA << /E << /S /JavaScript /JS (x) >> >>"),
+        text("/JavaScript (x)"),
+        // Pictures and pages of the author, and a file.
+        text("/AP << /N 11 0 R >>"),
+        text("/AP << /N 4 0 R >>"),
+        text("").replace("/P 3 0 R", "/P 2 0 R"),
+        text("/IRT 8 0 R"),
+    ];
+    let mut wrong: Vec<(&str, Vec<(u32, &str)>)> = active
+        .iter()
+        .map(|note| (note.as_str(), vec![(3, one.as_str()), (20, note.as_str())]))
+        .collect();
+    wrong.extend([
+        ("a field on the page", vec![(3, one.as_str()), (20, widget)]),
+        ("a comment that becomes a field", vec![(12, widget)]),
+        ("a link that changes", vec![(14, changed), (22, DRAWN)]),
+        ("a box without its place", vec![(3, no_box.as_str())]),
+        ("boxes in another order", vec![(3, turned.as_str())]),
+        ("no link any more", vec![(3, no_link.as_str())]),
+        ("resources", vec![(3, resources.as_str()), (20, popup)]),
+        (
+            "contents",
+            vec![(3, content.as_str()), (20, popup), (22, DRAWN)],
+        ),
+        (
+            "only a field box",
+            vec![(
+                8,
+                "<< /FT /Sig /T (second) /Subtype /Widget /Rect [0 0 9 9] >>",
+            )],
+        ),
+        ("an old picture", vec![(13, DRAWN)]),
+        (
+            "a new object that nobody shows",
+            vec![(20, note), (21, popup), (22, DRAWN)],
+        ),
+    ]);
+    for (what, changes) in &wrong {
+        for permission in [2, 3] {
+            check_edit(what, "", permission, &objects, changes, false);
+        }
+    }
+
+    // The list of a page can be an object of its own, as long as nothing else uses it.
+    for (more, allowed) in [("", true), ("/Resources << /Alias 15 0 R >>", false)] {
+        let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots 15 0 R {more} >>");
+        let mut objects = objects.to_vec();
+        objects[0].1 = &page;
+        objects.push((15, "[6 0 R 8 0 R 12 0 R 14 0 R]"));
+        check_edit(
+            "list",
+            "",
+            3,
+            &objects,
+            &[
+                (15, "[6 0 R 8 0 R 12 0 R 14 0 R 20 0 R]"),
+                (20, text("").as_str()),
+            ],
+            allowed,
+        );
+    }
+    // A comment that something else uses too keeps what it is.
+    let used = objects[0].1.replace(
+        "/Contents 4 0 R",
+        "/Contents 4 0 R /Resources << /ExtGState << /G 12 0 R >> >>",
+    );
+    let mut objects = objects.to_vec();
+    objects[0].1 = &used;
+    check_edit("shared comment", "", 3, &objects, &edits[1].1, false);
+}

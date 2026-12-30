@@ -252,21 +252,41 @@ fn pem(cert: &[u8]) -> String {
 /// An unsigned attribute that is made from the signature value.
 type Stamp<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
 
+fn attribute(id: &str, value: &[u8]) -> Vec<u8> {
+    seq(&[&oid(id), &der(0x31, value)])
+}
+const ESS_V2: &str = "1.2.840.113549.1.9.16.2.47";
+const ARCHIVAL: &str = "1.2.840.113583.1.1.8";
+
+/// What a CMS carries apart from its signature.
+#[derive(Default)]
+struct Extra<'a> {
+    certs: &'a [&'a [u8]],
+    crls: &'a [Vec<u8>],
+    stamps: &'a [Stamp<'a>],
+    /// Signed attributes in place of the one that names the certificate.
+    attributes: Option<Vec<Vec<u8>>>,
+}
+
 fn signed_data(
     id: &Id,
     kind: &str,
     content: Option<&[u8]>,
     digest: &[u8],
-    more: &[&[u8]],
-    stamps: &[Stamp<'_>],
+    extra: Extra<'_>,
 ) -> Vec<u8> {
-    let attribute = |id: &str, value: &[u8]| seq(&[&oid(id), &der(0x31, value)]);
+    let Extra {
+        certs: more,
+        crls,
+        stamps,
+        attributes,
+    } = extra;
     let ess = seq(&[&seq(&[&seq(&[&octets(&sha(&id.cert))])])]);
-    let mut attributes = vec![
+    let mut attributes = attributes.unwrap_or_else(|| vec![attribute(ESS_V2, &ess)]);
+    attributes.extend([
         attribute("1.2.840.113549.1.9.3", &oid(kind)),
         attribute("1.2.840.113549.1.9.4", &octets(digest)),
-        attribute("1.2.840.113549.1.9.16.2.47", &ess),
-    ];
+    ]);
     attributes.sort();
     let attributes = attributes.concat();
     let value = id.sign(&der(0x31, &attributes));
@@ -291,11 +311,17 @@ fn signed_data(
     ]);
     let content = content.map_or(vec![], |c| within(0, &octets(c)));
     let certs = [&[id.cert.as_slice()][..], more].concat().concat();
+    let crls = if crls.is_empty() {
+        vec![]
+    } else {
+        within(1, &crls.concat())
+    };
     let body = seq(&[
         &int(if kind == DATA { 1 } else { 3 }),
         &set(&[sha256()]),
         &seq(&[&oid(kind), &content]),
         &within(0, &certs),
+        &crls,
         &der(0x31, &signer),
     ]);
     seq(&[&oid("1.2.840.113549.1.7.2"), &within(0, &body)])
@@ -324,7 +350,12 @@ fn issuer_of(cert: &[u8]) -> Vec<u8> {
 }
 
 fn cms(id: &Id, digest: &[u8], more: &[&[u8]], stamps: &[Stamp<'_>]) -> Vec<u8> {
-    signed_data(id, DATA, None, digest, more, stamps)
+    let extra = Extra {
+        certs: more,
+        stamps,
+        ..Extra::default()
+    };
+    signed_data(id, DATA, None, digest, extra)
 }
 
 /// An RFC 3161 token about `signed`.
@@ -332,25 +363,42 @@ fn token(tsa: &Id, signed: &[u8], at: &str) -> Vec<u8> {
     token_for(tsa, &sha(signed), at)
 }
 fn token_for(tsa: &Id, imprint: &[u8], at: &str) -> Vec<u8> {
+    token_of(tsa, imprint, &[int(9), long_time(at)], Extra::default())
+}
+/// A token with these fields after the imprint: the number, the time and what may follow.
+fn token_of(tsa: &Id, imprint: &[u8], fields: &[Vec<u8>], extra: Extra<'_>) -> Vec<u8> {
     let info = seq(&[
         &int(1),
         &oid("1.2.3.4"),
         &seq(&[&sha256(), &octets(imprint)]),
-        &int(9),
-        &long_time(at),
+        &fields.concat(),
     ]);
-    signed_data(tsa, TST_INFO, Some(&info), &sha(&info), &[], &[])
+    signed_data(tsa, TST_INFO, Some(&info), &sha(&info), extra)
 }
 
 fn crl(by: &Id, from: &str, until: Option<&str>, revoked: &[(u8, &str)]) -> Vec<u8> {
-    let entries: Vec<u8> = revoked
+    let entries: Vec<_> = revoked
         .iter()
-        .flat_map(|(serial, at)| seq(&[&int(*serial), &time(at)]))
+        .map(|(serial, at)| seq(&[&int(*serial), &time(at)]))
         .collect();
+    crl_of(by, from, until, &entries, &[])
+}
+fn crl_of(
+    by: &Id,
+    from: &str,
+    until: Option<&str>,
+    entries: &[Vec<u8>],
+    extensions: &[Vec<u8>],
+) -> Vec<u8> {
     let entries = if entries.is_empty() {
         vec![]
     } else {
-        der(0x30, &entries)
+        der(0x30, &entries.concat())
+    };
+    let extensions = if extensions.is_empty() {
+        vec![]
+    } else {
+        within(0, &der(0x30, &extensions.concat()))
     };
     let until = until.map_or(vec![], time);
     by.seal(&seq(&[
@@ -360,6 +408,7 @@ fn crl(by: &Id, from: &str, until: Option<&str>, revoked: &[(u8, &str)]) -> Vec<
         &time(from),
         &until,
         &entries,
+        &extensions,
     ]))
 }
 
@@ -368,17 +417,25 @@ const UNKNOWN: &[u8] = &[0x82, 0];
 
 /// An OCSP response by `by` about the certificate that `issuer` gave this number.
 fn ocsp(by: &Id, issuer: &Id, serial: u8, status: &[u8], from: &str, until: &str) -> Vec<u8> {
-    let id = seq(&[
+    let id = about(issuer, &int(serial));
+    let answer = seq(&[&id, status, &long_time(from), &within(0, &long_time(until))]);
+    ocsp_of(by, &long_time(from), &[answer])
+}
+/// The CertID of the certificate that `issuer` gave this number. What follows the number in
+/// `serial` comes after it.
+fn about(issuer: &Id, serial: &[u8]) -> Vec<u8> {
+    seq(&[
         &seq(&[&oid("1.3.14.3.2.26"), &der(5, &[])]),
         &octets(&sha1(&issuer.name)),
         &octets(&sha1(issuer.point())),
-        &int(serial),
-    ]);
-    let answer = seq(&[&id, status, &long_time(from), &within(0, &long_time(until))]);
+        serial,
+    ])
+}
+fn ocsp_of(by: &Id, produced: &[u8], answers: &[Vec<u8>]) -> Vec<u8> {
     let body = seq(&[
         &within(2, &octets(&sha1(by.point()))),
-        &long_time(from),
-        &seq(&[&answer]),
+        produced,
+        &der(0x30, &answers.concat()),
     ]);
     let basic = seq(&[
         &body,
@@ -396,10 +453,13 @@ const DIGITS: usize = 12_000;
 const RANGE: &str = "[0 0000000000 0000000000 0000000000]";
 const CATALOG: &str = "/Type /Catalog /Pages 2 0 R /AcroForm 5 0 R";
 
+#[derive(Default)]
 struct Pdf {
     bytes: Vec<u8>,
     last: usize,
     size: u32,
+    /// The certificates, OCSP answers and lists of the DSS. Each update keeps the earlier ones.
+    held: [String; 3],
 }
 
 fn stream(body: &[u8]) -> Vec<u8> {
@@ -466,11 +526,7 @@ impl Pdf {
         Self::signed_as(APPROVAL, make)
     }
     fn signed_as(kind: &str, make: impl Fn(&[u8]) -> Vec<u8>) -> Self {
-        let mut pdf = Self {
-            bytes: vec![],
-            last: 0,
-            size: 0,
-        };
+        let mut pdf = Self::default();
         let text = |s: &str| s.as_bytes().to_vec();
         let widget = "/Type /Annot /Subtype /Widget /FT /Sig /F 4 /P 3 0 R";
         pdf.sign(
@@ -503,18 +559,18 @@ impl Pdf {
         let dss = self.size;
         let mut next = dss + 1;
         let mut objects = vec![];
-        let mut list = |items: Vec<&[u8]>| {
-            let mut refs = String::new();
+        let mut list = |held: &mut String, items: Vec<&[u8]>| {
             for item in items {
-                refs.push_str(&format!("{next} 0 R "));
+                held.push_str(&format!("{next} 0 R "));
                 objects.push((next, stream(item)));
                 next += 1;
             }
-            refs
         };
-        let certs = list(certs.to_vec());
-        let ocsps = list(ocsps.iter().map(Vec::as_slice).collect());
-        let crls = list(crls.iter().map(Vec::as_slice).collect());
+        let [held_certs, held_ocsps, held_crls] = &mut self.held;
+        list(held_certs, certs.to_vec());
+        list(held_ocsps, ocsps.iter().map(Vec::as_slice).collect());
+        list(held_crls, crls.iter().map(Vec::as_slice).collect());
+        let [certs, ocsps, crls] = &self.held;
         let body = format!("<< /Certs [{certs}] /OCSPs [{ocsps}] /CRLs [{crls}] >>");
         objects.push((dss, body.into_bytes()));
         objects.push((1, format!("<< {CATALOG} /DSS {dss} 0 R >>").into_bytes()));
@@ -927,6 +983,350 @@ fn dss_added_after_archival_timestamp_does_not_promote_to_blta() {
     pdf.doc_timestamp(|signed| token(&world.tsa, signed, "20240603120000"));
     let (s, _) = world.first(&pdf);
     assert_eq!(s.profile, PadesProfile::BT);
+}
+
+#[test]
+fn archival_timestamp_requires_tsa_chain_in_archived_revision_snapshot() {
+    let world = World::new();
+    let middle = authority("Test Clock Authority", Some(&world.root), 4);
+    let uses = [usage(0x80), purpose(TIME_STAMPING)];
+    let clock = issue("Far Clock", Some(&middle), 5, END, &uses);
+    let lists = [world.clean_list(), crl(&middle, LATER, Some(END), &[])];
+    for inside in [true, false] {
+        for known in [true, false] {
+            // The time comes from inside the signature, or from a document timestamp before the
+            // archive. Neither brings the certificate between its authority and the root.
+            let mut pdf = if inside {
+                Pdf::signed(|digest| {
+                    let stamp: Stamp<'_> = &|s| token(&clock, s, SIGNED);
+                    cms(&world.signer, digest, &[], &[stamp])
+                })
+            } else {
+                let mut pdf = world.signed();
+                pdf.doc_timestamp(|signed| token(&clock, signed, SIGNED));
+                pdf
+            };
+            let mut certs: Vec<&[u8]> = vec![&world.root.cert];
+            if known {
+                certs.push(&middle.cert);
+            }
+            pdf.evidence(&certs, &[], &lists);
+            pdf.doc_timestamp(|signed| token(&world.tsa, signed, "20240603120000"));
+            // Too late for the archive, but in time for the reader.
+            pdf.evidence(&[&middle.cert], &[], &[]);
+            let (s, _) = world.first(&pdf);
+            assert_eq!(s.status(), Valid, "{inside} {known}");
+            let level = if known {
+                PadesProfile::BLTA
+            } else {
+                PadesProfile::BLT
+            };
+            assert_eq!(s.profile, level, "{inside} {known}");
+        }
+    }
+}
+
+#[test]
+fn embedded_signature_timestamp_cms_evidence_is_retained_for_revocation() {
+    let world = World::new();
+    let middle = authority("Test Clock Authority", Some(&world.root), 4);
+    let uses = [usage(0x80), purpose(TIME_STAMPING)];
+    let clock = issue("Far Clock", Some(&middle), 5, END, &uses);
+    let (all, own) = (world.clean_list(), crl(&middle, LATER, Some(END), &[]));
+    for with_dss in [false, true] {
+        let lists = if with_dss {
+            vec![own.clone()]
+        } else {
+            vec![own.clone(), all.clone()]
+        };
+        let mut pdf = Pdf::signed(|digest| {
+            let stamp: Stamp<'_> = &|s| {
+                let extra = Extra {
+                    certs: &[&middle.cert],
+                    crls: &lists,
+                    ..Extra::default()
+                };
+                token_of(&clock, &sha(s), &[int(9), long_time(SIGNED)], extra)
+            };
+            cms(&world.signer, digest, &[], &[stamp])
+        });
+        if with_dss {
+            pdf.evidence(&[], &[], std::slice::from_ref(&all));
+        }
+        let (s, _) = world.first(&pdf);
+        assert_eq!(s.trusted_time, Valid);
+        assert_eq!(s.revocation, Valid, "{with_dss}");
+        assert_eq!(s.profile, PadesProfile::BLT);
+        assert!(s.is_fully_verified());
+    }
+}
+
+#[test]
+fn tampered_embedded_timestamp_not_masked_by_later_doc_timestamp() {
+    let world = World::new();
+    let mut pdf = Pdf::signed(|digest| {
+        let stamp: Stamp<'_> = &|_| token(&world.tsa, b"something else", SIGNED);
+        cms(&world.signer, digest, &[], &[stamp])
+    });
+    pdf.evidence(&[&world.root.cert], &[], &[world.clean_list()]);
+    pdf.doc_timestamp(|signed| token(&world.tsa, signed, LATER));
+    let report = world.check(&pdf);
+    let [s, stamp] = &report.document.signatures[..] else {
+        panic!("two signatures")
+    };
+    assert_eq!(stamp.trusted_time, Valid);
+    assert_eq!(s.crypto_integrity, Valid);
+    assert!(matches!(s.trusted_time, Invalid(_)));
+    assert!(matches!(s.status(), Invalid(_)));
+    assert!(!s.is_fully_verified());
+    assert_eq!(s.profile, PadesProfile::BB);
+    assert_eq!(report.details[0].trusted_time_utc, None);
+}
+
+// ---- Strict DER ----------------------------------------------------------------------------
+
+/// Every form below says the same as a proper one to a reader that does not look closely.
+#[test]
+fn strict_der_rejects_trailing_bytes_out_of_order_fields_and_noncanonical_primitives() {
+    signed_attributes_are_read_to_their_end();
+    timestamps_are_read_to_their_end();
+    ocsp_answers_are_read_to_their_end();
+    lists_are_read_to_their_end();
+    certificates_are_read_to_their_end();
+}
+
+fn signed_attributes_are_read_to_their_end() {
+    let world = World::new();
+    let signer = &world.signer;
+    let hash = octets(&sha(&signer.cert));
+    let id = seq(&[&hash]);
+    let issuer = seq(&[&within(4, &world.root.name)]);
+    let whole = seq(&[&hash, &seq(&[&issuer, &int(signer.serial)])]);
+    let policies = seq(&[&seq(&[&oid("1.2.3")])]);
+    let weak = seq(&[
+        &seq(&[&oid("1.3.14.3.2.26"), &der(5, &[])]),
+        &octets(&sha1(&signer.cert)),
+    ]);
+    let ess = |value: Vec<u8>| attribute(ESS_V2, &value);
+    let named = ess(seq(&[&seq(&[&id])]));
+    let other = seq(&[&seq(&[&oid("1.2.3"), &octets(b"x")])]);
+    for (attributes, good) in [
+        (vec![named.clone()], true),
+        (vec![ess(seq(&[&seq(&[&whole, &id]), &policies]))], true),
+        (vec![ess(seq(&[&seq(&[&seq(&[&hash, &int(1)])])]))], false),
+        (vec![ess(seq(&[&seq(&[&seq(&[&hash, &issuer])])]))], false),
+        (vec![ess(seq(&[&seq(&[&id, &int(1)])]))], false),
+        (vec![ess(seq(&[&seq(&[&id]), &int(1)]))], false),
+        (vec![ess(seq(&[&seq(&[&id]), &policies, &int(1)]))], false),
+        (vec![ess(seq(&[&seq(&[&weak])]))], false),
+        (
+            vec![
+                named.clone(),
+                attribute(ARCHIVAL, &seq(&[&within(2, &other)])),
+            ],
+            true,
+        ),
+        (
+            vec![named.clone(), attribute(ARCHIVAL, &seq(&[&int(1)]))],
+            false,
+        ),
+    ] {
+        let said = format!("{attributes:02x?}");
+        let pdf = Pdf::signed(|digest| {
+            let extra = Extra {
+                attributes: Some(attributes.clone()),
+                ..Extra::default()
+            };
+            signed_data(signer, DATA, None, digest, extra)
+        });
+        let (s, _) = world.first(&pdf);
+        assert_eq!(s.crypto_integrity == Valid, good, "{said}");
+    }
+    // One attribute holds one token.
+    let pdf = Pdf::signed(|digest| {
+        let two: Stamp<'_> = &|s| [token(&world.tsa, s, SIGNED), int(1)].concat();
+        cms(signer, digest, &[], &[two])
+    });
+    assert_ne!(world.first(&pdf).0.crypto_integrity, Valid);
+}
+
+fn timestamps_are_read_to_their_end() {
+    let world = World::new();
+    let at = || long_time(SIGNED);
+    let accuracy = seq(&[&int(1), &der(0x80, &[5]), &der(0x81, &[1, 0])]);
+    let nonce = int(7);
+    let name = der(0x82, b"clock");
+    let note = extension("1.2.3", false, &der(5, &[]));
+    let demand = extension("1.2.3", true, &der(5, &[]));
+    for (fields, good) in [
+        (vec![int(9), at()], true),
+        (
+            vec![
+                int(9),
+                at(),
+                accuracy.clone(),
+                der(1, &[255]),
+                nonce.clone(),
+                within(0, &name),
+                within(1, &note),
+            ],
+            true,
+        ),
+        (vec![int(9), at(), nonce, accuracy], false),
+        (vec![int(9), at(), octets(&[0])], false),
+        (vec![int(9), time(SIGNED)], false),
+        (vec![int(9), at(), der(1, &[1])], false),
+        (vec![int(9), at(), der(1, &[0])], false),
+        (vec![int(9), at(), within(1, &demand)], false),
+        (vec![int(9), at(), der(2, &[0, 1])], false),
+        (vec![der(2, &[0, 1]), at()], false),
+        (vec![der(2, &[]), at()], false),
+        (vec![int(9), at(), seq(&[&der(0x80, &[0])])], false),
+        (vec![int(9), at(), seq(&[&der(0x80, &[3, 0xE8])])], false),
+        (
+            vec![int(9), at(), within(0, &[name.clone(), name].concat())],
+            false,
+        ),
+    ] {
+        let pdf = Pdf::signed(|digest| {
+            let stamp: Stamp<'_> = &|s| token_of(&world.tsa, &sha(s), &fields, Extra::default());
+            cms(&world.signer, digest, &[], &[stamp])
+        });
+        let (s, _) = world.first(&pdf);
+        assert_eq!(s.crypto_integrity, Valid);
+        assert_eq!(s.trusted_time == Valid, good, "{fields:02x?}");
+    }
+}
+
+fn ocsp_answers_are_read_to_their_end() {
+    let world = World::new();
+    let root = &world.root;
+    let clock = ocsp(root, root, world.tsa.serial, GOOD, LATER, END);
+    let mine = about(root, &int(world.signer.serial));
+    let (from, until) = (long_time(LATER), within(0, &long_time(END)));
+    let good = seq(&[&mine, GOOD, &from, &until]);
+    // About somebody else, beside a good answer about the signer.
+    let beside = |serial: &[u8], status: &[u8]| {
+        let other = seq(&[&about(root, serial), status, &from, &until]);
+        (from.clone(), vec![good.clone(), other])
+    };
+    let longer = [int(world.signer.serial), int(1)].concat();
+    let revoked = |more: &[u8]| within(1, &[&from, more].concat());
+    for (valid, (produced, answers)) in [
+        (true, (from.clone(), vec![good.clone()])),
+        (true, beside(&int(77), GOOD)),
+        (true, beside(&int(77), &revoked(&within(0, &der(10, &[1]))))),
+        (
+            false,
+            (
+                from.clone(),
+                vec![seq(&[&about(root, &longer), GOOD, &from, &until])],
+            ),
+        ),
+        (false, beside(&[int(77), int(1)].concat(), GOOD)),
+        (false, beside(&der(2, &[0, 77]), GOOD)),
+        (false, beside(&int(77), &der(0x80, &[0]))),
+        (false, beside(&int(77), &der(0x82, &[0]))),
+        (false, beside(&int(77), &der(0x83, &[]))),
+        (false, beside(&int(77), &revoked(&int(1)))),
+        (false, beside(&int(77), &revoked(&within(0, &int(1))))),
+        (false, beside(&int(77), &within(1, &time(LATER)))),
+        (
+            false,
+            (
+                from.clone(),
+                vec![seq(&[&mine, &der(0x80, &[0]), &from, &until])],
+            ),
+        ),
+        (
+            false,
+            (
+                from.clone(),
+                vec![seq(&[
+                    &mine,
+                    GOOD,
+                    &from,
+                    &within(0, &[long_time(END), int(1)].concat()),
+                ])],
+            ),
+        ),
+        (
+            false,
+            (
+                from.clone(),
+                vec![seq(&[&mine, GOOD, &time(LATER), &until])],
+            ),
+        ),
+        (false, (time(LATER), vec![good.clone()])),
+    ] {
+        let mut pdf = world.stamped();
+        let answer = ocsp_of(root, &produced, &answers);
+        pdf.evidence(&[&root.cert], &[answer, clock.clone()], &[]);
+        let (s, _) = world.first(&pdf);
+        let said = format!("{answers:02x?}");
+        assert_eq!(s.revocation == Valid, valid, "{said}");
+        assert_eq!(matches!(s.revocation, Indeterminate(_)), !valid, "{said}");
+    }
+}
+
+fn lists_are_read_to_their_end() {
+    let world = World::new();
+    let other = |serial: &[u8], more: &[u8]| vec![seq(&[serial, &time(SIGNED), more])];
+    // The list is for the certificates of people, not of authorities.
+    let scope = |flag: u8| vec![extension("2.5.29.28", true, &seq(&[&der(0x81, &[flag])]))];
+    for (entries, extensions, valid) in [
+        (other(&int(77), &[]), vec![], true),
+        (vec![], scope(255), true),
+        (other(&int(77), &octets(&[])), vec![], false),
+        (other(&der(2, &[0, 77]), &[]), vec![], false),
+        (vec![], scope(1), false),
+        (vec![], scope(0), false),
+    ] {
+        let mut pdf = world.stamped();
+        let list = crl_of(&world.root, LATER, Some(END), &entries, &extensions);
+        pdf.evidence(&[&world.root.cert], &[], &[list]);
+        let (s, _) = world.first(&pdf);
+        assert_eq!(s.revocation == Valid, valid, "{entries:02x?}");
+        assert_eq!(matches!(s.revocation, Indeterminate(_)), !valid);
+    }
+}
+
+fn certificates_are_read_to_their_end() {
+    let world = World::new();
+    let flagged = |flag: u8| {
+        let value = der(3, &[0, 0x80]);
+        seq(&[&oid("2.5.29.15"), &der(1, &[flag]), &octets(&value)])
+    };
+    let basic = |body: &[&[u8]]| extension("2.5.29.19", true, &seq(body));
+    let no_check = |value: &[u8]| extension("1.3.6.1.5.5.7.48.1.5", false, value);
+    let person =
+        |extensions: &[Vec<u8>]| issue("Test Person", Some(&world.root), 9, END, extensions);
+    let mut renamed = person(&[usage(0x80)]);
+    // The algorithm outside the signed part is another one than inside.
+    let inside = ecdsa();
+    let at = renamed
+        .cert
+        .windows(inside.len())
+        .rposition(|w| w == inside)
+        .unwrap();
+    renamed.cert[at + inside.len() - 1] = 3;
+    for (id, good) in [
+        (
+            person(&[flagged(255), basic(&[]), no_check(&der(5, &[]))]),
+            true,
+        ),
+        (person(&[flagged(1)]), false),
+        (person(&[flagged(0)]), false),
+        (person(&[usage(0x80), basic(&[&der(1, &[0])])]), false),
+        (person(&[usage(0x80), basic(&[&int(0), &int(0)])]), false),
+        (person(&[usage(0x80), basic(&[&der(2, &[0, 1])])]), false),
+        (person(&[usage(0x80), no_check(&int(1))]), false),
+        (renamed, false),
+    ] {
+        let pdf = Pdf::signed(|digest| cms(&id, digest, &[], &[]));
+        let (s, _) = world.first(&pdf);
+        assert_eq!(s.crypto_integrity == Valid, good, "{:02x?}", id.cert);
+    }
 }
 
 // ---- Changes -------------------------------------------------------------------------------

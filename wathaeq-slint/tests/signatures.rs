@@ -336,3 +336,90 @@ fn a_file_that_holds_no_certificates_is_refused_in_the_language_of_the_window() 
         }
     });
 }
+
+/// The form with a signature of an old kind in its box, which rests on SHA-1.
+fn old_signature() -> Vec<u8> {
+    const RANGE: &str = "[0 0000000000 0000000000 0000000000]";
+    const GAP: &str = "<3003020101000000>";
+    let mut out = form(&["buyer"]);
+    let text = String::from_utf8(out.clone()).unwrap();
+    let start = text.rsplit_once("startxref\n").unwrap().1;
+    let start = start.lines().next().unwrap().to_owned();
+    let mut rows = String::new();
+    for (id, body) in [
+        (4, "<< /Type /Annot /Subtype /Widget /FT /Sig /T (buyer) /F 4 /P 3 0 R /Rect [40 160 200 210] /V 5 0 R >>".to_owned()),
+        (5, format!("<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.sha1 /Contents {GAP} /ByteRange {RANGE} >>")),
+    ] {
+        rows += &format!("{id} 1\n{:010} 00000 n \n", out.len());
+        out.extend(format!("{id} 0 obj\n{body}\nendobj\n").bytes());
+    }
+    let xref = out.len();
+    out.extend(
+        format!("xref\n{rows}trailer\n<< /Size 6 /Root 1 0 R /Prev {start} >>\nstartxref\n{xref}\n%%EOF\n")
+            .bytes(),
+    );
+    let find = |what: &str| {
+        let found = out.windows(what.len()).position(|w| w == what.as_bytes());
+        found.unwrap()
+    };
+    let (range, a) = (find(RANGE), find(GAP));
+    let b = a + GAP.len();
+    let numbers = format!("[0 {a:010} {b:010} {:010}]", out.len() - b);
+    out[range..range + RANGE.len()].copy_from_slice(numbers.as_bytes());
+    out
+}
+
+#[test]
+fn arabic_ui_isolates_embedded_ltr_tokens() {
+    on_ui_thread(|| {
+        for (rtl, certificate, key, hash) in [
+            (
+                false,
+                "Choose the certificate (PEM)",
+                "Choose the private key (PEM)",
+                "Document hash (SHA-256)",
+            ),
+            (
+                true,
+                "اختيار شهادة الموقّع (\u{2068}PEM\u{2069})",
+                "اختيار المفتاح الخاص (\u{2068}PEM\u{2069})",
+                "بصمة المستند (\u{2068}SHA-256\u{2069})",
+            ),
+        ] {
+            let ui = open(form(&["buyer"]), rtl);
+            ui.global::<Signatures>().invoke_start(0);
+            settle(ui.window());
+            for said in ["\u{2068}PAdES-B-B\u{2069}", certificate, key] {
+                assert!(find(ui.window(), said).is_some(), "{said:?}");
+            }
+            assert!(find(ui.window(), "PAdES-B-B").is_none());
+            let _ = ui.hide();
+
+            let ui = open(old_signature(), rtl);
+            checked(&ui);
+            let sig = ui.global::<Signatures>();
+            let facts = sig.get_facts();
+            let weak = if rtl {
+                "\u{2068}SHA-1\u{2069}"
+            } else {
+                "SHA-1"
+            };
+            assert!(facts.note.contains(weak), "{:?}", facts.note);
+            sig.set_open(true);
+            settle(ui.window());
+            let said = format!("{hash}: {}", facts.digest);
+            assert!(find(ui.window(), &said).is_some(), "{said:?}");
+
+            // The name of the signer is set apart once, in the list too.
+            let row = ui.get_signatures().row_data(0).unwrap();
+            ui.set_certificate_report("".into());
+            ui.set_sidebar_tab(3);
+            ui.set_sidebar_open(true);
+            settle(ui.window());
+            let said = format!("{}: {}", row.signer, row.status);
+            assert!(row.signer.starts_with('\u{2068}'));
+            assert!(find(ui.window(), &said).is_some(), "{said:?}");
+            let _ = ui.hide();
+        }
+    });
+}
