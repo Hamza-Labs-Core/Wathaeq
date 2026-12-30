@@ -4,25 +4,42 @@
 //! Prepare once, authorize the returned range digest externally, then consume the
 //! reservation with [embed]. This layer checks PDF structure and the outer DER
 //! envelope. [verify_signatures] delegates cryptographic checks to [EvidenceVerifier].
-//! The supported profile uses flat, uniquely named signature widgets. Reserve
-//! future widgets before the first signature. Unknown transforms fail closed.
+//! [prepare_slot] signs in a field that the author placed, and [prepare] in a new one. Place
+//! or reserve future fields before the first signature. Unknown transforms fail closed.
 #![forbid(unsafe_code)]
 
 mod appearance;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod certificate;
+#[cfg(not(target_arch = "wasm32"))]
+mod cms;
 mod diff;
 mod dss;
 mod history;
 mod locks;
 mod prepare;
 mod report;
+#[cfg(not(target_arch = "wasm32"))]
+mod revocation;
 mod sha256;
+#[cfg(not(target_arch = "wasm32"))]
+mod timestamp;
+#[cfg(not(target_arch = "wasm32"))]
+mod trust;
+#[cfg(not(target_arch = "wasm32"))]
+mod verify;
 
 pub use appearance::Appearance;
-pub use prepare::{embed, prepare, PreparedRevision, SignedRevisionCandidate, VerifiedBase};
+pub use prepare::{
+    embed, prepare, prepare_slot, PreparedRevision, SignatureStatement, SignedRevisionCandidate,
+    VerifiedBase,
+};
 pub use report::*;
 pub use sha256::sha256;
+#[cfg(not(target_arch = "wasm32"))]
+pub use trust::{CertificateChainNode, ChainRole};
+#[cfg(not(target_arch = "wasm32"))]
+pub use verify::{verify_offline, OfflineVerifier, SignatureDetails, StructuredVerificationReport};
 
 use crate::{Error, Rect};
 

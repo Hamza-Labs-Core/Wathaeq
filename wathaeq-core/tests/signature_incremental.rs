@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use wathaeq_core::{encode_png, signature::*, Document, Limits, Rect};
+use wathaeq_core::{encode_png, signature::*, Document, Limits, Rect, SignatureSlot};
 
 const TIME: &str = "20261217100000Z";
 const DER: &[u8] = &[0x30, 3, 2, 1, 0xAB];
@@ -1268,4 +1268,545 @@ fn offline_signatures_round_trip_and_reject_changes() {
             .unwrap()
             .contains("Digest mismatch"));
     }
+}
+
+// ---- Fields that the author of the document placed ------------------------------------------
+
+/// A document with fields, which are objects 6 and up.
+fn authored(top: &str, annots: &str, fields: &[String]) -> Vec<u8> {
+    let mut pdf = fixture(false, 0, "", "");
+    let catalog = format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{top}] >> >>");
+    let page =
+        format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /UserUnit 2 /Annots [{annots}] >>");
+    let mut rows = vec![(1, 2, Some(catalog.as_str())), (3, 4, Some(page.as_str()))];
+    for (i, body) in fields.iter().enumerate() {
+        rows.push((i as u32 + 6, 0, Some(body.as_str())));
+    }
+    update(&mut pdf, &rows, fields.len() as u32 + 6);
+    pdf
+}
+
+/// An empty signature field with its box, `up` points above the bottom of the page.
+fn blank(name: &str, up: u32, extra: &str) -> String {
+    let top = up + 60;
+    format!("<< /Type /Annot /Subtype /Widget /FT /Sig /T {name} /F 4 /P 3 4 R /Rect [30 {up} 150 {top}] {extra} >>")
+}
+
+fn utf16(text: &str) -> String {
+    let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+    format!("<FEFF{hex}>")
+}
+
+const LOOK: &str =
+    "<< /Type /XObject /Subtype /Form /BBox [0 0 120 60] /Length 3 >>\nstream\nq Q\nendstream";
+
+fn slots(pdf: &[u8]) -> Vec<SignatureSlot> {
+    Document::open(pdf.to_vec(), LIMITS)
+        .unwrap()
+        .signature_slots()
+}
+
+fn fill(pdf: &[u8], slot: &SignatureSlot) -> wathaeq_core::Result<PreparedRevision> {
+    let base = VerifiedBase::new(pdf.to_vec(), LIMITS)?;
+    prepare_slot(
+        &base,
+        slot,
+        TIME,
+        Appearance::default(),
+        SignatureStatement::default(),
+        HexCapacity::KiB32,
+    )
+}
+
+#[test]
+fn inherited_signature_type_and_separate_widget_are_discovered() {
+    let pdf = authored(
+        "6 0 R",
+        "8 0 R",
+        &[
+            "<< /FT /Sig /T (group) /Kids [7 0 R] >>".into(),
+            "<< /T (one) /Parent 6 0 R /Kids [8 0 R] >>".into(),
+            "<< /Type /Annot /Subtype /Widget /Parent 7 0 R /F 4 /P 3 4 R /Rect [30 420 150 480] >>"
+                .into(),
+        ],
+    );
+    let found = slots(&pdf);
+    let [slot] = &found[..] else {
+        panic!("{found:?}")
+    };
+    assert_eq!((slot.name.as_str(), slot.page), ("group.one", 0));
+    assert_eq!((slot.field, slot.widget), ((7, 0), (8, 0)));
+    let r = slot.rect;
+    for (is, wanted) in [(r.x, 20.), (r.y, 40.), (r.w, 120.), (r.h, 60.)] {
+        assert!((is - wanted).abs() < 0.01, "{r:?}");
+    }
+    assert!(slot.is_open());
+
+    let signed = finish(fill(&pdf, slot).unwrap(), DER);
+    let tail = String::from_utf8_lossy(&signed.bytes[pdf.len()..]).into_owned();
+    let object = |id: &str| {
+        let start = tail.find(&format!("\n{id} 0 obj")).unwrap();
+        tail[start..].split("endobj").next().unwrap().to_owned()
+    };
+    // The value belongs to the field and the picture to its box, which stays where it was.
+    assert!(object("7").contains("/V ") && !object("7").contains("/AP"));
+    assert!(object("8").contains("/AP") && !object("8").contains("/V "));
+    assert!(object("8").contains("/Rect [30 420 150 480]"));
+    assert!(!tail.contains("\n6 0 obj"));
+    VerifiedBase::new(signed.bytes.clone(), LIMITS).unwrap();
+    let after = slots(&signed.bytes);
+    assert!(after[0].signed && !after[0].is_open());
+    let report = inspect_signatures(&signed.bytes, LIMITS).unwrap();
+    assert_eq!(
+        report.signatures[0].field_name.as_deref(),
+        Some("group.one")
+    );
+    assert_eq!(
+        report.signatures[0].structural_integrity,
+        VerificationStatus::Valid
+    );
+}
+
+#[test]
+fn arabic_qualified_field_name_round_trips() {
+    let group = format!("<< /FT /Sig /T {} /Kids [7 0 R] >>", utf16("عقد"));
+    let pdf = authored(
+        "6 0 R",
+        "7 0 R",
+        &[group, blank(&utf16("توقيع المدير"), 420, "/Parent 6 0 R")],
+    );
+    let field = slots(&pdf).remove(0);
+    assert_eq!(field.name, "عقد.توقيع المدير");
+    let signed = finish(fill(&pdf, &field).unwrap(), DER);
+    let report = inspect_signatures(&signed.bytes, LIMITS).unwrap();
+    assert_eq!(
+        report.signatures[0].field_name.as_deref(),
+        Some("عقد.توقيع المدير")
+    );
+    VerifiedBase::new(signed.bytes, LIMITS).unwrap();
+
+    // A new field can have such a name too, and a later one does not lose its lock.
+    let base = VerifiedBase::new(fixture(false, 0, "", ""), LIMITS).unwrap();
+    let mut first = plan(0);
+    first.slot.name = "الطرف الأول".into();
+    first.reserve = vec![FieldSlot {
+        name: "الطرف الثاني".into(),
+        ..slot(1)
+    }];
+    let signed = finish(prepare(&base, &first, HexCapacity::KiB32).unwrap(), DER);
+    let found = slots(&signed.bytes);
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|s| s.name == "الطرف الأول" && s.signed));
+    let open = found.iter().find(|s| s.is_open()).unwrap();
+    assert_eq!(open.name, "الطرف الثاني");
+    let signed = finish(fill(&signed.bytes, open).unwrap(), DER);
+    let report = inspect_signatures(&signed.bytes, LIMITS).unwrap();
+    assert_eq!(report.signatures.len(), 2);
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+}
+
+#[test]
+fn existing_appearance_is_replaced_only_on_selected_widget() {
+    let pdf = authored(
+        "6 0 R 7 0 R",
+        "6 0 R 7 0 R",
+        &[
+            blank("(one)", 420, "/AP << /N 8 0 R >>"),
+            blank("(two)", 320, "/AP << /N 8 0 R >>"),
+            LOOK.into(),
+        ],
+    );
+    let found = slots(&pdf);
+    let signed = finish(fill(&pdf, &found[0]).unwrap(), DER);
+    let tail = String::from_utf8_lossy(&signed.bytes[pdf.len()..]).into_owned();
+    // Neither the other field nor the picture that both of them had is written again.
+    assert!(tail.contains("\n6 0 obj"));
+    assert!(!tail.contains("\n7 0 obj") && !tail.contains("\n8 0 obj"));
+    assert!(!tail.contains("/AP << /N 8 0 R >>"));
+
+    let found = slots(&signed.bytes);
+    let open = found.iter().find(|s| s.name == "two").unwrap();
+    let both = finish(fill(&signed.bytes, open).unwrap(), DER);
+    let report = inspect_signatures(&both.bytes, LIMITS).unwrap();
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+    VerifiedBase::new(both.bytes, LIMITS).unwrap();
+}
+
+#[test]
+fn locked_signed_and_stale_slots_cannot_be_reused() {
+    let lock = "/Lock << /Type /SigFieldLock /Action /All >>";
+    let pdf = authored(
+        "6 0 R 7 0 R 8 0 R 9 0 R 10 0 R",
+        "6 0 R 7 0 R 8 0 R 9 0 R 10 0 R",
+        &[
+            blank("(open)", 420, ""),
+            blank("(fixed)", 350, "/Ff 1"),
+            blank("(lock)", 280, lock),
+            blank("(seed)", 210, "/SV << /Type /SV /Ff 1 >>"),
+            blank("(other)", 140, ""),
+        ],
+    );
+    let found = slots(&pdf);
+    let open: Vec<_> = found.iter().map(SignatureSlot::is_open).collect();
+    assert_eq!(open, [true, false, false, false, true]);
+    for slot in &found {
+        // What the list says is checked again: nobody can open a slot by saying so.
+        assert_eq!(fill(&pdf, slot).is_ok(), slot.is_open(), "{}", slot.name);
+        let mut claimed = slot.clone();
+        claimed.locked = false;
+        assert_eq!(fill(&pdf, &claimed).is_ok(), slot.is_open());
+    }
+    let mut moved = found[0].clone();
+    moved.rect.x += 1.;
+    assert!(fill(&pdf, &moved).is_err());
+    let mut elsewhere = found[0].clone();
+    elsewhere.widget = found[4].widget;
+    assert!(fill(&pdf, &elsewhere).is_err());
+
+    let signed = finish(fill(&pdf, &found[0]).unwrap(), DER).bytes;
+    // The list from before the signature is no longer good.
+    assert!(fill(&signed, &found[0]).is_err());
+    let now = slots(&signed);
+    assert!(now[0].signed && fill(&signed, &now[0]).is_err());
+    assert!(now[4].is_open() && fill(&signed, &now[4]).is_ok());
+}
+
+/// A certificate for one person, good for two days, and its key.
+#[cfg(not(target_arch = "wasm32"))]
+struct Signer {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Signer {
+    fn new(name: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let made = std::process::Command::new("openssl")
+            .current_dir(dir.path())
+            .args(["req", "-x509", "-nodes", "-days", "2", "-newkey", "ec"])
+            .args(["-pkeyopt", "ec_paramgen_curve:P-256", "-subj"])
+            .arg(format!("/CN={name}"))
+            .args(["-addext", "basicConstraints=critical,CA:FALSE"])
+            .args(["-keyout", "key.pem", "-out", "cert.pem"])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        Self { dir }
+    }
+    fn cert(&self) -> std::path::PathBuf {
+        self.dir.path().join("cert.pem")
+    }
+    fn sign(&self, pdf: &[u8], slot: &SignatureSlot, statement: SignatureStatement<'_>) -> Vec<u8> {
+        certificate::sign_with(
+            pdf.to_vec(),
+            &self.cert(),
+            &self.dir.path().join("key.pem"),
+            certificate::SignRequest {
+                target: certificate::SignatureTarget::Slot(slot),
+                statement,
+                appearance: Appearance::default(),
+            },
+        )
+        .unwrap()
+    }
+}
+
+/// The CMS of a signature, without the zeros that fill its space.
+#[cfg(not(target_arch = "wasm32"))]
+fn cms(pdf: &[u8], [_, a, b, _]: [usize; 4]) -> Vec<u8> {
+    let digits = std::str::from_utf8(&pdf[a + 1..b - 1]).unwrap();
+    let mut der: Vec<u8> = (0..digits.len() / 2)
+        .map(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    assert_eq!(der[..2], [0x30, 0x82]);
+    der.truncate(4 + usize::from(u16::from_be_bytes([der[2], der[3]])));
+    der
+}
+
+fn two_slots() -> Vec<u8> {
+    authored(
+        "6 0 R 7 0 R",
+        "6 0 R 7 0 R",
+        &[blank("(one)", 420, ""), blank("(two)", 320, "")],
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metadata_never_downgrades_cades_subfilter() {
+    let signer = Signer::new("Sara");
+    let pdf = two_slots();
+    let slot = slots(&pdf).remove(0);
+    for (reason, location) in [
+        ("", ""),
+        ("Approval", ""),
+        ("", "Amman"),
+        ("موافقة", "عمّان"),
+    ] {
+        let statement = SignatureStatement {
+            name: "Sara",
+            reason,
+            location,
+        };
+        let signed = signer.sign(&pdf, &slot, statement);
+        let tail = String::from_utf8_lossy(&signed[pdf.len()..]).into_owned();
+        assert!(tail.contains("/SubFilter /ETSI.CAdES.detached"));
+        assert!(!tail.contains("adbe."));
+        assert_eq!(tail.contains("/Reason"), !reason.is_empty());
+        assert_eq!(tail.contains("/Location"), !location.is_empty());
+        let report = verify_offline(&signed, None).unwrap().document;
+        let s = &report.signatures[0];
+        assert_eq!(s.claims.name.as_deref(), Some("Sara"));
+        assert_eq!(s.claims.reason.as_deref().unwrap_or_default(), reason);
+        assert_eq!(s.claims.location.as_deref().unwrap_or_default(), location);
+        assert_eq!(s.profile, PadesProfile::BB);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn signed_attributes_include_unique_ess_cert_id_v2() {
+    use rustls_pki_types::{pem::PemObject, CertificateDer};
+    let signer = Signer::new("Sara");
+    let pdf = two_slots();
+    let signed = signer.sign(&pdf, &slots(&pdf)[0], SignatureStatement::default());
+    let report = verify_offline(&signed, None).unwrap().document;
+    let range = report.signatures[0].byte_range;
+    let der = cms(&signed, range);
+    let count = |what: &[u8]| der.windows(what.len()).filter(|w| *w == what).count();
+    // id-aa-signingCertificateV2, and the hash of the certificate that follows it.
+    assert_eq!(
+        count(&[6, 11, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 9, 16, 2, 47]),
+        1
+    );
+    let pem = std::fs::read(signer.cert()).unwrap();
+    let cert = CertificateDer::from_pem_slice(&pem).unwrap();
+    assert_eq!(count(&sha256(&cert)), 1);
+    // PAdES gives the time in the dictionary, and forbids it here.
+    assert_eq!(count(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 9, 5]), 0);
+
+    // Another program sorts the attributes as DER wants them before it checks the signature.
+    let dir = signer.dir.path();
+    let [_, a, b, _] = range;
+    std::fs::write(dir.join("cms.der"), &der).unwrap();
+    std::fs::write(
+        dir.join("signed.bin"),
+        [&signed[..a], &signed[b..]].concat(),
+    )
+    .unwrap();
+    let checked = std::process::Command::new("openssl")
+        .current_dir(dir)
+        .args(["cms", "-verify", "-binary", "-inform", "DER", "-noverify"])
+        .args([
+            "-in",
+            "cms.der",
+            "-content",
+            "signed.bin",
+            "-out",
+            "out.bin",
+        ])
+        .status()
+        .unwrap();
+    assert!(checked.success());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn offline_signing_does_not_claim_trusted_timestamp() {
+    let signer = Signer::new("Sara");
+    let pdf = two_slots();
+    let signed = signer.sign(&pdf, &slots(&pdf)[0], SignatureStatement::default());
+    for ca in [None, Some(signer.cert())] {
+        let report = verify_offline(&signed, ca.as_deref()).unwrap();
+        let (s, details) = (&report.document.signatures[0], &report.details[0]);
+        assert_eq!(s.crypto_integrity, VerificationStatus::Valid);
+        assert_eq!(s.profile, PadesProfile::BB);
+        assert_eq!(s.trusted_time, VerificationStatus::NotChecked);
+        assert_eq!(s.historical_trust, VerificationStatus::NotChecked);
+        assert_eq!(details.trusted_time_utc, None);
+        // The time that the signer states is there, and it is no more than that.
+        assert!(s.claims.time.as_deref().unwrap().starts_with("D:20"));
+        assert!(!s.is_fully_verified());
+        assert_ne!(report.document.overall, VerificationStatus::Valid);
+    }
+    let words = certificate::check(&signed, None, false).unwrap();
+    assert!(words.contains("No trusted timestamp") && words.contains("PAdES-B-B"));
+    assert!(!words.contains("PAdES-B-T"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn second_signer_preserves_first_byte_range_and_signature() {
+    let pdf = two_slots();
+    let first = Signer::new("Sara").sign(&pdf, &slots(&pdf)[0], SignatureStatement::default());
+    let before = verify_offline(&first, None).unwrap().document;
+    let slot = slots(&first).remove(1);
+    let both = Signer::new("Omar").sign(&first, &slot, SignatureStatement::default());
+    assert!(both.starts_with(&first));
+    let after = verify_offline(&both, None).unwrap();
+    let [a, b] = &after.document.signatures[..] else {
+        panic!("two signatures")
+    };
+    assert_eq!(a.byte_range, before.signatures[0].byte_range);
+    assert_eq!(a.range_digest, before.signatures[0].range_digest);
+    assert_eq!(
+        a.later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+    assert!(!a.covers_whole_document && b.covers_whole_document);
+    assert_eq!(b.later_changes, ChangeClassification::NoChanges);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn signed_copy_reopens_with_both_approval_results() {
+    let mut pdf = two_slots();
+    for (i, name) in ["Sara", "Omar"].into_iter().enumerate() {
+        let slot = slots(&pdf).remove(i);
+        pdf = Signer::new(name).sign(&pdf, &slot, SignatureStatement::default());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("signed.pdf");
+    std::fs::write(&path, &pdf).unwrap();
+    let pdf = std::fs::read(&path).unwrap();
+    assert!(slots(&pdf).iter().all(|s| s.signed && !s.is_open()));
+    let report = verify_offline(&pdf, None).unwrap();
+    assert_eq!(report.details.len(), 2);
+    for (s, (d, name)) in report
+        .document
+        .signatures
+        .iter()
+        .zip(report.details.iter().zip(["Sara", "Omar"]))
+    {
+        assert_eq!(s.crypto_integrity, VerificationStatus::Valid);
+        assert_eq!(s.profile, PadesProfile::BB);
+        assert_eq!(d.signer.as_deref(), Some(name));
+        assert!(d.self_issued && d.active_now);
+        assert_eq!(d.digest_algorithm, Some("SHA-256"));
+    }
+}
+
+/// Appends validation material, if wanted, and a document timestamp that no field holds.
+fn archive(pdf: &mut Vec<u8>, dss: bool) {
+    let text = String::from_utf8_lossy(pdf).into_owned();
+    let trailer = text.rsplit_once("trailer").unwrap().1;
+    let size = trailer.split_once("/Size ").unwrap().1;
+    let size: u32 = size.split_whitespace().next().unwrap().parse().unwrap();
+    let info = if trailer.contains("/Info 5 6 R") {
+        "/Info 5 6 R"
+    } else {
+        ""
+    };
+    let catalog = text.rsplit_once("\n1 2 obj").unwrap().1;
+    let catalog = catalog.split_once("endobj").unwrap().0.trim();
+    let catalog = format!(
+        "{} /DSS << /Certs [{} 0 R] >> >>",
+        catalog.strip_suffix(">>").unwrap(),
+        size + 1
+    );
+    let stamp =
+        format!("<< /Type /DocTimeStamp /SubFilter /ETSI.RFC3161 {PLACEHOLDER} /Contents {HEX} >>");
+    let mut rows = vec![(size, 0, Some(stamp.as_str()))];
+    if dss {
+        rows.insert(0, (1, 2, Some(&catalog)));
+        rows.push((
+            size + 1,
+            0,
+            Some("<< /Length 5 >>\nstream\n0\x03\x02\x01\x01\nendstream"),
+        ));
+    }
+    let prev = last_xref(pdf);
+    append(pdf, &rows, size + 2, &format!("/Prev {prev} {info}"));
+    patch_gap(pdf);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn second_signer_succeeds_after_standalone_doc_timestamp_and_p3_certification() {
+    let pdf = two_slots();
+    let first = Signer::new("Sara").sign(&pdf, &slots(&pdf)[0], SignatureStatement::default());
+    let before = verify_offline(&first, None).unwrap().document;
+    for dss in [true, false] {
+        let mut stamped = first.clone();
+        archive(&mut stamped, dss);
+        let slot = slots(&stamped).remove(1);
+        assert!(slot.is_open());
+        VerifiedBase::new(stamped.clone(), LIMITS).unwrap();
+        let both = Signer::new("Omar").sign(&stamped, &slot, SignatureStatement::default());
+        assert!(both.starts_with(&stamped));
+        let after = verify_offline(&both, None).unwrap().document;
+        let [a, stamp, b] = &after.signatures[..] else {
+            panic!("two signatures and a timestamp")
+        };
+        assert_eq!(stamp.kind, SignatureKind::DocTimeStamp);
+        assert_eq!(a.byte_range, before.signatures[0].byte_range);
+        assert_eq!(a.range_digest, before.signatures[0].range_digest);
+        for s in [a, b] {
+            assert_eq!(s.crypto_integrity, VerificationStatus::Valid);
+            assert_eq!(s.profile, PadesProfile::BB);
+        }
+        for s in [a, stamp] {
+            assert_eq!(
+                s.later_changes,
+                ChangeClassification::AllowedFormOrSignature
+            );
+        }
+        assert_eq!(b.field_name.as_deref(), Some("two"));
+        assert!(b.covers_whole_document);
+    }
+
+    // A certification that leaves comments and forms open.
+    let mut certified = fixture(false, 0, "", "");
+    certification(&mut certified, 20, "");
+    let at = certified.windows(4).rposition(|w| w == b"/P 2").unwrap();
+    certified[at + 3] = b'3';
+    let slot = slots(&certified).remove(1);
+    let signed = Signer::new("Omar").sign(&certified, &slot, SignatureStatement::default());
+    let report = verify_offline(&signed, None).unwrap().document;
+    assert_eq!(report.signatures.len(), 2);
+    assert_eq!(report.signatures[0].kind, SignatureKind::Certification);
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+    assert_eq!(
+        report.signatures[1].crypto_integrity,
+        VerificationStatus::Valid
+    );
+}
+
+#[test]
+fn a_document_timestamp_alone_keeps_the_form_as_it_is() {
+    let mut pdf = two_slots();
+    archive(&mut pdf, false);
+    let signed = finish(fill(&pdf, &slots(&pdf)[0]).unwrap(), DER);
+    // Neither the catalog nor the form may be written again under the timestamp.
+    let tail = String::from_utf8_lossy(&signed.bytes[pdf.len()..]).into_owned();
+    assert!(!tail.contains("\n1 2 obj") && !tail.contains("/AcroForm"));
+    let report = inspect_signatures(&signed.bytes, LIMITS).unwrap();
+    assert_eq!(report.signatures.len(), 2);
+    assert_eq!(
+        report.signatures[0].later_changes,
+        ChangeClassification::AllowedFormOrSignature
+    );
+
+    // Nor can a new field come after it.
+    let base = VerifiedBase::new(pdf, LIMITS).unwrap();
+    assert!(prepare(&base, &plan(3), HexCapacity::KiB32).is_err());
+
+    // A signature that no field holds is still not accepted.
+    let mut loose = two_slots();
+    archive(&mut loose, false);
+    let at = loose
+        .windows(12)
+        .rposition(|w| w == b"DocTimeStamp")
+        .unwrap();
+    loose[at..at + 12].copy_from_slice(b"Sig         ");
+    assert!(VerifiedBase::new(loose, LIMITS).is_err());
 }

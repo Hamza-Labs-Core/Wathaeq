@@ -10,7 +10,8 @@ These things do not work in this version of Wathaeq.
 
 ## Signatures and attached files
 
-- **Signing with a PFX or encrypted private key.** Use [PEM certificates](15-sign-with-a-picture.md) for offline signing.
+- **Signing with a PFX or encrypted private key.** Use [PEM certificates](15-sign-with-a-picture.md#sign-in-a-signature-box) for offline signing.
+- **A trusted time in your own signature.** Wathaeq checks timestamps and revocation that a file carries. It does not go online to fetch them or to add them.
 - **Open an attached file.** You can only [save it](03-read-a-pdf.md#save-an-attached-file).
 
 ## Files

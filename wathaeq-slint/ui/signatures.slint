@@ -1,0 +1,1004 @@
+// SPDX-License-Identifier: MPL-2.0
+// Signatures with a certificate: the boxes on the pages that take one, the panel that says what
+// was found out about those that are there, and the small form that signs a copy.
+import { ScrollView } from "std-widgets.slint";
+import {
+    Tokens, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, StateIcons,
+} from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+import { KeptEdit, Typing } from "typing.slint";
+
+// Every `state` here: 0 not signed, 1 valid, 2 not confirmed, 3 not valid, 4 being checked.
+
+// A box on a page, in the turned view.
+export struct SlotBox {
+    index: int,
+    // The signature in it, or -1.
+    entry: int,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    state: int,
+    // It can take a signature.
+    open: bool,
+    spoken: string,
+}
+
+export struct SlotRow {
+    index: int,
+    entry: int,
+    page: int,
+    // From the top of the page.
+    y: float,
+    name: string,
+    status: string,
+    state: int,
+    open: bool,
+    spoken: string,
+}
+
+export struct SignerRow {
+    name: string,
+    status: string,
+    state: int,
+    spoken: string,
+}
+
+export struct ChainRow {
+    role: string,
+    name: string,
+    note: string,
+    state: int,
+    depth: int,
+}
+
+// What is known about the signature that is shown.
+export struct SignatureFacts {
+    state: int,
+    status: string,
+    note: string,
+    signer: string,
+    date: string,
+    reason: string,
+    location: string,
+    format: string,
+    digest: string,
+    stamp: string,
+    stamp-state: int,
+    revocation: string,
+    revocation-state: int,
+}
+
+export global Signatures {
+    // This app can check signatures and sign.
+    in property <bool> available: false;
+    in-out property <bool> open: false;
+    // Counts up when the boxes changed.
+    in property <int> version;
+    // The last check that began. An answer to an earlier one is dropped.
+    in property <int> generation;
+    in property <bool> checking: false;
+    // Why there was no check, or why it failed.
+    in-out property <string> problem;
+    // The file name of the trusted certificates, or nothing.
+    in property <string> trusted;
+
+    // Oldest first.
+    in property <[SignerRow]> signers;
+    in property <int> shown: 0;
+    in property <SignatureFacts> facts;
+    in property <[ChainRow]> chain;
+    // The least good state of all of them.
+    in property <int> overall: 0;
+    in property <string> verdict;
+
+    in property <[SlotRow]> slots;
+    // The box that takes the keyboard, or -1.
+    in-out property <int> focused: -1;
+
+    // The box that the form signs, or -1. Where it is in the view.
+    in-out property <int> slot: -1;
+    in property <string> slot-name;
+    in-out property <length> at-x;
+    in-out property <length> at-y;
+    in-out property <length> at-w;
+    in-out property <length> at-h;
+    in-out property <string> name;
+    in-out property <string> reason;
+    in-out property <string> location;
+    // File names only.
+    in property <string> certificate;
+    in property <string> private-key;
+    in-out property <string> trouble;
+
+    pure callback boxes(int, int) -> [SlotBox];
+    callback check();
+    // The check with this number is over.
+    callback arrived(int);
+    callback choose(int);
+    // Begin to sign in this box.
+    callback start(int);
+    // Ask for a file: 0 trusted certificates, 1 the signer's certificate, 2 the private key. The
+    // answer comes to `chosen`.
+    callback pick(int);
+    callback chosen(int, string);
+    callback forget-trusted();
+    // Ask where to save the signed copy, and write it there.
+    callback apply();
+    callback sign-to(string);
+
+    public pure function ink(state: int) -> color {
+        return state == 1 ? Tokens.valid-ink : state == 2 ? Tokens.warn-ink : state == 3 ? Tokens.err-ink
+            : state == 4 ? Tokens.info-ink : Tokens.accent;
+    }
+    public pure function ground(state: int) -> color {
+        return state == 1 ? Tokens.valid-bg : state == 2 ? Tokens.warn-bg : state == 3 ? Tokens.err-bg : Tokens.card;
+    }
+    public pure function edge(state: int) -> color {
+        return state == 1 ? Tokens.valid-border : state == 2 ? Tokens.warn-border : state == 3 ? Tokens.err-border
+            : Tokens.border-card;
+    }
+    // Each state has its own shape, so none is told by its colour alone.
+    public pure function icon(state: int) -> IconShape {
+        return state == 1 ? StateIcons.shield-check : state == 2 ? StateIcons.shield-unverified
+            : state == 3 ? StateIcons.shield-alert : state == 4 ? StateIcons.loading-still : AppIcons.sign;
+    }
+}
+
+component Words inherits Text {
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    font-size: 12px;
+    color: Tokens.ink;
+}
+
+component Heading inherits Words {
+    font-size: 11px;
+    font-weight: 700;
+    color: Tokens.ink-muted;
+}
+
+// Something to press that looks like what is in it.
+component Press inherits Rectangle {
+    in property <string> name;
+    in property <bool> enabled: true;
+    in property <bool> checkable;
+    in property <bool> checked;
+    out property <bool> hot: area.has-hover && root.enabled;
+    callback clicked();
+
+    function press() { if root.enabled { root.clicked(); } }
+
+    border-radius: Tokens.radius;
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.press(); }
+
+    keys := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                if !e.repeat { root.press(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    @children
+    area := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.press(); }
+    }
+    if keys.has-focus: Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: root.border-radius + 2px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+// The line around a box that nobody signed yet.
+component Dashes inherits Rectangle {
+    in property <color> ink;
+    private property <length> step: max(8px, max(root.width, root.height) / 40);
+    for i in max(1, floor(root.width / root.step)): Rectangle {
+        x: i * root.step;
+        y: 0px;
+        width: root.step * 0.6;
+        height: 1.5px;
+        background: root.ink;
+    }
+    for i in max(1, floor(root.width / root.step)): Rectangle {
+        x: i * root.step;
+        y: root.height - 1.5px;
+        width: root.step * 0.6;
+        height: 1.5px;
+        background: root.ink;
+    }
+    for i in max(1, floor(root.height / root.step)): Rectangle {
+        x: 0px;
+        y: i * root.step;
+        width: 1.5px;
+        height: root.step * 0.6;
+        background: root.ink;
+    }
+    for i in max(1, floor(root.height / root.step)): Rectangle {
+        x: root.width - 1.5px;
+        y: i * root.step;
+        width: 1.5px;
+        height: root.step * 0.6;
+        background: root.ink;
+    }
+}
+
+// Lies over a signature box on the page.
+export component SlotMark inherits Rectangle {
+    in property <SlotBox> box;
+    in property <bool> enabled: true;
+    // Where the view of the pages begins in the window.
+    in property <length> origin-x;
+    in property <length> origin-y;
+    // Scroll so that this box is in view.
+    callback reveal(length, length);
+    // Show what is known about its signature.
+    callback look(int);
+
+    private property <bool> active: Signatures.focused == root.box.index;
+    private property <bool> locked: root.box.state == 0 && !root.box.open;
+    private property <bool> pressable: root.enabled && !root.locked;
+    private property <color> ink: root.locked ? Tokens.ink-muted : Signatures.ink(root.box.state);
+
+    function take() {
+        root.reveal(root.absolute-position.y, root.height);
+        keys.focus();
+    }
+    function press() {
+        if !root.pressable { return; }
+        if root.box.open {
+            Signatures.at-x = root.absolute-position.x - root.origin-x;
+            Signatures.at-y = root.absolute-position.y - root.origin-y;
+            Signatures.at-w = root.width;
+            Signatures.at-h = root.height;
+            Signatures.start(root.box.index);
+        } else {
+            root.look(root.box.entry);
+        }
+    }
+    changed active => { if root.active { root.take(); } }
+    init => { if root.active { root.take(); } }
+
+    background: root.box.open ? Tokens.accent-soft.with-alpha(area.has-hover ? 0.7 : 0.45)
+        : root.ink.with-alpha(area.has-hover ? 0.14 : 0);
+    border-width: root.box.open ? 0px : 1.5px;
+    border-color: root.ink;
+    border-radius: root.box.open ? 0px : 3px;
+
+    accessible-role: button;
+    accessible-label: root.box.spoken;
+    accessible-enabled: root.pressable;
+    accessible-action-default => { root.press(); }
+
+    keys := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        enabled: root.pressable;
+        changed has-focus => {
+            if !self.has-focus && root.active { Signatures.focused = -1; }
+        }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                if !e.repeat { root.press(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if root.box.open: Dashes {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        ink: root.ink;
+    }
+    if root.box.open && root.height >= 14px && root.width >= 40px: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(parent.width - 4px, words.preferred-width + 32px);
+        height: min(parent.height - 2px, 22px);
+        border-radius: self.height / 2;
+        background: Tokens.accent;
+        clip: true;
+        Icon {
+            x: Tokens.rtl ? parent.width - self.width - 8px : 8px;
+            y: (parent.height - self.height) / 2;
+            width: 12px;
+            height: 12px;
+            icon: AppIcons.sign;
+            color: Tokens.on-accent;
+        }
+        words := Text {
+            x: Tokens.rtl ? 8px : 24px;
+            y: 0px;
+            width: max(0px, parent.width - 32px);
+            height: 100%;
+            text: Tokens.rtl ? "وقّع هنا" : "Sign here";
+            font-size: 11px;
+            font-weight: 600;
+            color: Tokens.on-accent;
+            vertical-alignment: center;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    // What was found out, by its shape as well as its colour.
+    if !root.box.open: Rectangle {
+        x: Tokens.rtl ? 2px : parent.width - self.width - 2px;
+        y: 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Tokens.card;
+        Icon {
+            x: 2px;
+            y: 2px;
+            width: 14px;
+            height: 14px;
+            icon: root.locked ? AppIcons.lock : Signatures.icon(root.box.state);
+            color: root.ink;
+        }
+    }
+    area := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        enabled: root.pressable;
+        mouse-cursor: pointer;
+        clicked => { root.press(); }
+    }
+    if keys.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 5px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+// One of the files that signing needs.
+component FileLine inherits Press {
+    in property <string> label;
+    in property <string> file;
+    height: 32px;
+    min-width: 60px;
+    horizontal-stretch: 1;
+    name: root.file == "" ? root.label : root.label + ": \u{2068}" + root.file + "\u{2069}";
+    background: root.hot ? Tokens.control : Tokens.surface;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    Icon {
+        x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+        y: 8px;
+        width: 16px;
+        height: 16px;
+        icon: root.file == "" ? AppIcons.open : AppIcons.check;
+        color: root.file == "" ? Tokens.ink-secondary : Tokens.valid-ink;
+    }
+    Words {
+        x: Tokens.rtl ? 10px : 34px;
+        y: 0px;
+        width: max(0px, parent.width - 44px);
+        height: 100%;
+        text: root.file == "" ? root.label : "\u{2068}" + root.file + "\u{2069}";
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// Signs a copy in the box that was pressed.
+export component SlotForm inherits Rectangle {
+    in property <bool> enabled: true;
+    callback done();
+
+    private property <bool> ready: Signatures.certificate != "" && Signatures.private-key != "";
+
+    width: 280px;
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: #00000055;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "التوقيع بشهادة" : "Sign with a certificate";
+
+    // Clicks beside the controls stay here.
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.done();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            Across {
+                spacing: 6px;
+                Words {
+                    text: Tokens.rtl ? "التوقيع بشهادة" : "Sign with a certificate";
+                    horizontal-stretch: 1;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                // What comes out: the time is that of this computer, and nobody proves it.
+                Rectangle {
+                    width: level.preferred-width + 12px;
+                    border-radius: 4px;
+                    background: Tokens.accent-soft;
+                    level := Text {
+                        text: "\u{2068}PAdES-B-B\u{2069}";
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Tokens.accent-ink;
+                    }
+                }
+            }
+            Words {
+                text: Signatures.slot-name;
+                font-size: 11px;
+                color: Tokens.ink-body;
+                overflow: elide;
+            }
+            KeptEdit {
+                place: 19;
+                height: 32px;
+                enabled: root.enabled;
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text <=> Signatures.name;
+                placeholder-text: Tokens.rtl ? "اسم الموقّع" : "Name of the signer";
+                accessible-label: self.placeholder-text;
+                init => {
+                    self.focus();
+                    Typing.note(19, true);
+                }
+                edited => { Signatures.trouble = ""; }
+            }
+            KeptEdit {
+                place: 28;
+                height: 32px;
+                enabled: root.enabled;
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text <=> Signatures.reason;
+                placeholder-text: Tokens.rtl ? "السبب (اختياري)" : "Reason (optional)";
+                accessible-label: self.placeholder-text;
+            }
+            KeptEdit {
+                place: 29;
+                height: 32px;
+                enabled: root.enabled;
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text <=> Signatures.location;
+                placeholder-text: Tokens.rtl ? "المكان (اختياري)" : "Location (optional)";
+                accessible-label: self.placeholder-text;
+            }
+            // What the box on the page will show.
+            Rectangle {
+                height: 44px;
+                border-radius: Tokens.radius;
+                border-width: 1px;
+                border-color: Tokens.border-card;
+                background: #ffffff;
+                clip: true;
+                Text {
+                    x: 8px;
+                    y: 0px;
+                    width: parent.width - 16px;
+                    height: 100%;
+                    text: Signatures.name != "" ? Signatures.name
+                        : Tokens.rtl ? "لن يظهر شيء في الصفحة" : "Nothing will show on the page";
+                    font-size: Signatures.name != "" ? 18px : 11px;
+                    color: Signatures.name != "" ? #1b1b1f : #6a6f76;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+            FileLine {
+                label: Tokens.rtl ? "اختيار شهادة الموقّع (\u{2068}PEM\u{2069})" : "Choose the certificate (PEM)";
+                file: Signatures.certificate;
+                enabled: root.enabled;
+                clicked => { Signatures.pick(1); }
+            }
+            FileLine {
+                label: Tokens.rtl ? "اختيار المفتاح الخاص (\u{2068}PEM\u{2069})" : "Choose the private key (PEM)";
+                file: Signatures.private-key;
+                enabled: root.enabled;
+                clicked => { Signatures.pick(2); }
+            }
+            if Signatures.trouble != "": Words {
+                text: Signatures.trouble;
+                color: Tokens.err-ink;
+                wrap: word-wrap;
+                accessible-live-region: polite;
+            }
+            Across {
+                spacing: 8px;
+                alignment: end;
+                IconLabelButton {
+                    icon: AppIcons.close;
+                    label: Tokens.rtl ? "إلغاء" : "Cancel";
+                    clicked => { root.done(); }
+                }
+                IconLabelButton {
+                    icon: AppIcons.sign;
+                    label: Tokens.rtl ? "توقيع نسخة" : "Sign a copy";
+                    primary: true;
+                    enabled: root.enabled && root.ready;
+                    clicked => { Signatures.apply(); }
+                }
+            }
+        }
+    }
+}
+
+// A name and what it is, one beside the other. Long values take more lines.
+component Fact inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    // With a state it gets that state's shape and colour.
+    in property <int> state: 0;
+    private property <length> split: min(104px, root.width * 0.4);
+    private property <length> mark: root.state > 0 ? 20px : 0px;
+
+    height: max(what.preferred-height, words.preferred-height, 16px) + 4px;
+    accessible-role: text;
+    accessible-label: root.label + ": " + root.value;
+    what := Words {
+        x: Tokens.rtl ? root.width - self.width : 0px;
+        y: 2px;
+        width: root.split - 8px;
+        height: self.preferred-height;
+        text: root.label;
+        color: Tokens.ink-muted;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+    if root.state > 0: Icon {
+        x: Tokens.rtl ? root.width - root.split - self.width : root.split;
+        y: 2px;
+        width: 14px;
+        height: 14px;
+        icon: Signatures.icon(root.state);
+        color: Signatures.ink(root.state);
+    }
+    words := Words {
+        x: Tokens.rtl ? 0px : root.split + root.mark;
+        y: 2px;
+        width: max(1px, root.width - root.split - root.mark);
+        height: self.preferred-height;
+        text: root.value;
+        color: root.state > 0 ? Signatures.ink(root.state) : Tokens.ink;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+component Card inherits Rectangle {
+    background: Tokens.card;
+    border-width: 1px;
+    border-color: Tokens.border-card;
+    border-radius: 8px;
+}
+
+// Beside the pages: who signed, whether that holds, and why.
+export component SignaturePanel inherits Rectangle {
+    in property <bool> enabled: true;
+    callback done();
+    // Go to a box on its page.
+    callback go(SlotRow);
+
+    private property <SignatureFacts> facts: Signatures.facts;
+    private property <length> inner: max(1px, root.width - 32px);
+
+    background: Tokens.panel;
+    border-width: 1px;
+    border-color: Tokens.border-stage;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "التحقق من التوقيعات" : "Signature verification";
+
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.done();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            Rectangle {
+                height: 44px;
+                Across {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        StateIcon {
+                            state: StateKind.custom;
+                            icon: Signatures.icon(Signatures.checking ? 4 : Signatures.overall);
+                            color: Signatures.ink(Signatures.checking ? 4 : Signatures.overall);
+                            text: Signatures.verdict;
+                        }
+                    }
+                    Words {
+                        text: Tokens.rtl ? "التحقق من التوقيعات" : "Signature verification";
+                        horizontal-stretch: 1;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: AppIcons.close;
+                            text: Tokens.rtl ? "إغلاق" : "Close";
+                            clicked => { root.done(); }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Tokens.border-stage;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    width: root.width - 2px;
+                    padding: 16px;
+                    spacing: 12px;
+
+                    if Signatures.problem != "": Card {
+                        background: Tokens.warn-bg;
+                        border-color: Tokens.warn-border;
+                        height: trouble.preferred-height + 20px;
+                        trouble := Words {
+                            x: 10px;
+                            y: 10px;
+                            width: parent.width - 20px;
+                            height: self.preferred-height;
+                            text: Signatures.problem;
+                            color: Tokens.warn-ink;
+                            wrap: word-wrap;
+                            accessible-live-region: polite;
+                        }
+                    }
+
+                    if Signatures.signers.length == 0: Words {
+                        text: Signatures.checking
+                            ? (Tokens.rtl ? "جارٍ فحص التوقيعات…" : "Checking the signatures…")
+                            : (Tokens.rtl ? "لا توقيعات في هذا الملف." : "This file has no signatures.");
+                        color: Tokens.ink-body;
+                        wrap: word-wrap;
+                    }
+
+                    // Who signed, two in a row.
+                    if Signatures.signers.length > 0: signers := Rectangle {
+                        private property <int> columns: root.inner < 220px || Signatures.signers.length == 1 ? 1 : 2;
+                        private property <length> cell: (root.inner - (self.columns - 1) * 6px) / self.columns;
+                        height: ceil(Signatures.signers.length / self.columns) * 46px - 6px;
+                        for signer[i] in Signatures.signers: Press {
+                            private property <int> column: mod(i, signers.columns);
+                            x: (Tokens.rtl ? signers.columns - 1 - self.column : self.column) * (signers.cell + 6px);
+                            y: floor(i / signers.columns) * 46px;
+                            width: signers.cell;
+                            height: 40px;
+                            name: signer.spoken;
+                            checkable: true;
+                            checked: Signatures.shown == i;
+                            background: self.checked || self.hot ? Tokens.card : transparent;
+                            border-width: self.checked ? 1.5px : 1px;
+                            border-color: self.checked ? Tokens.accent : Tokens.border-card;
+                            clicked => { Signatures.choose(i); }
+                            Rectangle {
+                                x: Tokens.rtl ? parent.width - 17px : 10px;
+                                y: 10px;
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: Signatures.ink(signer.state);
+                            }
+                            Words {
+                                x: Tokens.rtl ? 8px : 24px;
+                                y: 5px;
+                                width: max(0px, parent.width - 32px);
+                                height: 15px;
+                                text: signer.name;
+                                font-weight: 600;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            Words {
+                                x: Tokens.rtl ? 8px : 24px;
+                                y: 21px;
+                                width: max(0px, parent.width - 32px);
+                                height: 14px;
+                                text: signer.status;
+                                font-size: 11px;
+                                color: Signatures.ink(signer.state);
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+
+                    // The verdict on the one that is shown.
+                    if Signatures.signers.length > 0: Card {
+                        background: Signatures.ground(root.facts.state);
+                        border-color: Signatures.edge(root.facts.state);
+                        height: says.y + says.preferred-height + 12px;
+                        Icon {
+                            x: Tokens.rtl ? parent.width - self.width - 12px : 12px;
+                            y: 12px;
+                            width: 20px;
+                            height: 20px;
+                            icon: Signatures.icon(root.facts.state);
+                            color: Signatures.ink(root.facts.state);
+                        }
+                        head := Words {
+                            x: Tokens.rtl ? 12px : 42px;
+                            y: 12px;
+                            width: max(1px, parent.width - 54px);
+                            height: self.preferred-height;
+                            text: root.facts.status;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Signatures.ink(root.facts.state);
+                            wrap: word-wrap;
+                            accessible-live-region: polite;
+                        }
+                        says := Words {
+                            x: Tokens.rtl ? 12px : 42px;
+                            y: head.y + head.preferred-height + 4px;
+                            width: max(1px, parent.width - 54px);
+                            height: self.preferred-height;
+                            text: root.facts.note;
+                            color: Tokens.ink-body;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if Signatures.signers.length > 0: VerticalLayout {
+                        spacing: 4px;
+                        Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "الموقّع" : "Signed by";
+                            value: root.facts.signer;
+                        }
+                        Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "تاريخ التوقيع" : "Signed on";
+                            value: root.facts.date;
+                        }
+                        if root.facts.reason != "": Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "السبب" : "Reason";
+                            value: root.facts.reason;
+                        }
+                        if root.facts.location != "": Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "المكان" : "Location";
+                            value: root.facts.location;
+                        }
+                        Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "صيغة التوقيع" : "Signature format";
+                            value: root.facts.format;
+                        }
+                        Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "بصمة المستند (\u{2068}SHA-256\u{2069})" : "Document hash (SHA-256)";
+                            value: root.facts.digest;
+                        }
+                    }
+
+                    if Signatures.signers.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Heading { text: Tokens.rtl ? "الختم الزمني والإلغاء" : "Timestamp & revocation"; }
+                        Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "وقت موثوق" : "Trusted timestamp";
+                            value: root.facts.stamp;
+                            state: root.facts.stamp-state;
+                        }
+                        Fact {
+                            width: root.inner;
+                            label: Tokens.rtl ? "فحص الإلغاء" : "Revocation check";
+                            value: root.facts.revocation;
+                            state: root.facts.revocation-state;
+                        }
+                        Across {
+                            alignment: start;
+                            IconLabelButton {
+                                icon: StateIcons.syncing;
+                                label: Tokens.rtl ? "إعادة الفحص" : "Re-check";
+                                enabled: root.enabled && !Signatures.checking;
+                                clicked => { Signatures.check(); }
+                            }
+                        }
+                    }
+
+                    if Signatures.signers.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Heading { text: Tokens.rtl ? "سلسلة الشهادات" : "Certificate chain"; }
+                        if Signatures.chain.length == 0: Words {
+                            text: Tokens.rtl ? "لا شهادات يمكن قراءتها في هذا التوقيع." : "This signature holds no readable certificates.";
+                            color: Tokens.ink-body;
+                            wrap: word-wrap;
+                        }
+                        for link in Signatures.chain: Rectangle {
+                            private property <length> indent: min(link.depth, 2) * 12px;
+                            height: about.preferred-height + 42px;
+                            Card {
+                                x: Tokens.rtl ? 0px : parent.indent;
+                                y: 0px;
+                                width: parent.width - parent.indent;
+                                height: 100%;
+                                accessible-role: text;
+                                accessible-label: link.role + ": " + link.name + ". " + link.note;
+                                Icon {
+                                    x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+                                    y: 18px;
+                                    width: 16px;
+                                    height: 16px;
+                                    icon: Signatures.icon(link.state);
+                                    color: Signatures.ink(link.state);
+                                }
+                                Words {
+                                    x: Tokens.rtl ? 8px : 34px;
+                                    y: 5px;
+                                    width: max(0px, parent.width - 42px);
+                                    height: 13px;
+                                    text: link.role;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    color: Tokens.ink-muted;
+                                    accessible-role: none;
+                                }
+                                Words {
+                                    x: Tokens.rtl ? 8px : 34px;
+                                    y: 18px;
+                                    width: max(0px, parent.width - 42px);
+                                    height: 15px;
+                                    text: link.name;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+                                about := Words {
+                                    x: Tokens.rtl ? 8px : 34px;
+                                    y: 35px;
+                                    width: max(1px, parent.width - 42px);
+                                    height: self.preferred-height;
+                                    text: link.note;
+                                    font-size: 10px;
+                                    color: Tokens.ink-body;
+                                    wrap: word-wrap;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+                        Words {
+                            text: Signatures.trusted == ""
+                                ? (Tokens.rtl
+                                    ? "لم تختر شهادات موثوقة، لذلك لا يمكن تأكيد هوية الموقّع."
+                                    : "You have not chosen any trusted certificates, so nobody's identity can be confirmed.")
+                                : (Tokens.rtl
+                                    ? "الشهادات الموثوقة من \u{2068}\{Signatures.trusted}\u{2069}"
+                                    : "Trusted certificates from \u{2068}\{Signatures.trusted}\u{2069}");
+                            color: Tokens.ink-body;
+                            wrap: word-wrap;
+                        }
+                        Across {
+                            alignment: start;
+                            spacing: 6px;
+                            IconLabelButton {
+                                icon: AppIcons.open;
+                                label: Tokens.rtl ? "اختيار شهادات موثوقة" : "Choose trusted certificates";
+                                enabled: root.enabled && !Signatures.checking;
+                                clicked => { Signatures.pick(0); }
+                            }
+                            if Signatures.trusted != "": IconButton {
+                                icon: AppIcons.close;
+                                text: Tokens.rtl ? "التوقف عن الوثوق بهذه الشهادات" : "Stop trusting these certificates";
+                                enabled: root.enabled && !Signatures.checking;
+                                clicked => { Signatures.forget-trusted(); }
+                            }
+                        }
+                    }
+
+                    if Signatures.slots.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        Heading { text: Tokens.rtl ? "خانات التوقيع" : "Signature boxes"; }
+                        for slot in Signatures.slots: Press {
+                            height: 40px;
+                            name: slot.spoken;
+                            enabled: root.enabled;
+                            background: self.hot ? Tokens.control : Tokens.card;
+                            border-width: 1px;
+                            border-color: Tokens.border-card;
+                            clicked => { root.go(slot); }
+                            Icon {
+                                x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+                                y: 12px;
+                                width: 16px;
+                                height: 16px;
+                                icon: slot.state == 0 && !slot.open ? AppIcons.lock : Signatures.icon(slot.state);
+                                color: slot.state == 0 && !slot.open ? Tokens.ink-muted : Signatures.ink(slot.state);
+                            }
+                            Words {
+                                x: Tokens.rtl ? 8px : 34px;
+                                y: 5px;
+                                width: max(0px, parent.width - 42px);
+                                height: 15px;
+                                text: slot.name;
+                                font-weight: 600;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            Words {
+                                x: Tokens.rtl ? 8px : 34px;
+                                y: 21px;
+                                width: max(0px, parent.width - 42px);
+                                height: 14px;
+                                text: slot.status;
+                                font-size: 11px;
+                                color: Tokens.ink-body;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

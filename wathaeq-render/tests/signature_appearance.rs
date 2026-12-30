@@ -2,7 +2,10 @@
 use std::{io::Cursor, sync::atomic::AtomicBool};
 use wathaeq_core::{
     encode_png,
-    signature::{embed, prepare, Appearance, FieldPlan, FieldSlot, HexCapacity, VerifiedBase},
+    signature::{
+        embed, prepare, prepare_slot, Appearance, FieldPlan, FieldSlot, HexCapacity,
+        SignatureStatement, VerifiedBase,
+    },
     Document, Error, Limits, Rect,
 };
 use wathaeq_render::{render_checked, RenderOptions, Rendered};
@@ -234,4 +237,93 @@ fn embedded_truetype_bilingual_ink_and_missing_glyph() {
         &page,
     );
     assert!(prepare(&base, &plan(label("ABC \u{10FFFF}")), HexCapacity::KiB32).is_err());
+}
+
+/// A page that is turned and cropped, with one slot that its author placed.
+fn authored(rotation: u16, rect: [i32; 4]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut table = String::from("xref\n0 6\n0000000000 65535 f \n");
+    let content = "1 g 0 0 400 300 re f";
+    let [x0, y0, x1, y1] = rect;
+    for (i, body) in [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_owned(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /CropBox [30 20 370 280] /Rotate {rotation} /Contents 4 0 R /Resources << >> /Annots [5 0 R] >>"),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        format!("<< /Type /Annot /Subtype /Widget /FT /Sig /T (slot) /F 4 /P 3 0 R /Rect [{x0} {y0} {x1} {y1}] >>"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let start = pdf.len();
+    pdf.extend(
+        format!("{table}trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{start}\n%%EOF\n").bytes(),
+    );
+    pdf
+}
+
+/// What the viewer draws over a slot has to lie exactly on what the signature paints in it.
+#[test]
+fn rotated_cropped_page_overlay_matches_pdf_rectangle() {
+    let red = encode_png(8, 8, &[255, 0, 0, 255].repeat(64)).unwrap();
+    for rotation in [0, 90, 180, 270] {
+        let pdf = authored(rotation, [60, 50, 160, 90]);
+        let slot = Document::open(pdf.clone(), LIMITS)
+            .unwrap()
+            .signature_slots()
+            .remove(0);
+        let r = slot.rect;
+        let (w, h) = if rotation % 180 == 0 {
+            (100., 40.)
+        } else {
+            (40., 100.)
+        };
+        assert!((r.w - w).abs() < 0.01 && (r.h - h).abs() < 0.01, "{r:?}");
+        let prepared = prepare_slot(
+            &VerifiedBase::new(pdf, LIMITS).unwrap(),
+            &slot,
+            "20261217100000Z",
+            Appearance {
+                stamp_png: Some(red.clone()),
+                ..Appearance::default()
+            },
+            SignatureStatement::default(),
+            HexCapacity::KiB32,
+        )
+        .unwrap();
+        let signed = embed(prepared, &[0x30, 3, 2, 1, 1]).unwrap();
+        let page = render_checked(
+            &Document::open(signed.bytes, LIMITS).unwrap(),
+            0,
+            2.,
+            RenderOptions::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let width = page.width as usize;
+        let (mut left, mut right, mut top, mut bottom) = (width, 0, usize::MAX, 0);
+        for (i, p) in page.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if p[0] > 200 && p[1] < 60 {
+                let (x, y) = (i % width, i / width);
+                left = left.min(x);
+                right = right.max(x + 1);
+                top = top.min(y);
+                bottom = bottom.max(y + 1);
+            }
+        }
+        for (painted, shown) in [
+            (left, r.x),
+            (top, r.y),
+            (right, r.x + r.w),
+            (bottom, r.y + r.h),
+        ] {
+            assert!(
+                (painted as f32 - shown * 2.).abs() <= 1.5,
+                "{rotation}: {painted} is not at {shown}"
+            );
+        }
+    }
 }

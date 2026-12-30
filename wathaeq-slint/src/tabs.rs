@@ -1541,6 +1541,8 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     let marks = win.global::<Markup>();
     marks.set_tool(0);
     win.global::<Signing>().set_open(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::signatures::clear(win);
     let redacting = win.global::<Redacting>();
     redacting.set_open(false);
     redacting.set_report("".into());

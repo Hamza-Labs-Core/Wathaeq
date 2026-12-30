@@ -44,6 +44,13 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 
 See [Save](10-save.md).
 
+## A signature box can't be signed
+
+- **Save your changes, then open the saved file to check or sign it.** The file has changes since you opened it. Save it and open the new file.
+- **This file keeps the box in a compressed part, where it can't be signed here.** Ask the author for a copy that was saved without that compression.
+- **Cannot sign.** The certificate is out of date, is not meant for signing, or does not match the key.
+- A box with a lock can't be signed. Its author, or an earlier signature, locked it.
+
 ## A link does not open
 
 Only web and mail addresses open, and only after you click **Open**. Other links do nothing. Check the address in the bar before you open it.

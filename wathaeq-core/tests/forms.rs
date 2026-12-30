@@ -858,3 +858,115 @@ fn spreadsheet_export_keeps_arabic_and_quotes_but_never_evaluates_answers() {
         assert!(report.rejected.is_empty());
     }
 }
+
+// ---- Fields for a certificate signature -----------------------------------------------------
+
+fn blank_page() -> EditSession {
+    open(&pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] >>".into(),
+    ]))
+}
+
+/// Signs the slot with this name, with something that only looks like a signature.
+fn sign_slot(pdf: &[u8], name: &str) -> Vec<u8> {
+    use wathaeq_core::{signature::*, Document};
+    let limits = Limits::standalone();
+    let slots = Document::open(pdf.to_vec(), limits)
+        .unwrap()
+        .signature_slots();
+    let slot = slots.iter().find(|s| s.name == name).unwrap();
+    assert!(slot.is_open());
+    let base = VerifiedBase::new(pdf.to_vec(), limits).unwrap();
+    let prepared = prepare_slot(
+        &base,
+        slot,
+        "20261217100000Z",
+        Appearance::default(),
+        SignatureStatement::default(),
+        HexCapacity::KiB32,
+    )
+    .unwrap();
+    embed(prepared, &[0x30, 3, 2, 1, 1]).unwrap().bytes
+}
+
+#[test]
+fn authored_signature_tool_output_can_be_signed() {
+    use wathaeq_core::{signature::inspect_signatures, Document, FieldTool, Rect};
+    for name in ["sign", "توقيع المدير"] {
+        let mut edit = blank_page();
+        let place = Rect {
+            x: 40.,
+            y: 60.,
+            w: 150.,
+            h: 48.,
+        };
+        edit.design_field(0, name, FieldTool::Signature, place, false)
+            .unwrap();
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        let slots = Document::open(saved.clone(), Limits::standalone())
+            .unwrap()
+            .signature_slots();
+        assert_eq!(slots.len(), 1);
+        let r = slots[0].rect;
+        for (is, wanted) in [(r.x, 40.), (r.y, 60.), (r.w, 150.), (r.h, 48.)] {
+            assert!((is - wanted).abs() < 0.01, "{r:?}");
+        }
+        let signed = sign_slot(&saved, name);
+        assert!(signed.starts_with(&saved));
+        let report = inspect_signatures(&signed, Limits::standalone()).unwrap();
+        assert_eq!(report.signatures.len(), 1);
+        assert_eq!(report.signatures[0].field_name.as_deref(), Some(name));
+        assert!(report.signatures[0].covers_whole_document);
+        // The page has no second box, and the form no second field.
+        let slots = Document::open(signed, Limits::standalone())
+            .unwrap()
+            .signature_slots();
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].signed);
+    }
+}
+
+#[test]
+fn mixed_text_checkbox_and_signature_form_preserves_fields() {
+    use wathaeq_core::{FieldTool::*, Rect};
+    let mut edit = blank_page();
+    for (i, (name, tool)) in [
+        ("name", Text),
+        ("agree", Tick),
+        ("city", Choice(vec!["Amman".into(), "Irbid".into()])),
+        ("first", Signature),
+        ("second", Signature),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let place = Rect {
+            x: 20.,
+            y: 10. + 50. * i as f32,
+            w: 120.,
+            h: 30.,
+        };
+        edit.design_field(0, name, tool, place, false).unwrap();
+    }
+    assert!(fill(&mut edit, "name", text("Sara")).unwrap());
+    assert!(fill(&mut edit, "agree", FieldValue::On(Some(0))).unwrap());
+    assert!(fill(&mut edit, "city", text("Irbid")).unwrap());
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let one = sign_slot(&saved, "first");
+    let both = sign_slot(&one, "second");
+    for signed in [&one, &both] {
+        assert!(signed.starts_with(&saved));
+        let form = open(signed).form();
+        assert_eq!(form.fields.len(), 3);
+        assert_eq!(field(&form.fields, "name").text, "Sara");
+        assert_eq!(field(&form.fields, "agree").on, Some(0));
+        assert_eq!(field(&form.fields, "city").text, "Irbid");
+    }
+    let report = wathaeq_core::inspect_signatures(&both, Limits::standalone()).unwrap();
+    assert_eq!(
+        report.signatures[0].later_changes,
+        wathaeq_core::ChangeClassification::AllowedFormOrSignature
+    );
+}

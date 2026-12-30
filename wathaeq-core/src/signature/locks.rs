@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Restricted AcroForm profile. Only flat, indirect widgets can be filled.
+//! Restricted AcroForm profile. Every signature is one field with one indirect widget, and
+//! other fields are carried along untouched as long as nothing in them can run.
 //! Resolve references with their actual generations. Never accept a caller's
 //! object ID or a replacement dictionary, including for appearance resources.
 use super::{
-    appearance::{placement, Placement},
+    appearance::{existing, placement, Placement},
     budget,
     history::History,
     invalid, FieldPlan, FieldSlot,
 };
 use crate::{
-    security::{decode_pdf_hex_gap, BaseXrefInfo},
+    security::{decode_pdf_hex_gap, decode_pdf_string_bounded, BaseXrefInfo},
     writer::{convert_dict_preserving_refs, convert_maybe_ref_preserving},
     Document, Limits, PdfBuilder, PdfVal as V, Result,
 };
@@ -17,11 +18,44 @@ use hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, ObjectIdentifier
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// A signature field and its widget, which are often one object.
+struct Slot {
+    field: V,
+    field_dict: V,
+    widget: V,
+    widget_dict: V,
+    /// The one page that shows the widget.
+    page: Option<V>,
+}
+
+impl Slot {
+    fn ids(&self) -> impl Iterator<Item = u32> {
+        let apart = (self.widget != self.field).then_some(&self.widget);
+        let ids: Vec<u32> = std::iter::once(&self.field)
+            .chain(apart)
+            .filter_map(V::as_ref_num)
+            .collect();
+        ids.into_iter()
+    }
+
+    fn dict(&self, id: u32) -> &V {
+        if self.field.as_ref_num() == Some(id) {
+            &self.field_dict
+        } else {
+            &self.widget_dict
+        }
+    }
+}
+
 pub(super) struct Forms {
     catalog: V,
     form: V,
-    fields: BTreeMap<String, (V, V)>,
+    slots: BTreeMap<String, Slot>,
+    /// Every name in the form, those of groups and of other fields too.
+    names: BTreeSet<String>,
+    /// Signed, locked or read-only, or asking for something that is not supported.
     locked: BTreeSet<String>,
+    /// There is a signature or a timestamp, in a field or not.
     signed: bool,
 }
 
@@ -61,20 +95,30 @@ pub(super) fn array(value: Option<&V>) -> Result<&[V]> {
         _ => Err(invalid("expected a direct array")),
     }
 }
+/// A field name that a document has. It can be in any script.
 pub(super) fn name(value: &V) -> Result<String> {
     let V::Str(raw) = value else {
         return Err(invalid("invalid field name"));
     };
-    let s = std::str::from_utf8(raw).map_err(|_| invalid("invalid field name"))?;
-    check_name(s)?;
-    Ok(s.to_owned())
+    if raw.len() > MAX_NAME {
+        return Err(invalid("invalid field name"));
+    }
+    let s = decode_pdf_string_bounded(raw, MAX_NAME);
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return Err(invalid("invalid field name"));
+    }
+    Ok(s)
 }
+/// Bytes of a name as they are in the file, which are two for each Arabic letter.
+const MAX_NAME: usize = 1024;
+
+/// A name for a new field, which is plainer than what is accepted from others.
 fn check_name(s: &str) -> Result<()> {
     if s.is_empty()
-        || s.len() > 128
+        || s.len() > 256
         || !s
-            .bytes()
-            .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'.' | b'_' | b'-'))
+            .chars()
+            .all(|v| v.is_alphanumeric() || matches!(v, '.' | '_' | '-' | ' '))
     {
         return Err(invalid("invalid signature field key"));
     }
@@ -87,20 +131,12 @@ pub(super) fn named(value: &V, key: &[u8], expected: &[u8]) -> bool {
 struct Prior {
     end: usize,
     gap: std::ops::Range<usize>,
-    field: u32,
     sig: u32,
     certifies: bool,
     locks: Vec<String>,
 }
 
-fn prior(
-    bytes: &[u8],
-    field: u32,
-    widget: &V,
-    sig: &V,
-    root: &V,
-    cert: Option<&V>,
-) -> Result<Prior> {
+fn prior(bytes: &[u8], widget: &V, sig: &V, root: &V, cert: Option<&V>) -> Result<Prior> {
     let Some(value @ V::Ref(id, _)) = widget.dict_get(b"V") else {
         return Err(invalid("indirect signature required"));
     };
@@ -171,7 +207,6 @@ fn prior(
     Ok(Prior {
         end,
         gap: a..b,
-        field,
         sig: *id,
         certifies: doc_mdp,
         locks,
@@ -227,7 +262,7 @@ fn mixed_widget_numbers_must_be_exact_in_both_directions() {
 pub(super) fn check_serialized_revision(
     doc: &Document,
     base: &BaseXrefInfo,
-    field: u32,
+    fields: &[u32],
     sig: u32,
 ) -> Result<()> {
     let limits = doc.limits();
@@ -247,10 +282,12 @@ pub(super) fn check_serialized_revision(
         Ok(converted)
     };
     let _ = convert_live(sig, 0)?;
-    let generation = base.obj_gens.get(&field).copied().unwrap_or(0);
-    let current = convert_live(field, generation)?;
-    if base.obj_gens.contains_key(&field) {
-        check_reserved_field(doc, base, 0, field, &current)?;
+    for &field in fields {
+        let generation = base.obj_gens.get(&field).copied().unwrap_or(0);
+        let current = convert_live(field, generation)?;
+        if base.obj_gens.contains_key(&field) {
+            check_reserved_field(doc, base, 0, field, &current)?;
+        }
     }
     Ok(())
 }
@@ -295,11 +332,16 @@ fn check_reserved_field(
         &mut remaining,
     )?
     .ok_or_else(|| invalid("invalid prior field dictionary"))?;
-    let prior = convert_dict_preserving_refs(&dict, doc.limits().max_depth, &[])?;
+    let mut prior = convert_dict_preserving_refs(&dict, doc.limits().max_depth, &[])?;
     let mut bare = current.clone();
+    if prior.dict_get(b"V").is_some() || prior.dict_get(b"Lock").is_some() {
+        return Err(invalid("reserved field was not blank"));
+    }
+    // The author's placeholder is on both sides of the change, or on one.
     for key in [b"V".as_slice(), b"AP", b"Lock"] {
         bare.dict_remove(key);
     }
+    prior.dict_remove(b"AP");
     if !same_widget_value(&prior, &bare) {
         return Err(invalid("reserved field changed during approval"));
     }
@@ -487,6 +529,349 @@ fn widget_pages(doc: &Document, info: &BaseXrefInfo, limits: Limits) -> Result<B
     Ok(pages)
 }
 
+fn resolve_array(doc: &Document, info: &BaseXrefInfo, value: &V, limits: Limits) -> Result<Vec<V>> {
+    let items = match value {
+        V::Array(items) => items.clone(),
+        &V::Ref(n, g) if info.obj_gens.get(&n) == Some(&g) => {
+            let list = doc
+                .raw_pdf()
+                .xref()
+                .get::<Array<'_>>(ObjectIdentifier::new(n, i32::from(g)))
+                .ok_or_else(|| invalid("unresolved array"))?;
+            list.raw_iter()
+                .map(|item| convert_maybe_ref_preserving(item, 0, limits.max_depth))
+                .collect::<Result<_>>()?
+        }
+        _ => return Err(invalid("expected a live array")),
+    };
+    if items.len() > limits.max_objects.min(4096) {
+        return Err(budget("field count exceeds budget"));
+    }
+    Ok(items)
+}
+
+/// What a field takes over from the one above it.
+#[derive(Clone, Copy)]
+struct Above<'a> {
+    field: &'a V,
+    name: &'a str,
+    kind: &'a [u8],
+    flags: i64,
+}
+
+/// Reads the tree of fields. Whatever can run, or does not say plainly what it belongs to,
+/// ends the walk. A signature slot that only cannot be used is noted as blocked.
+struct Walk<'a> {
+    doc: &'a Document,
+    info: &'a BaseXrefInfo,
+    limits: Limits,
+    pages: &'a BTreeMap<u32, V>,
+    compressed: &'a HashSet<u32>,
+    seen: BTreeSet<u32>,
+    names: BTreeSet<String>,
+    slots: BTreeMap<String, Slot>,
+    blocked: BTreeSet<String>,
+    /// Not visible and printable on exactly one page.
+    hidden: BTreeSet<String>,
+    signed: Vec<String>,
+}
+
+impl Walk<'_> {
+    /// One field or widget, seen only once in the whole form and nowhere else.
+    fn enter(&mut self, item: &V, above: Option<&V>) -> Result<V> {
+        let &V::Ref(id, _) = item else {
+            return Err(invalid("indirect field required"));
+        };
+        if !self.seen.insert(id) {
+            return Err(invalid("duplicate field reference"));
+        }
+        if self.seen.len() > self.limits.max_objects.min(4096) {
+            return Err(budget("field count exceeds budget"));
+        }
+        let dict = resolve_dict(self.doc, self.info, item, self.limits)?;
+        if TRIGGERS.iter().any(|key| dict.dict_get(key).is_some()) {
+            return Err(invalid("unsupported field actions"));
+        }
+        if dict.dict_get(b"Parent") != above {
+            return Err(invalid("field Parent mismatch"));
+        }
+        Ok(dict)
+    }
+
+    fn visit(&mut self, item: &V, above: Option<Above<'_>>, depth: usize) -> Result<()> {
+        if depth > self.limits.max_depth.min(32) {
+            return Err(budget("field depth"));
+        }
+        let field = self.enter(item, above.map(|a| a.field))?;
+        let own = name(
+            field
+                .dict_get(b"T")
+                .ok_or_else(|| invalid("unnamed field"))?,
+        )?;
+        let key = match above {
+            Some(a) => format!("{}.{own}", a.name),
+            None => own,
+        };
+        if key.len() > 4 * MAX_NAME || !self.names.insert(key.clone()) {
+            return Err(invalid("duplicate field name"));
+        }
+        let kind = match field.dict_get(b"FT") {
+            Some(V::Name(kind)) => kind.as_slice(),
+            None => above.map_or(&b""[..], |a| a.kind),
+            _ => return Err(invalid("invalid field type")),
+        };
+        let flags = match field.dict_get(b"Ff") {
+            Some(V::Int(flags)) => *flags,
+            None => above.map_or(0, |a| a.flags),
+            _ => return Err(invalid("invalid field flags")),
+        };
+        let kids = match field.dict_get(b"Kids") {
+            None => Vec::new(),
+            Some(kids) => resolve_array(self.doc, self.info, kids, self.limits)?,
+        };
+        let mut nested = 0;
+        for kid in &kids {
+            let dict = resolve_dict(self.doc, self.info, kid, self.limits)?;
+            nested += usize::from(dict.dict_get(b"T").is_some());
+        }
+        if nested > 0 {
+            if nested != kids.len() || named(&field, b"Subtype", b"Widget") {
+                return Err(invalid("field mixes widgets and other fields"));
+            }
+            let here = Above {
+                field: item,
+                name: &key,
+                kind,
+                flags,
+            };
+            for kid in &kids {
+                self.visit(kid, Some(here), depth + 1)?;
+            }
+            return Ok(());
+        }
+
+        let mut widgets = Vec::new();
+        for kid in &kids {
+            let widget = self.enter(kid, Some(item))?;
+            if !named(&widget, b"Subtype", b"Widget") || widget.dict_get(b"Kids").is_some() {
+                return Err(invalid("unsupported field hierarchy"));
+            }
+            widgets.push((kid.clone(), widget));
+        }
+        if named(&field, b"Subtype", b"Widget") {
+            if !widgets.is_empty() {
+                return Err(invalid("unsupported field hierarchy"));
+            }
+            widgets.push((item.clone(), field.clone()));
+        }
+        match kind {
+            b"Tx" | b"Btn" | b"Ch" => return Ok(()),
+            b"Sig" => {}
+            _ => return Err(invalid("unsupported field type")),
+        }
+
+        let signed = field.dict_get(b"V").is_some();
+        let single = widgets.len() == 1;
+        let (widget, widget_dict) = widgets.pop().unwrap_or((V::Null, V::Null));
+        let page = widget
+            .as_ref_num()
+            .and_then(|id| self.pages.get(&id))
+            .filter(|page| widget_dict.dict_get(b"P").is_none_or(|p| p == *page))
+            .cloned();
+        // Invisible, hidden and no-view widgets cannot show what is signed in them.
+        let shown = matches!(widget_dict.dict_get(b"F"), Some(V::Int(f))
+            if f & (0x01 | 0x02 | 0x04 | 0x20) == 0x04);
+        if !single || !shown || page.is_none() {
+            self.hidden.insert(key.clone());
+            self.blocked.insert(key.clone());
+        }
+        let slot = Slot {
+            field: item.clone(),
+            field_dict: field.clone(),
+            widget,
+            widget_dict,
+            page,
+        };
+        if signed {
+            self.signed.push(key.clone());
+        } else {
+            if slot.ids().any(|id| self.compressed.contains(&id)) {
+                // Historical approvals compare the exact prior indirect dictionary.
+                return Err(invalid("compressed reserved signature widget"));
+            }
+            if flags & 1 != 0
+                || [b"Lock".as_slice(), b"SV"]
+                    .iter()
+                    .any(|k| field.dict_get(k).is_some())
+            {
+                self.blocked.insert(key.clone());
+            }
+        }
+        self.slots.insert(key, slot);
+        Ok(())
+    }
+}
+
+/// Whether the permissions are of a kind that this app never writes, and that only the replay of
+/// all revisions knows.
+fn wider(transform: &V) -> bool {
+    let Some(params) = transform.dict_get(b"TransformParams") else {
+        return false;
+    };
+    (named(transform, b"TransformMethod", b"DocMDP") && params.dict_get(b"P") != Some(&V::Int(2)))
+        || (named(transform, b"TransformMethod", b"FieldMDP")
+            && !named(params, b"Action", b"Include"))
+}
+
+/// Whether every signature has the permissions that this app writes, with nothing between one
+/// and the next. Then the strictest rules apply.
+fn own_history(
+    doc: &Document,
+    info: &BaseXrefInfo,
+    verified: &History,
+    catalog: &V,
+    slots: &BTreeMap<String, Slot>,
+    signed: &[String],
+    limits: Limits,
+) -> Result<bool> {
+    // A timestamp without a field is not among the signed ones.
+    if catalog.dict_get(b"DSS").is_some() || signed.len() != verified.signatures.len() {
+        return Ok(false);
+    }
+    let mut oldest = 0;
+    for key in signed {
+        let value = slots[key].field_dict.dict_get(b"V");
+        let Some(id) = value.and_then(V::as_ref_num) else {
+            return Err(invalid("indirect signature required"));
+        };
+        let sig = resolve_dict(doc, info, value.unwrap_or(&V::Null), limits)?;
+        let Some(reference) = sig.dict_get(b"Reference") else {
+            return Ok(false);
+        };
+        if named(&sig, b"Type", b"DocTimeStamp")
+            || matches!(reference, V::Array(all) if all.iter().any(wider))
+        {
+            return Ok(false);
+        }
+        let place = info
+            .revisions
+            .iter()
+            .position(|rev| rev.changes.iter().any(|(n, _)| *n == id));
+        oldest = oldest.max(place.unwrap_or(usize::MAX));
+    }
+    Ok(oldest.saturating_add(1) == signed.len())
+}
+
+/// A history in which each revision after the first signature is one more approval.
+struct Revisions<'a> {
+    doc: &'a Document,
+    info: &'a BaseXrefInfo,
+    verified: &'a History,
+    catalog: &'a V,
+    root: &'a V,
+    slots: &'a BTreeMap<String, Slot>,
+    names: &'a BTreeSet<String>,
+    limits: Limits,
+}
+
+impl Revisions<'_> {
+    /// The fields that the signatures lock.
+    fn check(&self, signed: &[String]) -> Result<BTreeSet<String>> {
+        let (info, verified) = (self.info, self.verified);
+        let bytes = self.doc.raw_pdf().data().as_ref();
+        let cert = match self.catalog.dict_get(b"Perms") {
+            None => None,
+            Some(V::Dict(d)) if d.len() == 1 && d[0].0 == b"DocMDP" => Some(&d[0].1),
+            _ => return Err(invalid("unsupported catalog permissions")),
+        };
+        let mut history = Vec::new();
+        for key in signed {
+            let field = &self.slots[key].field_dict;
+            let value = field
+                .dict_get(b"V")
+                .ok_or_else(|| invalid("missing signature"))?;
+            let sig = resolve_dict(self.doc, info, value, self.limits)?;
+            history.push((key, prior(bytes, field, &sig, self.root, cert)?));
+        }
+        history.sort_by_key(|(_, p)| p.end);
+        if cert.is_some() != history.first().is_some_and(|(_, p)| p.certifies) {
+            return Err(invalid("unaccounted signatures or certification"));
+        }
+        let mut locked = BTreeSet::new();
+        let mut last = 0;
+        for (i, (key, p)) in history.iter().enumerate() {
+            let slot = &self.slots[*key];
+            let idx = history.len() - 1 - i;
+            let rev = &info.revisions[idx];
+            let here = |id| {
+                rev.changes
+                    .iter()
+                    .find(|(n, _)| *n == id)
+                    .and_then(|(_, row)| row.offset())
+            };
+            if p.end <= last
+                || (idx == 0 && p.end != bytes.len())
+                || !verified.ends[&rev.offset].contains(&p.end)
+                || !here(p.sig).is_some_and(|off| {
+                    off >= last
+                        && off < p.gap.start
+                        && verified.signatures.get(&off) == Some(&p.gap)
+                })
+                || p.gap.end > rev.offset
+                || (i > 0 && p.certifies)
+                || locked.contains(*key)
+            {
+                return Err(invalid("incompatible signature history"));
+            }
+            if i > 0 {
+                for id in slot.ids() {
+                    check_reserved_field(self.doc, info, idx + 1, id, slot.dict(id))?;
+                    if verified
+                        .first_allocation
+                        .get(&id)
+                        .is_none_or(|&first| first <= idx)
+                        || here(id).is_none()
+                    {
+                        return Err(invalid("forbidden changes after signing"));
+                    }
+                }
+                let previous = &info.revisions[idx + 1];
+                // No catalog/page rewrites, object reuse, free entries, or changes
+                // to earlier signatures, fonts, stamps or appearance streams.
+                if rev.root != previous.root
+                    || rev.info != previous.info
+                    || rev.changes.iter().any(|&(id, row)| {
+                        let fresh = verified.first_allocation.get(&id) == Some(&idx)
+                            && id >= previous.size
+                            && row.generation() == 0;
+                        (!fresh && !slot.ids().any(|own| own == id))
+                            || row.offset().is_none_or(|v| v < last)
+                    })
+                {
+                    return Err(invalid("forbidden changes after signing"));
+                }
+            }
+            locked.insert((*key).clone());
+            for name in &p.locks {
+                // The name of a group locks all that is in it.
+                let inside = format!("{name}.");
+                let covered: Vec<_> = self
+                    .names
+                    .iter()
+                    .filter(|n| *n == name || n.starts_with(&inside))
+                    .cloned()
+                    .collect();
+                if covered.is_empty() {
+                    return Err(invalid("unknown locked field"));
+                }
+                locked.extend(covered);
+            }
+            last = p.end;
+        }
+        Ok(locked)
+    }
+}
+
 impl Forms {
     pub(super) fn inspect(
         doc: &Document,
@@ -502,8 +887,8 @@ impl Forms {
         }
         check_outlines(doc, info, &catalog, limits)?;
         let pages = widget_pages(doc, info, limits)?;
-        let form = match catalog.dict_get(b"AcroForm") {
-            None => V::Dict(vec![(b"Fields".to_vec(), V::Array(Vec::new()))]),
+        let mut form = match catalog.dict_get(b"AcroForm") {
+            None => V::Dict(Vec::new()),
             Some(val) => resolve_dict(doc, info, val, limits)?,
         };
         if TRIGGERS.iter().any(|key| form.dict_get(key).is_some())
@@ -512,143 +897,75 @@ impl Forms {
         {
             return Err(invalid("unsupported dynamic form"));
         }
-        let cert = match catalog.dict_get(b"Perms") {
-            None => None,
-            Some(V::Dict(d)) if d.len() == 1 && d[0].0 == b"DocMDP" => Some(&d[0].1),
-            _ => return Err(invalid("unsupported catalog permissions")),
+        let entries = match form.dict_get(b"Fields") {
+            None => Vec::new(),
+            Some(list) => resolve_array(doc, info, list, limits)?,
         };
-        let mut fields = BTreeMap::new();
-        let mut history = Vec::new();
-        let entries = array(form.dict_get(b"Fields"))?;
-        if entries.len() > limits.max_objects.min(4096) {
-            return Err(budget("field count exceeds budget"));
+        form.dict_set(b"Fields", V::Array(entries.clone()));
+        let mut walk = Walk {
+            doc,
+            info,
+            limits,
+            pages: &pages,
+            compressed: &verified.compressed,
+            seen: BTreeSet::new(),
+            names: BTreeSet::new(),
+            slots: BTreeMap::new(),
+            blocked: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            signed: Vec::new(),
+        };
+        for item in &entries {
+            walk.visit(item, None, 0)?;
         }
-        let mut seen = BTreeSet::new();
-        for item in entries {
-            let &V::Ref(id, _) = item else {
-                return Err(invalid("indirect field required"));
-            };
-            if !seen.insert(id) {
-                return Err(invalid("duplicate field reference"));
-            }
-            let field = resolve_dict(doc, info, item, limits)?;
-            if !named(&field, b"FT", b"Sig")
-                || !named(&field, b"Subtype", b"Widget")
-                || [b"Parent".as_slice(), b"Kids", b"AA", b"A", b"SV"]
-                    .iter()
-                    .any(|k| field.dict_get(k).is_some())
-            {
-                return Err(invalid("unsupported field hierarchy or actions"));
-            }
-            let Some(V::Int(flags)) = field.dict_get(b"F") else {
-                return Err(invalid("missing widget flags"));
-            };
-            if flags & (0x01 | 0x02 | 0x04 | 0x20) != 0x04
-                || pages
-                    .get(&id)
-                    .is_none_or(|page| field.dict_get(b"P") != Some(page))
-            {
-                return Err(invalid(
-                    "widget must be visible and printable on exactly one page",
-                ));
-            }
-            let key = name(
-                field
-                    .dict_get(b"T")
-                    .ok_or_else(|| invalid("unnamed field"))?,
-            )?;
-            if let Some(value) = field.dict_get(b"V") {
-                if history.len() >= info.revisions.len() {
-                    return Err(invalid("multiple signatures in one revision"));
-                }
-                let sig = resolve_dict(doc, info, value, limits)?;
-                history.push((
-                    key.clone(),
-                    prior(pdf.data().as_ref(), id, &field, &sig, &root, cert)?,
-                ));
-            } else if verified.compressed.contains(&id) {
-                // Historical approvals compare the exact prior indirect dictionary.
-                return Err(invalid("compressed reserved signature widget"));
-            } else if field.dict_get(b"Lock").is_some()
-                || field.dict_get(b"AP").is_some()
-                || field.dict_get(b"Ff").is_some_and(|f| f != &V::Int(0))
-            {
-                return Err(invalid("reserved widget is not blank and writable"));
-            }
-            if fields.insert(key, (item.clone(), field)).is_some() {
-                return Err(invalid("duplicate field name"));
-            }
-        }
-        history.sort_by_key(|(_, p)| p.end);
-        if history.len() != verified.signatures.len()
-            || history.len() != doc.security_report().signatures.len()
-            || cert.is_some() != history.first().is_some_and(|(_, p)| p.certifies)
-        {
+        let Walk {
+            names,
+            slots,
+            blocked,
+            hidden,
+            signed,
+            ..
+        } = walk;
+        let total = verified.signatures.len();
+        if signed.len() > total || total != doc.security_report().signatures.len() {
             return Err(invalid("unaccounted signatures or certification"));
         }
-        let signed = !history.is_empty();
-        let mut locked = BTreeSet::new();
-        let mut last = 0;
-        for (i, (key, p)) in history.iter().enumerate() {
-            let idx = history.len() - 1 - i;
-            let rev = &info.revisions[idx];
-            let here = |id| {
-                rev.changes
-                    .iter()
-                    .find(|(n, _)| *n == id)
-                    .and_then(|(_, row)| row.offset())
+        let mut locked = blocked;
+        if total > 0 {
+            let settled = if own_history(doc, info, verified, &catalog, &slots, &signed, limits)? {
+                if signed.iter().any(|key| hidden.contains(key)) {
+                    return Err(invalid(
+                        "widget must be visible and printable on exactly one page",
+                    ));
+                }
+                let history = Revisions {
+                    doc,
+                    info,
+                    verified,
+                    catalog: &catalog,
+                    root: &root,
+                    slots: &slots,
+                    names: &names,
+                    limits,
+                };
+                history.check(&signed)?
+            } else {
+                // Another app signed, or validation material came in between. The replay of all
+                // revisions decides, and it knows only what it can prove to be harmless.
+                super::report::settled(pdf.data().as_ref(), info, signed.len(), limits)?
+                    .into_iter()
+                    .collect()
             };
-            if p.end <= last
-                || (idx == 0 && p.end != pdf.data().as_ref().len())
-                || !verified.ends[&rev.offset].contains(&p.end)
-                || !here(p.sig).is_some_and(|off| {
-                    off >= last
-                        && off < p.gap.start
-                        && verified.signatures.get(&off) == Some(&p.gap)
-                })
-                || p.gap.end > rev.offset
-                || (i > 0 && p.certifies)
-                || locked.contains(key)
-            {
-                return Err(invalid("incompatible signature history"));
-            }
-            if i > 0 {
-                check_reserved_field(doc, info, idx + 1, p.field, &fields[key].1)?;
-                let previous = &info.revisions[idx + 1];
-                // No catalog/page rewrites, object reuse, free entries, or changes
-                // to earlier signatures, fonts, stamps or appearance streams.
-                if rev.root != previous.root
-                    || rev.info != previous.info
-                    || verified
-                        .first_allocation
-                        .get(&p.field)
-                        .is_none_or(|&first| first <= idx)
-                    || here(p.field).is_none()
-                    || rev.changes.iter().any(|&(id, row)| {
-                        let fresh = verified.first_allocation.get(&id) == Some(&idx)
-                            && id >= previous.size
-                            && row.generation() == 0;
-                        (!fresh && id != p.field) || row.offset().is_none_or(|v| v < last)
-                    })
-                {
-                    return Err(invalid("forbidden changes after signing"));
-                }
-            }
-            locked.insert(key.clone());
-            for name in &p.locks {
-                if !fields.contains_key(name) {
-                    return Err(invalid("unknown locked field"));
-                }
-                locked.insert(name.clone());
-            }
-            last = p.end;
+            locked.extend(settled);
+            locked.extend(signed.iter().cloned());
         }
         Ok(Self {
             catalog,
             form,
-            fields,
+            slots,
+            names,
             locked,
-            signed,
+            signed: total > 0,
         })
     }
 
@@ -658,11 +975,12 @@ impl Forms {
         builder: &mut PdfBuilder,
         plan: &FieldPlan,
         sig_id: u32,
-    ) -> Result<(u32, Placement, V)> {
+        exact: bool,
+    ) -> Result<Applied> {
         if self.signed
             && (plan.certify
                 || !plan.reserve.is_empty()
-                || !self.fields.contains_key(&plan.slot.name))
+                || !self.slots.contains_key(&plan.slot.name))
         {
             return Err(invalid("only preallocated approvals are permitted"));
         }
@@ -671,7 +989,7 @@ impl Forms {
         }
         let root = base.root()?;
         let mut refs = array(self.form.dict_get(b"Fields"))?.to_vec();
-        let mut names: BTreeSet<_> = self.fields.keys().cloned().collect();
+        let mut names = self.names.clone();
         if names.len() + plan.reserve.len() + usize::from(!names.contains(&plan.slot.name)) > 4096 {
             return Err(budget("too many signature fields"));
         }
@@ -694,23 +1012,37 @@ impl Forms {
             append_annotation(base, builder, slot.page, page, id)?;
             Ok(id)
         };
-        let place = placement(base, &plan.slot)?;
         for slot in &plan.reserve {
             allocate(slot, &placement(base, slot)?)?;
         }
-        let id = if let Some((V::Ref(id, _), widget)) = self.fields.get(&plan.slot.name) {
+        let (field, widget, place) = if let Some(slot) = self.slots.get(&plan.slot.name) {
             let page = base.page_ref(plan.slot.page)?;
-            if widget.dict_get(b"P") != Some(&page)
-                || !matches_rect(widget.dict_get(b"Rect"), &place.rect)
+            let place = if exact {
+                existing(base, plan.slot.page, slot.widget_dict.dict_get(b"Rect"))?
+            } else {
+                placement(base, &plan.slot)?
+            };
+            if slot.page.as_ref() != Some(&page)
+                || !matches_rect(slot.widget_dict.dict_get(b"Rect"), &place.rect)
             {
                 return Err(invalid(
                     "reserved widget does not match the approved page and rectangle",
                 ));
             }
-            builder.set_object(*id, widget.clone());
-            *id
+            let id = |v: &V| {
+                v.as_ref_num()
+                    .ok_or_else(|| invalid("indirect field required"))
+            };
+            let (field, widget) = (id(&slot.field)?, id(&slot.widget)?);
+            builder.set_object(widget, slot.widget_dict.clone());
+            builder.set_object(field, slot.field_dict.clone());
+            (field, widget, place)
+        } else if exact {
+            return Err(invalid("the signature field is no longer there"));
         } else {
-            allocate(&plan.slot, &place)?
+            let place = placement(base, &plan.slot)?;
+            let id = allocate(&plan.slot, &place)?;
+            (id, id, place)
         };
 
         if !self.signed {
@@ -735,9 +1067,9 @@ impl Forms {
             }
         }
         let list = V::Array(included.iter().map(|s| V::text_str(s)).collect());
-        let widget = builder.get_object_mut(id).unwrap();
-        widget.dict_set(b"V", V::obj_ref(sig_id));
-        widget.dict_set(
+        let dict = builder.get_object_mut(field).unwrap();
+        dict.dict_set(b"V", V::obj_ref(sig_id));
+        dict.dict_set(
             b"Lock",
             V::Dict(vec![
                 (b"Type".to_vec(), V::name(b"SigFieldLock")),
@@ -751,18 +1083,31 @@ impl Forms {
             doc.dict_set(b"TransformParams", params(vec![(b"P".to_vec(), V::Int(2))]));
             transforms.push(doc);
         }
-        let mut field = transform(b"FieldMDP");
-        field.dict_set(b"Data", root);
-        field.dict_set(
+        let mut lock = transform(b"FieldMDP");
+        lock.dict_set(b"Data", root);
+        lock.dict_set(
             b"TransformParams",
             params(vec![
                 (b"Action".to_vec(), V::name(b"Include")),
                 (b"Fields".to_vec(), list),
             ]),
         );
-        transforms.push(field);
-        Ok((id, place, V::Array(transforms)))
+        transforms.push(lock);
+        Ok(Applied {
+            field,
+            widget,
+            place,
+            transforms: V::Array(transforms),
+        })
     }
+}
+
+/// The objects of the slot that takes the signature.
+pub(super) struct Applied {
+    pub field: u32,
+    pub widget: u32,
+    pub place: Placement,
+    pub transforms: V,
 }
 
 fn transform(method: &[u8]) -> V {

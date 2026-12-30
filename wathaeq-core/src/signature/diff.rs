@@ -7,11 +7,11 @@ use super::{
     history::{Entry, History, Index},
     invalid,
     locks::{array, name, named, same_widget_value},
-    report::Candidate,
+    report::{Candidate, SignatureClaims},
     ChangeClassification as Change, DssEvidence, SignatureKind as Kind,
 };
 use crate::{
-    security::{BaseXrefInfo, XrefRevision, XrefRow},
+    security::{decode_pdf_string_bounded, BaseXrefInfo, XrefRevision, XrefRow},
     Limits, PdfVal as V, Result,
 };
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,10 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Analysis {
     pub candidates: Vec<Candidate>,
     pub dss_history: Vec<(usize, DssEvidence)>,
+    /// Fields that a signature has settled.
+    pub locked: HashSet<String>,
+    /// No further approval is permitted, or nothing is known about what is.
+    pub sealed: bool,
 }
 
 struct Field {
@@ -249,6 +253,8 @@ impl<'a> Snapshot<'a> {
 struct Policy {
     frozen: bool,
     archival_only: bool,
+    /// A certification with /P 3, which leaves comments open besides the forms.
+    comments: bool,
     locked: HashSet<String>,
 }
 
@@ -289,7 +295,8 @@ impl Policy {
                     doc_mdp = true;
                     match params.dict_get(b"P") {
                         Some(V::Int(1)) => self.archival_only = true,
-                        Some(V::Int(2 | 3)) => {}
+                        Some(V::Int(2)) => {}
+                        Some(V::Int(3)) => self.comments = true,
                         _ => return Err(invalid("unknown DocMDP permission")),
                     }
                 } else if named(transform, b"TransformMethod", b"FieldMDP") && field_mdp.is_none() {
@@ -473,6 +480,11 @@ fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
                 || (page && k == b"Annots")
             {
                 collect_container_edge(v, &snap.fields, &mut arrays, &mut refs);
+            } else if snap.fields.contains_key(&id)
+                && k == b"Parent"
+                && v.as_ref_num().is_some_and(|n| snap.fields.contains_key(&n))
+            {
+                // A widget that is apart from its field points back to it.
             } else {
                 references(v, &mut refs);
             }
@@ -522,6 +534,15 @@ fn fresh_graph(
             continue;
         }
         let v = &new.entry(id)?.value;
+        // Text may use a font that was there, as long as nobody touches it.
+        if named(v, b"Type", b"Font")
+            && old
+                .objects
+                .get(&id)
+                .is_some_and(|prior| std::ptr::eq(*prior, new.objects[&id]))
+        {
+            continue;
+        }
         if id < old.rev.size
             || !passive(v)
             || named(v, b"Type", b"Page")
@@ -534,6 +555,93 @@ fn fresh_graph(
         references(v, &mut pending);
     }
     Ok(())
+}
+
+/// One picture, which is a form of its own.
+fn picture(new: &Snapshot<'_>, value: &V) -> Result<()> {
+    let id = value
+        .as_ref_num()
+        .ok_or_else(|| invalid("indirect appearance required"))?;
+    let xobject = new.entry(id)?;
+    if xobject.stream.is_none() || !named(&xobject.value, b"Subtype", b"Form") {
+        return Err(invalid("unsupported appearance"));
+    }
+    Ok(())
+}
+
+/// Accepts a new appearance on a widget that is signed or filled in. What the author drew may
+/// give way to it, but neither may it vanish nor its objects change. With `states`, there can
+/// be a picture for each state of a button.
+fn fresh_appearance(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    before: &V,
+    after: &V,
+    states: bool,
+    allowed: &mut HashSet<u32>,
+) -> Result<()> {
+    let Some(ap) = after.dict_get(b"AP") else {
+        return if before.dict_get(b"AP").is_none() {
+            Ok(())
+        } else {
+            Err(invalid("appearance removed"))
+        };
+    };
+    if before
+        .dict_get(b"AP")
+        .is_some_and(|prior| same_widget_value(prior, ap))
+    {
+        return Ok(());
+    }
+    let normal = ap
+        .dict_get(b"N")
+        .ok_or_else(|| invalid("missing normal appearance"))?;
+    if states {
+        for (key, value) in ap.dict_entries().unwrap_or_default() {
+            if !matches!(key.as_slice(), b"N" | b"D" | b"R") {
+                return Err(invalid("unsupported appearance"));
+            }
+            match value.dict_entries() {
+                Some(looks) => {
+                    for (_, look) in looks {
+                        picture(new, look)?;
+                    }
+                }
+                None => picture(new, value)?,
+            }
+        }
+    } else {
+        if ap.dict_entries().is_none_or(|d| d.len() != 1) {
+            return Err(invalid("unsupported appearance"));
+        }
+        picture(new, normal)?;
+    }
+    fresh_graph(old, new, ap, allowed)
+}
+
+/// Whether this is the widget of the field that `sig` signs, apart from the field itself.
+fn separate_widget(old: &Snapshot<'_>, new: &Snapshot<'_>, id: u32, sig: u32) -> Result<bool> {
+    let widget = &old.entry(id)?.value;
+    let Some(parent) = widget.dict_get(b"Parent").and_then(V::as_ref_num) else {
+        return Ok(false);
+    };
+    let field = &old.entry(parent)?.value;
+    let Some(kids) = field.dict_get(b"Kids") else {
+        return Ok(false);
+    };
+    let kids = array(Some(old.resolve(kids)?))?;
+    let signed = &new.entry(parent)?.value;
+    Ok(kids.len() == 1
+        && kids[0].as_ref_num() == Some(id)
+        && named(widget, b"Subtype", b"Widget")
+        && widget.dict_get(b"T").is_none()
+        && widget.dict_get(b"V").is_none()
+        && field.dict_get(b"V").is_none()
+        && signed.dict_get(b"V").and_then(V::as_ref_num) == Some(sig)
+        && old
+            .fields
+            .get(&parent)
+            .is_some_and(|f| f.name == old.fields[&id].name))
 }
 
 fn field_edit(
@@ -549,16 +657,28 @@ fn field_edit(
     if new.entry(id)?.stream.is_some() || !passive(after) || field.flags & 1 != 0 {
         return Err(invalid("active or read-only field"));
     }
-    let value = after
-        .dict_get(b"V")
-        .ok_or_else(|| invalid("missing form value"))?;
-    if field.kind == b"Sig" {
+    if let Some((sig, Kind::Approval)) = signature.filter(|_| field.kind == b"Sig") {
+        if separate_widget(old, new, id, sig)? {
+            if !same_except(before, after, &[b"AP"]) {
+                return Err(invalid("signature widget changed"));
+            }
+            fresh_appearance(old, new, before, after, false, allowed)?;
+            return Ok(false);
+        }
+    }
+    if field.kind != b"Sig" {
+        filled(old, new, id, allowed)?;
+        Ok(false)
+    } else {
+        let value = after
+            .dict_get(b"V")
+            .ok_or_else(|| invalid("missing form value"))?;
         let (sig, kind) = signature.ok_or_else(|| invalid("missing new signature"))?;
         if value.as_ref_num() != Some(sig)
             || before.dict_get(b"V").is_some()
-            || before.dict_get(b"AP").is_some()
             || before.dict_get(b"SV").is_some()
-            || (kind == Kind::DocTimeStamp && after.dict_get(b"AP").is_some())
+            || (kind == Kind::DocTimeStamp
+                && (before.dict_get(b"AP").is_some() || after.dict_get(b"AP").is_some()))
             || !same_except(before, after, &[b"V", b"AP", b"Lock"])
             || before
                 .dict_get(b"Lock")
@@ -566,34 +686,302 @@ fn field_edit(
         {
             return Err(invalid("signature slot changed"));
         }
-        if let Some(ap) = after.dict_get(b"AP") {
-            let normal = ap
-                .dict_get(b"N")
-                .ok_or_else(|| invalid("missing normal appearance"))?;
-            let xobject = new.entry(
-                normal
-                    .as_ref_num()
-                    .ok_or_else(|| invalid("indirect appearance required"))?,
-            )?;
-            if ap.dict_entries().is_none_or(|d| d.len() != 1)
-                || xobject.stream.is_none()
-                || !named(&xobject.value, b"Subtype", b"Form")
-            {
-                return Err(invalid("unsupported appearance"));
-            }
-            fresh_graph(old, new, ap, allowed)?;
-        }
+        fresh_appearance(old, new, before, after, false, allowed)?;
         allowed.insert(sig);
         Ok(kind == Kind::DocTimeStamp)
-    } else if matches!(field.kind.as_slice(), b"Tx" | b"Ch")
-        && matches!(value, V::Str(_))
-        && before.dict_get(b"V") != Some(value)
-        && same_except(before, after, &[b"V"])
-    {
-        Ok(false)
-    } else {
-        Err(invalid("unsupported field modification"))
     }
+}
+
+/// Accepts a new value in a field, with the picture that shows it. A widget can be apart from
+/// the field that has the value.
+fn filled(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    id: u32,
+    allowed: &mut HashSet<u32>,
+) -> Result<()> {
+    const PUSH_BUTTON: i64 = 1 << 16;
+    let before = &old.entry(id)?.value;
+    let after = &new.entry(id)?.value;
+    let field = &old.fields[&id];
+    let value = after.dict_get(b"V");
+    let changed = value != before.dict_get(b"V");
+    let (fits, states, keys): (bool, bool, &[&[u8]]) = match field.kind.as_slice() {
+        kind @ (b"Tx" | b"Ch") => {
+            let fits = match value {
+                Some(V::Str(_)) => changed,
+                Some(V::Array(items)) => {
+                    changed && kind == b"Ch" && items.iter().all(|v| matches!(v, V::Str(_)))
+                }
+                // Only the picture is new, so the value has to be new in the field above.
+                None => !changed && value_changed_above(old, new, id)?,
+                _ => false,
+            };
+            (fits, false, &[b"V", b"AP"])
+        }
+        b"Btn" => {
+            let state = after.dict_get(b"AS");
+            let switched = state != before.dict_get(b"AS");
+            // A look that its field does not say is no value.
+            let fits = field.flags & PUSH_BUTTON == 0
+                && (!switched || matches!(state, Some(V::Name(_))))
+                && match value {
+                    Some(V::Name(_)) => changed,
+                    None => !changed && value_changed_above(old, new, id)?,
+                    _ => false,
+                };
+            (fits, true, &[b"V", b"AS", b"AP"])
+        }
+        _ => (false, false, &[]),
+    };
+    if !fits || !same_except(before, after, keys) {
+        return Err(invalid("unsupported field modification"));
+    }
+    fresh_appearance(old, new, before, after, states, allowed)
+}
+
+/// Whether this widget belongs to a field above it whose value changes now.
+fn value_changed_above(old: &Snapshot<'_>, new: &Snapshot<'_>, id: u32) -> Result<bool> {
+    let widget = &old.entry(id)?.value;
+    let above = widget.dict_get(b"Parent").and_then(V::as_ref_num);
+    let Some(above) = above.filter(|n| {
+        widget.dict_get(b"T").is_none()
+            && old
+                .fields
+                .get(n)
+                .is_some_and(|f| f.name == old.fields[&id].name)
+    }) else {
+        return Ok(false);
+    };
+    Ok(old.entry(above)?.value.dict_get(b"V") != new.entry(above)?.value.dict_get(b"V"))
+}
+
+/// The kinds of annotations that are comments. Links, fields, files and media are not.
+const COMMENTS: [&[u8]; 15] = [
+    b"Text",
+    b"FreeText",
+    b"Line",
+    b"Square",
+    b"Circle",
+    b"Polygon",
+    b"PolyLine",
+    b"Highlight",
+    b"Underline",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Stamp",
+    b"Caret",
+    b"Ink",
+    b"Popup",
+];
+
+/// The annotations of a page, and the object of their list if it has one of its own.
+fn annotations<'a>(snap: &Snapshot<'a>, page: &'a V) -> Result<(Option<u32>, &'a [V])> {
+    let Some(list) = page.dict_get(b"Annots") else {
+        return Ok((None, &[]));
+    };
+    Ok((list.as_ref_num(), array(Some(snap.resolve(list)?))?))
+}
+
+/// The comment behind an entry in the list of a page. Everything else is `None`.
+fn comment<'a>(snap: &Snapshot<'a>, item: &'a V) -> Result<Option<&'a V>> {
+    let value = match item.as_ref_num() {
+        Some(id) if snap.fields.contains_key(&id) || snap.entry(id)?.stream.is_some() => {
+            return Ok(None)
+        }
+        Some(id) => &snap.entry(id)?.value,
+        None => item,
+    };
+    let known = matches!(value.dict_get(b"Subtype"), Some(V::Name(kind))
+        if COMMENTS.contains(&kind.as_slice()));
+    Ok(known.then_some(value))
+}
+
+/// References from anywhere but the lists of pages, other comments and the structure tree.
+fn outside_references(v: &V, out: &mut Vec<u32>) {
+    match v {
+        V::Dict(entries) => {
+            let link = named(v, b"Type", b"OBJR");
+            for (key, item) in entries {
+                if !(link && key == b"Obj") {
+                    outside_references(item, out);
+                }
+            }
+        }
+        V::Array(items) => {
+            for item in items {
+                outside_references(item, out);
+            }
+        }
+        _ => references(v, out),
+    }
+}
+
+/// Accepts comments that were added, changed or taken off a page. Whatever else is on the page
+/// stays there in the same order, and nothing of the author's becomes a part of a comment.
+fn comment_edits(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    protected: &HashSet<u32>,
+    allowed: &mut HashSet<u32>,
+) -> Result<bool> {
+    let touched = |id: u32| -> Result<bool> { Ok(!std::ptr::eq(old.entry(id)?, new.entry(id)?)) };
+    let pages: Vec<u32> = old
+        .objects
+        .iter()
+        .filter(|(_, entry)| named(&entry.value, b"Type", b"Page"))
+        .map(|(&id, _)| id)
+        .collect();
+    let mut lists = HashSet::<u32>::new();
+    let mut known = HashSet::<u32>::new();
+    let mut edits = Vec::new();
+    for &page in &pages {
+        let (before, after) = (&old.entry(page)?.value, &new.entry(page)?.value);
+        let (list, was) = annotations(old, before)?;
+        lists.extend(list);
+        for item in was {
+            if comment(old, item)?.is_some() {
+                known.extend(item.as_ref_num());
+            }
+        }
+        let mut edited = touched(page)?;
+        if let Some(id) = list {
+            edited |= touched(id)?;
+        }
+        for id in was.iter().filter_map(V::as_ref_num) {
+            edited |= touched(id)?;
+        }
+        if edited {
+            edits.push((page, before, after, was));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(false);
+    }
+    // A comment that is used in another way as well is more than a comment.
+    let mut elsewhere = Vec::new();
+    for (id, entry) in &old.objects {
+        if known.contains(id) || lists.contains(id) {
+            continue;
+        }
+        match entry.value.dict_entries() {
+            Some(entries) if named(&entry.value, b"Type", b"Page") => {
+                for (_, item) in entries.iter().filter(|(key, _)| key != b"Annots") {
+                    outside_references(item, &mut elsewhere);
+                }
+            }
+            _ => outside_references(&entry.value, &mut elsewhere),
+        }
+    }
+    let elsewhere: HashSet<u32> = elsewhere.into_iter().collect();
+
+    let mut changed = false;
+    for (page, before, after, was) in edits {
+        if touched(page)? {
+            if new.entry(page)?.stream.is_some() || !same_except(before, after, &[b"Annots"]) {
+                return Err(invalid("page changed"));
+            }
+            allowed.insert(page);
+            changed = true;
+        }
+        let (list, now) = annotations(new, after)?;
+        if let Some(id) = list {
+            let same = before.dict_get(b"Annots") == after.dict_get(b"Annots");
+            if id < old.rev.size && !same {
+                return Err(invalid("reused annotation list"));
+            }
+            if id >= old.rev.size || touched(id)? {
+                if protected.contains(&id) {
+                    return Err(invalid("shared annotation list"));
+                }
+                allowed.insert(id);
+                changed = true;
+            }
+        }
+        // Fields, links and all that is not a comment.
+        let mut fixed = Vec::new();
+        for item in was {
+            if comment(old, item)?.is_none() {
+                fixed.push(item);
+            }
+        }
+        let mut kept = Vec::new();
+        let mut comments = HashSet::<u32>::new();
+        for item in now {
+            if comment(new, item)?.is_none() {
+                kept.push(item);
+            } else {
+                comments.extend(item.as_ref_num());
+            }
+        }
+        if fixed != kept {
+            return Err(invalid("annotation is not a comment"));
+        }
+        for item in now {
+            let Some(value) = comment(new, item)? else {
+                continue;
+            };
+            let prior = if let Some(id) = item.as_ref_num() {
+                if was.contains(item) {
+                    if !touched(id)? {
+                        continue;
+                    }
+                    if elsewhere.contains(&id) {
+                        return Err(invalid("shared comment"));
+                    }
+                    Some(&old.entry(id)?.value)
+                } else if id < old.rev.size {
+                    return Err(invalid("reused object as a comment"));
+                } else {
+                    None
+                }
+            } else if was.contains(item) {
+                continue;
+            } else {
+                None
+            };
+            fresh_comment(old, new, page, &comments, prior, value, allowed)?;
+            allowed.extend(item.as_ref_num());
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Accepts one comment. What it shows is new or was there before, and it can do nothing.
+fn fresh_comment(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    page: u32,
+    comments: &HashSet<u32>,
+    prior: Option<&V>,
+    value: &V,
+    allowed: &mut HashSet<u32>,
+) -> Result<()> {
+    if !passive(value)
+        || value.dict_get(b"ByteRange").is_some()
+        || prior.is_some_and(|p| p.dict_get(b"Subtype") != value.dict_get(b"Subtype"))
+    {
+        return Err(invalid("active comment"));
+    }
+    for (key, item) in value.dict_entries().unwrap_or_default() {
+        if prior
+            .and_then(|p| p.dict_get(key))
+            .is_some_and(|before| same_widget_value(before, item))
+        {
+            continue;
+        }
+        match key.as_slice() {
+            b"P" if item.as_ref_num() == Some(page) => {}
+            b"Popup" | b"Parent" | b"IRT"
+                if item.as_ref_num().is_some_and(|id| comments.contains(&id)) => {}
+            b"P" | b"Popup" | b"Parent" | b"IRT" => {
+                return Err(invalid("comment points elsewhere"));
+            }
+            _ => fresh_graph(old, new, item, allowed)?,
+        }
+    }
+    Ok(())
 }
 
 // A timestamp may append an invisible signature field. No page annotation,
@@ -766,6 +1154,9 @@ fn compare(
         form |= !stamp;
         allowed.insert(id);
     }
+    if policy.comments && !policy.frozen && !policy.archival_only {
+        form |= comment_edits(old, new, &protected, &mut allowed)?;
+    }
     if form && evidence {
         return Err(invalid(
             "form edits must be isolated from validation updates",
@@ -796,6 +1187,35 @@ fn compare(
     } else {
         Change::NoChanges
     })
+}
+
+/// What a signature dictionary says about itself.
+fn claims(snap: &Snapshot<'_>, sig: &V, limits: Limits) -> SignatureClaims {
+    let value = |key: &[u8]| {
+        // The snapshot outlives the dictionary only when the value is indirect.
+        match sig.dict_get(key)? {
+            V::Ref(id, _) => Some(snap.entry(*id).ok()?.value.clone()),
+            v => Some(v.clone()),
+        }
+    };
+    let text = |key: &[u8]| match value(key)? {
+        V::Str(raw) => {
+            let text = decode_pdf_string_bounded(&raw, limits.max_string_bytes.min(4096));
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            (!text.trim().is_empty()).then_some(text)
+        }
+        _ => None,
+    };
+    SignatureClaims {
+        sub_filter: match value(b"SubFilter") {
+            Some(V::Name(n)) if n.len() <= 128 => Some(String::from_utf8_lossy(&n).into_owned()),
+            _ => None,
+        },
+        name: text(b"Name"),
+        reason: text(b"Reason"),
+        location: text(b"Location"),
+        time: text(b"M"),
+    }
 }
 
 fn signature_in(
@@ -874,6 +1294,7 @@ pub(super) fn analyze(
                             || named(sig, b"SubFilter", b"adbe.pkcs7.detached"))
                 }
             };
+            let in_field = field.is_some();
             let mut changes = Change::NoChanges;
             if (kind == Kind::Certification && !candidates.is_empty())
                 || (kind == Kind::Approval && field.is_none())
@@ -898,7 +1319,9 @@ pub(super) fn analyze(
                     history.ends[&rev.offset].clone()
                 },
                 kind,
+                in_field,
                 field_name,
+                claims: claims(&current, sig, limits),
                 changes,
                 supported,
             });
@@ -909,5 +1332,7 @@ pub(super) fn analyze(
     Ok(Analysis {
         candidates,
         dss_history,
+        sealed: policy.frozen || policy.archival_only,
+        locked: policy.locked,
     })
 }

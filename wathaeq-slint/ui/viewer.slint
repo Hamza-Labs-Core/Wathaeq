@@ -26,6 +26,7 @@ import { PageToolBar, PageToolLayer, PageTools } from "page-tools.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud, ColumnReader } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { SignaturePanel, Signatures, SlotForm, SlotMark, SlotRow } from "signatures.slint";
 import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { LayersPane } from "layers.slint";
@@ -60,8 +61,9 @@ export struct HighlightBox {
 export struct SignatureEntry {
     signer: string,
     detail: string,
-    whole-doc: bool,
-    verified: bool,
+    // As in signatures.slint: 1 valid, 2 not confirmed, 3 not valid.
+    state: int,
+    status: string,
 }
 
 export struct OrganizerCard {
@@ -410,14 +412,6 @@ export component WathaeqViewer inherits Rectangle {
         : (root.rtl ? "محمي" : "Protected");
     private property <string> fit-width-text: root.rtl ? "ملاءمة العرض" : "Fit width";
 
-    pure function signature-state(verified: bool, whole-doc: bool) -> string {
-        return verified
-            ? (root.rtl ? "توقيع متحقق" : "Verified")
-            : (whole-doc
-                ? (root.rtl ? "توقيع غير متحقق · يغطي كامل المستند" : "Unverified · full file range")
-                : (root.rtl ? "توقيع غير متحقق · تغطية جزئية" : "Unverified · partial range"));
-    }
-
     out property <string> partial-text: root.rtl
         ? "تعذّر عرض جزء من إحدى الصفحات الظاهرة"
         : "Part of a page in view couldn't be shown";
@@ -541,7 +535,12 @@ export component WathaeqViewer inherits Rectangle {
     // The comments at the end side of the page. In a narrow window they take the sidebar's place.
     private property <bool> comments-open: !ReadAloud.reflow && Markup.available && Markup.open && !root.organize-mode && root.pages > 0;
     private property <length> comments-w: root.comments-open ? (root.compact ? 232px : 272px) : 0px;
-    private property <bool> show-sidebar: !ReadAloud.reflow && root.sidebar-open && !(root.compact && root.comments-open);
+    // What is known about the signatures lies in the same place, so only one of the two shows.
+    private property <bool> signs-open: !ReadAloud.reflow && Signatures.available && Signatures.open && !root.comments-open
+        && !root.organize-mode && root.pages > 0;
+    private property <length> signs-w: root.signs-open ? (root.compact ? 264px : 316px) : 0px;
+    changed comments-open => { if root.comments-open { Signatures.open = false; } }
+    private property <bool> show-sidebar: !ReadAloud.reflow && root.sidebar-open && !(root.compact && (root.comments-open || root.signs-open));
     private property <length> sidebar-w: root.show-sidebar ? (root.compact ? 184px : 224px) : 0px;
     private property <length> inspector-w: (root.organize-mode && root.inspector-open) ? (root.compact ? 236px : 288px) : 0px;
     private property <int> grid-cols: root.compact ? 2 : 4;
@@ -1028,7 +1027,11 @@ export component WathaeqViewer inherits Rectangle {
         }
         else if id == "layers" { root.organize-mode = false; root.sidebar-open = true; root.sidebar-tab = 4; }
         else if id == "attachments" { root.organize-mode = false; root.sidebar-open = true; root.sidebar-tab = 2; }
-        else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
+        else if id == "signatures" {
+            root.sidebar-open = true;
+            root.sidebar-tab = 3;
+            if Signatures.signers.length > 0 || Signatures.slots.length > 0 { root.show-signatures(); }
+        }
         else if id == "reader" { root.organize-mode = false; }
         else if id == "organize" { root.organize(); }
         else if id == "comments" { if Markup.available { root.toggle-comments(); } }
@@ -1447,6 +1450,26 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Open the panel about the signatures. It takes the place of the comments.
+    function show-signatures() {
+        if !Signatures.available || root.pages == 0 { return; }
+        if Markup.open { root.toggle-comments(); }
+        root.organize-mode = false;
+        root.security-popover-open = false;
+        Signatures.open = true;
+    }
+    function show-signature(index: int) {
+        if index >= 0 { Signatures.choose(index); }
+        root.show-signatures();
+    }
+
+    // Go to a signature box on its page. The box takes the keyboard when it is there.
+    function go-to-slot(row: SlotRow) {
+        if row.entry >= 0 { Signatures.choose(row.entry); }
+        root.travel(row.page, row.y, false);
+        Signatures.focused = row.index;
+    }
+
     function toggle-comments() {
         if Markup.open { Markup.commit(); }
         Markup.tool = 0;
@@ -1491,6 +1514,7 @@ export component WathaeqViewer inherits Rectangle {
             Signing.open = false;
             keys.focus();
         } else {
+            Signatures.slot = -1;
             Markup.tool = 0;
             Signing.start();
         }
@@ -1743,6 +1767,10 @@ export component WathaeqViewer inherits Rectangle {
                     root.security-popover-open = false;
                     return accept;
                 }
+                if Signatures.slot >= 0 {
+                    Signatures.slot = -1;
+                    return accept;
+                }
                 if Linking.open { Linking.close(); return accept; }
                 if Protecting.open {
                     Protecting.close();
@@ -1772,6 +1800,10 @@ export component WathaeqViewer inherits Rectangle {
                 if Markup.selected >= 0 {
                     Markup.select(-1);
                     keys.focus();
+                    return accept;
+                }
+                if root.signs-open {
+                    Signatures.open = false;
                     return accept;
                 }
             }
@@ -2756,8 +2788,8 @@ export component WathaeqViewer inherits Rectangle {
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
                 visible: !root.organize-mode && !ReadAloud.reflow;
-                x: root.rtl ? root.comments-w : root.sidebar-w;
-                width: max(0px, parent.width - root.sidebar-w - root.comments-w);
+                x: root.rtl ? root.comments-w + root.signs-w : root.sidebar-w;
+                width: max(0px, parent.width - root.sidebar-w - root.comments-w - root.signs-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
                 for row[i] in (root.single-page-mode ? min(1, root.pages) : PageLayout.rows(root.pages)): strip := Rectangle {
@@ -2982,6 +3014,24 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
 
+                        // Boxes for signatures, signed or not. Tools that work on the page itself
+                        // have it to themselves.
+                        if Signatures.available && Markup.tool == 0 && !Redacting.open && !Linking.open && !ContentEditor.open
+                            && !Writing.open && PageTools.mode == 0: Rectangle {
+                            for slot in Signatures.boxes(page-idx, Signatures.version): SlotMark {
+                                box: slot;
+                                enabled: !root.update-installing;
+                                x: slot.x * root.scale * 1px;
+                                y: slot.y * root.scale * 1px;
+                                width: slot.w * root.scale * 1px;
+                                height: slot.h * root.scale * 1px;
+                                origin-x: area.absolute-position.x;
+                                origin-y: area.absolute-position.y;
+                                reveal(top, tall) => { root.reveal(top, tall); }
+                                look(entry) => { root.show-signature(entry); }
+                            }
+                        }
+
                         if Writing.open && Writing.page == page-idx: TypeField {
                             rtl: root.rtl;
                             enabled: !root.update-installing;
@@ -3030,6 +3080,23 @@ export component WathaeqViewer inherits Rectangle {
                 add => { root.add-signature(); }
                 done => {
                     Signing.open = false;
+                    keys.focus();
+                }
+            }
+
+            if Signatures.slot >= 0 && !root.organize-mode && root.pages > 0: SlotForm {
+                // Beside its box, where there is room, and always inside the view.
+                private property <length> after: Signatures.at-x + Signatures.at-w + 12px;
+                private property <length> before: Signatures.at-x - self.width - 12px;
+                private property <length> right-end: parent.width - self.width - 8px;
+                x: max(8px, min(self.right-end, root.rtl
+                    ? (self.before >= 8px ? self.before : self.after)
+                    : (self.after <= self.right-end ? self.after : self.before)));
+                y: max(8px, min(Signatures.at-y, parent.height - self.height - 8px));
+                height: min(self.preferred-height, parent.height - 16px);
+                enabled: !root.update-installing;
+                done => {
+                    Signatures.slot = -1;
                     keys.focus();
                 }
             }
@@ -3337,16 +3404,10 @@ export component WathaeqViewer inherits Rectangle {
                         spacing: 4px;
                         padding: 6px;
                         Button {
-                            text: root.rtl ? "فحص دون اتصال" : "Check offline";
+                            text: root.rtl ? "تفاصيل التوقيعات" : "Signature details";
                             accessible-role: button;
                             accessible-label: self.text;
-                            clicked => { root.certificate-action(0, "", "", false); }
-                        }
-                        Button {
-                            text: root.rtl ? "فحص بشهادة موثوقة…" : "Check with CA bundle…";
-                            accessible-role: button;
-                            accessible-label: self.text;
-                            clicked => { root.certificate-action(1, "", "", false); }
+                            clicked => { root.show-signatures(); }
                         }
                         cert-reason := LineEdit {
                             placeholder-text: root.rtl ? "سبب التوقيع" : "Reason for signing";
@@ -3386,9 +3447,16 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     if root.sidebar-tab == 3 && root.certificate-report == "": ListView {
                         vertical-stretch: 1;
-                        for sig in root.signatures: Rectangle {
+                        for sig[n] in root.signatures: Rectangle {
                             height: 60px;
                             width: root.sidebar-w - 4px;
+                            accessible-role: button;
+                            accessible-label: sig.signer + ": " + sig.status;
+                            accessible-action-default => { root.show-signature(n); }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.show-signature(n); }
+                            }
                             VerticalLayout {
                                 padding: 8px;
                                 spacing: 2px;
@@ -3396,29 +3464,28 @@ export component WathaeqViewer inherits Rectangle {
                                     spacing: 4px;
                                     // Never a check for a signature that was not verified.
                                     StateIcon {
-                                        state: sig.verified ? StateKind.signed : StateKind.custom;
-                                        icon: sig.verified ? AppIcons.check : (sig.whole-doc ? StateIcons.shield-unverified : AppIcons.warning);
-                                        color: sig.verified
-                                            ? root.accent-green
-                                            : (sig.whole-doc ? root.accent-amber : root.accent-coral);
-                                        text: root.signature-state(sig.verified, sig.whole-doc);
+                                        state: StateKind.custom;
+                                        icon: Signatures.icon(sig.state);
+                                        color: Signatures.ink(sig.state);
+                                        text: sig.status;
+                                        clicked => { root.show-signature(n); }
                                     }
                                     Text {
                                         text: sig.signer;
                                         font-size: 12px;
                                         font-weight: 600;
-                                        color: sig.verified
-                                            ? root.accent-green
-                                            : (sig.whole-doc ? root.accent-amber : root.accent-coral);
+                                        color: Signatures.ink(sig.state);
                                         overflow: elide;
+                                        accessible-role: none;
                                     }
                                 }
                                 Text {
                                     horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                                    text: root.signature-state(sig.verified, sig.whole-doc);
+                                    text: sig.status;
                                     font-size: 10px;
                                     color: root.ink-secondary;
                                     overflow: elide;
+                                    accessible-role: none;
                                 }
                                 if sig.detail != "": Text {
                                     horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
@@ -3426,10 +3493,23 @@ export component WathaeqViewer inherits Rectangle {
                                     font-size: 10px;
                                     color: root.ink-muted;
                                     overflow: elide;
+                                    accessible-role: none;
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            if root.signs-open: SignaturePanel {
+                x: root.rtl ? 0px : parent.width - root.signs-w;
+                width: root.signs-w;
+                height: parent.height;
+                enabled: !root.update-installing;
+                go(row) => { root.go-to-slot(row); }
+                done => {
+                    Signatures.open = false;
+                    keys.focus();
                 }
             }
 
@@ -4940,6 +5020,14 @@ export component WathaeqViewer inherits Rectangle {
                         font-size: 11px;
                         color: root.ink-secondary;
                         wrap: word-wrap;
+                    }
+                    if Signatures.available && (Signatures.signers.length > 0 || Signatures.slots.length > 0): Across {
+                        alignment: start;
+                        IconLabelButton {
+                            icon: AppIcons.sign;
+                            label: root.rtl ? "تفاصيل التوقيعات" : "Signature details";
+                            clicked => { root.show-signatures(); }
+                        }
                     }
                     if Protecting.available && root.pages > 0: Across {
                         alignment: start;

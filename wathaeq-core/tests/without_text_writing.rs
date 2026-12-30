@@ -277,3 +277,54 @@ fn comments_are_exchanged_with_their_stamps_without_a_font() {
         }
     }
 }
+
+/// A slot can be signed without a picture of letters, and with letters that every reader has.
+#[test]
+fn without_text_writing_allows_ascii_slot_sign_and_refuses_arabic_text_cleanly() {
+    use wathaeq_core::{create, signature::*, FieldTool, PageSize, Rect};
+    let limits = Limits::standalone();
+    let mut edit = open(&create::blank(1, PageSize::Letter, limits).unwrap());
+    let place = Rect {
+        x: 40.,
+        y: 60.,
+        w: 150.,
+        h: 48.,
+    };
+    edit.design_field(0, "توقيع", FieldTool::Signature, place, true)
+        .unwrap();
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let slot = Document::open(saved.clone(), limits)
+        .unwrap()
+        .signature_slots()
+        .remove(0);
+    let sign = |text: &str| {
+        let base = VerifiedBase::new(saved.clone(), limits)?;
+        let appearance = Appearance {
+            text: text.into(),
+            ..Appearance::default()
+        };
+        let statement = SignatureStatement {
+            name: "سارة",
+            reason: "موافقة",
+            location: "",
+        };
+        let capacity = HexCapacity::KiB32;
+        prepare_slot(
+            &base,
+            &slot,
+            "20261217100000Z",
+            appearance,
+            statement,
+            capacity,
+        )
+    };
+    for text in ["", "Sara Haddad"] {
+        let signed = embed(sign(text).unwrap(), &[0x30, 3, 2, 1, 1]).unwrap();
+        let report = inspect_signatures(&signed.bytes, limits).unwrap();
+        let first = &report.signatures[0];
+        assert_eq!(first.field_name.as_deref(), Some("توقيع"));
+        // What is only stored needs no font.
+        assert_eq!(first.claims.reason.as_deref(), Some("موافقة"));
+    }
+    assert_eq!(sign("سارة").err(), Some(Error::NoTextWriting));
+}

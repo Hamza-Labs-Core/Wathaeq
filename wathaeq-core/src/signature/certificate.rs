@@ -1,212 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Offline, single-signer detached CMS with SHA-256. No network or system trust.
+//! Signing with a certificate in a file, and a short report on signatures in words.
+//! There is no network and no system trust.
+use super::cms::{
+    alg, der, oid, seq, SignedData, CONTENT, DATA, DIGEST, EC_SHA256, ESS_V2, RSA, SHA256, SIGNED,
+};
+use super::trust::{Cert, Purpose};
 use super::*;
-use crate::Limits;
-use chrono::{NaiveDateTime, Utc};
-use ring::{rand::SystemRandom, signature as sig};
-use rustls_pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer, UnixTime};
+use crate::{Limits, SignatureSlot};
+use chrono::Utc;
+use ring::{digest, rand::SystemRandom, signature as sig};
+use rustls_pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 use std::{io::Read, path::Path};
-use webpki::{EndEntityCert, KeyUsage};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
-const DATA: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 7, 1];
-const SIGNED: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 7, 2];
-const CONTENT: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 9, 3];
-const DIGEST: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 9, 4];
-const SHA: &[u8] = &[96, 134, 72, 1, 101, 3, 4, 2, 1];
-const RSA: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 1, 1];
-const RSA_SHA: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 1, 11];
-const EC: &[u8] = &[42, 134, 72, 206, 61, 4, 3, 2];
-
-fn der(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    if body.len() < 128 {
-        out.push(body.len() as u8)
-    } else {
-        let n = body.len().to_be_bytes();
-        let start = n.iter().position(|v| *v != 0).unwrap();
-        out.push(128 + (n.len() - start) as u8);
-        out.extend(&n[start..]);
-    }
-    out.extend(body);
-    out
-}
-fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
-    der(48, &parts.concat())
-}
-fn oid(v: &[u8]) -> Vec<u8> {
-    der(6, v)
-}
-fn alg(v: &[u8]) -> Vec<u8> {
-    seq(&[oid(v), der(5, &[])])
-}
-
-#[derive(Clone, Copy)]
-struct Reader<'a>(&'a [u8]);
-impl<'a> Reader<'a> {
-    fn take(&mut self, tag: u8) -> Option<Self> {
-        let (&t, r) = self.0.split_first()?;
-        if t != tag {
-            return None;
-        }
-        let (&l, mut r) = r.split_first()?;
-        let len = if l < 128 {
-            l as usize
-        } else {
-            let (n, tail) = r.split_at_checked((l - 128) as usize)?;
-            if n.len() > 4 || *n.first()? == 0 {
-                return None;
-            }
-            r = tail;
-            let v = n.iter().fold(0usize, |v, b| v * 256 + usize::from(*b));
-            if v < 128 {
-                return None;
-            }
-            v
-        };
-        let (v, rest) = r.split_at_checked(len)?;
-        self.0 = rest;
-        Some(Self(v))
-    }
-    fn full(&mut self, tag: u8) -> Option<&'a [u8]> {
-        let old = self.0;
-        self.take(tag)?;
-        Some(&old[..old.len() - self.0.len()])
-    }
-    fn done(self) -> Option<()> {
-        self.0.is_empty().then_some(())
-    }
-    fn only(mut self, tag: u8) -> Option<Self> {
-        let v = self.take(tag)?;
-        self.done()?;
-        Some(v)
-    }
-    fn algorithm(&mut self) -> Option<&'a [u8]> {
-        let mut a = self.take(48)?;
-        let id = a.take(6)?.0;
-        if !a.0.is_empty() && (id == EC || !a.take(5)?.0.is_empty()) {
-            return None;
-        }
-        a.done()?;
-        Some(id)
-    }
-}
-
-fn date(r: &mut Reader<'_>) -> Option<NaiveDateTime> {
-    let raw = if r.0.first() == Some(&23) {
-        let v = std::str::from_utf8(r.take(23)?.0).ok()?;
-        format!(
-            "{}{v}",
-            if v.get(..2)?.parse::<u8>().ok()? < 50 {
-                "20"
-            } else {
-                "19"
-            }
-        )
-    } else {
-        std::str::from_utf8(r.take(24)?.0).ok()?.to_owned()
-    };
-    NaiveDateTime::parse_from_str(&raw, "%Y%m%d%H%M%SZ").ok()
-}
-fn name(raw: &[u8]) -> Option<String> {
-    let mut dn = Reader(raw).only(48)?;
-    let mut parts = Vec::new();
-    while !dn.0.is_empty() {
-        let mut set = dn.take(49)?;
-        while !set.0.is_empty() {
-            let mut pair = set.take(48)?;
-            let label = match pair.take(6)?.0 {
-                [85, 4, 3] => "CN",
-                [85, 4, 10] => "O",
-                [85, 4, 6] => "C",
-                [85, 4, 11] => "OU",
-                _ => continue,
-            };
-            let tag = *pair.0.first()?;
-            let val = pair.take(tag)?.0;
-            let safe: String = String::from_utf8_lossy(val)
-                .chars()
-                .filter(|c| c.is_alphanumeric() || " .-@_".contains(*c))
-                .take(100)
-                .collect();
-            parts.push(format!("{label}={safe}"));
-            if parts.len() >= 10 {
-                return Some(parts.join(", "));
-            }
-        }
-    }
-    Some(if parts.is_empty() {
-        "—".into()
-    } else {
-        parts.join(", ")
-    })
-}
-
-struct Info<'a> {
-    issuer: &'a [u8],
-    subject: &'a [u8],
-    serial: &'a [u8],
-    start: NaiveDateTime,
-    end: NaiveDateTime,
-    usage: bool,
-    ca: bool,
-}
-impl<'a> Info<'a> {
-    fn parse(raw: &'a [u8]) -> Option<Self> {
-        let mut t = Reader(raw).only(48)?.take(48)?;
-        if t.0.first() == Some(&160) {
-            t.take(160)?;
-        }
-        let serial = t.take(2)?.0;
-        t.take(48)?;
-        let issuer = t.full(48)?;
-        let mut dates = t.take(48)?;
-        let start = date(&mut dates)?;
-        let end = date(&mut dates)?;
-        dates.done()?;
-        let subject = t.full(48)?;
-        t.take(48)?;
-        let mut usage = true;
-        let mut ca = false;
-        let mut can_issue = true;
-        while !t.0.is_empty() {
-            let mut ext = t.take(163)?.only(48)?;
-            while !ext.0.is_empty() {
-                let mut e = ext.take(48)?;
-                let id = e.take(6)?.0;
-                if e.0.first() == Some(&1) {
-                    e.take(1)?;
-                }
-                let value = e.only(4)?;
-                match id {
-                    [85, 29, 15] => {
-                        let flags = *value.only(3)?.0.get(1)?;
-                        usage &= flags & 0xc0 != 0;
-                        can_issue &= flags & 4 != 0;
-                    }
-                    [85, 29, 19] => ca = value.only(48)?.0.starts_with(&[1, 1, 255]),
-                    _ => {}
-                }
-            }
-        }
-        Some(Self {
-            issuer,
-            subject,
-            serial,
-            start,
-            end,
-            usage,
-            ca: ca && can_issue,
-        })
-    }
-    fn current(&self) -> bool {
-        (self.start..=self.end).contains(&Utc::now().naive_utc())
-    }
-    fn sid(&self) -> Vec<u8> {
-        seq(&[self.issuer.to_vec(), der(2, self.serial)])
-    }
-}
 
 fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let mut v = Zeroizing::new(Vec::new());
@@ -218,7 +25,7 @@ fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     }
     Ok(v)
 }
-fn bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+pub(super) fn bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let bytes = read(path)?;
     let certs = CertificateDer::pem_slice_iter(&bytes)
         .take(65)
@@ -230,7 +37,22 @@ fn bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-#[tracing::instrument(skip_all)]
+/// Where a signature goes.
+pub enum SignatureTarget<'a> {
+    /// A field that the document has, as [Document::signature_slots](crate::Document) gave it.
+    Slot(&'a SignatureSlot),
+    /// A new field, which only a document without signatures can get.
+    New(FieldSlot),
+}
+
+/// One signature with a certificate.
+pub struct SignRequest<'a> {
+    pub target: SignatureTarget<'a>,
+    pub statement: SignatureStatement<'a>,
+    pub appearance: Appearance,
+}
+
+/// Sign in a new field at the top of the first page.
 pub fn sign(
     pdf: Vec<u8>,
     cert: &Path,
@@ -239,13 +61,6 @@ pub fn sign(
     location: &str,
     visible: bool,
 ) -> Result<Vec<u8>> {
-    let chain = bundle(cert)?;
-    let bad="Cannot sign. Check certificate dates, usage and matching RSA or P-256 PKCS#8 PEM. / تعذر التوقيع. تحقق من صلاحية الشهادة ومطابقة المفتاح.";
-    let info = Info::parse(&chain[0]).ok_or(bad)?;
-    if !info.current() || !info.usage || info.ca {
-        return Err(bad.into());
-    }
-    let base = VerifiedBase::new(pdf, Limits::standalone()).map_err(|e| e.to_string())?;
     let slot = FieldSlot {
         name: "CertificateSignature".into(),
         page: 0,
@@ -256,17 +71,78 @@ pub fn sign(
             h: 36.,
         },
     };
-    let mut plan = FieldPlan::new(slot, &Utc::now().format("%Y%m%d%H%M%SZ").to_string());
+    let mut appearance = Appearance::default();
     if visible {
-        plan.appearance.text = "Digitally signed".into();
+        appearance.text = "Digitally signed".into();
     }
-    let p = prepare::prepare_metadata(&base, &plan, HexCapacity::KiB64, Some((reason, location)))
-        .map_err(|e| e.to_string())?;
-    let attrs = [
+    sign_with(
+        pdf,
+        cert,
+        private,
+        SignRequest {
+            target: SignatureTarget::New(slot),
+            statement: SignatureStatement {
+                reason,
+                location,
+                ..SignatureStatement::default()
+            },
+            appearance,
+        },
+    )
+}
+
+/// Add a CAdES signature (PAdES-B-B) and return the new file, after reading it back.
+///
+/// The signing time is that of this computer, in /M. Nobody proves it, so this never claims
+/// more than the baseline level.
+#[tracing::instrument(skip_all)]
+pub fn sign_with(
+    pdf: Vec<u8>,
+    cert: &Path,
+    private: &Path,
+    request: SignRequest<'_>,
+) -> Result<Vec<u8>> {
+    let chain = bundle(cert)?;
+    let bad="Cannot sign. Check certificate dates, usage and matching RSA or P-256 PKCS#8 PEM. / تعذر التوقيع. تحقق من صلاحية الشهادة ومطابقة المفتاح.";
+    let info = Cert::parse(&chain[0]).ok_or(bad)?;
+    let now = Utc::now();
+    if !info.active(now.naive_utc()) || !Purpose::Sign.suits(&info) {
+        return Err(bad.into());
+    }
+    let base = VerifiedBase::new(pdf, Limits::standalone()).map_err(|e| e.to_string())?;
+    let time = now.format("%Y%m%d%H%M%SZ").to_string();
+    let (name, existing) = match &request.target {
+        SignatureTarget::Slot(slot) => (slot.name.clone(), true),
+        SignatureTarget::New(slot) => (slot.name.clone(), false),
+    };
+    let p = match request.target {
+        SignatureTarget::Slot(slot) => prepare_slot(
+            &base,
+            slot,
+            &time,
+            request.appearance,
+            request.statement,
+            HexCapacity::KiB64,
+        ),
+        SignatureTarget::New(slot) => {
+            let mut plan = FieldPlan::new(slot, &time);
+            plan.appearance = request.appearance;
+            prepare::prepare_stated(&base, &plan, HexCapacity::KiB64, request.statement, false)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+
+    // CAdES names the certificate inside what is signed, so that nobody can swap it. DER sorts
+    // the attributes by their bytes.
+    let leaf = digest::digest(&digest::SHA256, &chain[0]);
+    let ess = seq(&[seq(&[seq(&[der(4, leaf.as_ref())])])]);
+    let mut attrs = [
         seq(&[oid(CONTENT), der(49, &oid(DATA))]),
         seq(&[oid(DIGEST), der(49, &der(4, &p.range_digest()))]),
-    ]
-    .concat();
+        seq(&[oid(ESS_V2), der(49, &ess)]),
+    ];
+    attrs.sort_unstable();
+    let attrs = attrs.concat();
     let msg = der(49, &attrs);
     let bytes = read(private)?;
     let pk = PrivatePkcs8KeyDer::from_pem_slice(&bytes).map_err(|_| bad)?;
@@ -284,7 +160,7 @@ pub fn sign(
         )
         .map_err(|_| bad)?;
         (
-            seq(&[oid(EC)]),
+            seq(&[oid(EC_SHA256)]),
             pair.sign(&rng, &msg).map_err(|_| bad)?.as_ref().to_vec(),
         )
     };
@@ -292,302 +168,190 @@ pub fn sign(
     let signer = seq(&[
         version.clone(),
         info.sid(),
-        alg(SHA),
+        alg(SHA256),
         der(160, &attrs),
         algorithm,
         der(4, &value),
     ]);
     let mut certs: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
     certs.sort_unstable();
+    certs.dedup();
     let signed = seq(&[
         version,
-        der(49, &alg(SHA)),
+        der(49, &alg(SHA256)),
         seq(&[oid(DATA)]),
         der(160, &certs.concat()),
         der(49, &signer),
     ]);
     let cms = seq(&[oid(SIGNED), der(160, &signed)]);
-    if !matches!(
-        parse(&cms).and_then(|c| c.verify(&p.range_digest())),
-        Some(true)
-    ) {
+    let made = SignedData::parse(&cms, DATA).ok();
+    if made.and_then(|c| c.verify()) != Some(true) {
         return Err(bad.into());
     }
-    embed(p, &cms).map(|v| v.bytes).map_err(|e| e.to_string())
+    let out = embed(p, &cms).map(|v| v.bytes).map_err(|e| e.to_string())?;
+    if !reads_back(&out, &name)? {
+        return Err(bad.into());
+    }
+    tracing::info!(existing, bytes = out.len(), "document signed");
+    Ok(out)
 }
 
-struct Cms<'a> {
-    certs: Vec<CertificateDer<'a>>,
-    index: usize,
-    attrs: &'a [u8],
-    digest: &'a [u8],
-    algorithm: &'a [u8],
-    signature: &'a [u8],
-}
-impl Cms<'_> {
-    fn verify(&self, hash: &[u8]) -> Option<bool> {
-        if self.digest != hash {
-            return Some(false);
-        }
-        let cert = EndEntityCert::try_from(&self.certs[self.index]).ok()?;
-        let msg = der(49, self.attrs);
-        let result = match self.algorithm {
-            RSA | RSA_SHA => cert.verify_signature(
-                webpki::ring::RSA_PKCS1_2048_8192_SHA256,
-                &msg,
-                self.signature,
-            ),
-            EC => cert.verify_signature(webpki::ring::ECDSA_P256_SHA256, &msg, self.signature),
-            _ => return None,
-        };
-        Some(result.is_ok())
-    }
-}
-fn parse(raw: &[u8]) -> Option<Cms<'_>> {
-    let mut outer = Reader(raw).only(48)?;
-    if outer.take(6)?.0 != SIGNED {
-        return None;
-    }
-    let mut sd = outer.only(160)?.only(48)?;
-    let version = sd.take(2)?.0;
-    let mut algorithms = sd.take(49)?;
-    if version != [1] || algorithms.algorithm()? != SHA {
-        return None;
-    }
-    algorithms.done()?;
-    if sd.take(48)?.only(6)?.0 != DATA {
-        return None;
-    }
-    let mut bag = sd.take(160)?;
-    let mut signer = sd.only(49)?.only(48)?;
-    if signer.take(2)?.0 != [1] {
-        return None;
-    }
-    let sid = signer.full(48)?;
-    let mut index = None;
-    let mut certs = Vec::new();
-    while !bag.0.is_empty() {
-        if certs.len() >= 32 {
-            return None;
-        }
-        let raw = bag.full(48)?;
-        if Info::parse(raw)?.sid() == sid && index.replace(certs.len()).is_some() {
-            return None;
-        }
-        certs.push(CertificateDer::from(raw));
-    }
-    if signer.algorithm()? != SHA {
-        return None;
-    }
-    let attrs = signer.take(160)?.0;
-    let mut input = Reader(attrs);
-    let mut digest = None;
-    let mut content = None;
-    let mut previous = None;
-    while !input.0.is_empty() {
-        let item = input.full(48)?;
-        if previous.is_some_and(|v| v >= item) {
-            return None;
-        }
-        previous = Some(item);
-        let mut attr = Reader(item).only(48)?;
-        let id = attr.take(6)?.0;
-        let set = attr.only(49)?;
-        match id {
-            DIGEST if digest.is_none() => digest = Some(set.only(4)?.0),
-            CONTENT if content.is_none() => content = Some(set.only(6)?.0),
-            CONTENT | DIGEST => return None,
-            _ => {}
-        }
-    }
-    if content? != DATA || digest?.len() != 32 {
-        return None;
-    }
-    let algorithm = signer.algorithm()?;
-    let signature = signer.take(4)?.0;
-    if signer.0.first() == Some(&161) {
-        signer.take(161)?;
-    }
-    signer.done()?;
-    Some(Cms {
-        certs,
-        index: index?,
-        attrs,
-        digest: digest?,
-        algorithm,
-        signature,
-    })
+/// Whether the finished file verifies as it should, and all that was signed before still does.
+fn reads_back(pdf: &[u8], field: &str) -> Result<bool> {
+    let report = verify_offline(pdf, None)?.document;
+    let sound = report.signatures.iter().all(|s| {
+        s.structural_integrity == VerificationStatus::Valid
+            && !matches!(
+                s.later_changes,
+                ChangeClassification::DisallowedModification(_)
+                    | ChangeClassification::Unverifiable(_)
+            )
+    });
+    Ok(sound
+        && report.signatures.last().is_some_and(|s| {
+            s.field_name.as_deref() == Some(field)
+                && s.covers_whole_document
+                && s.crypto_integrity == VerificationStatus::Valid
+                && s.profile == PadesProfile::BB
+        }))
 }
 
-struct Offline {
-    roots: Vec<CertificateDer<'static>>,
-    ar: bool,
-}
-impl EvidenceVerifier for Offline {
-    fn verify(&self, s: SignedSlices<'_>) -> CryptoCheckOutcome {
-        use VerificationStatus::*;
-        let a = usize::from(self.ar);
-        let mut out = CryptoCheckOutcome {
-            integrity: Unsupported("CMS".into()),
-            current_trust: NotChecked,
-            historical_trust: NotChecked,
-            trust_policy: TrustPolicy::Current,
-            trusted_time: NotChecked,
-            revocation: NotChecked,
-            profile: PadesProfile::Unknown,
-            reason: None,
-        };
-        if s.kind == SignatureKind::DocTimeStamp {
-            return out;
-        }
-        let Some(c) = parse(s.cms_der) else {
-            return out;
-        };
-        let raw = &c.certs[c.index];
-        let Some(info) = Info::parse(raw) else {
-            return out;
-        };
-        let Some(passed) = c.verify(&s.range_digest) else {
-            return out;
-        };
-        let integrity = if passed {
-            out.integrity = Valid;
-            ["Digest and signature passed", "تطابقت البصمة والتوقيع"][a]
-        } else {
-            out.integrity = Invalid("CMS".into());
-            if c.digest != s.range_digest {
-                ["Digest mismatch", "البصمة غير مطابقة"][a]
-            } else {
-                ["Signature failed", "فشل التوقيع"][a]
-            }
-        };
-        let dates = if info.current() {
-            ["Within date range", "ضمن فترة الصلاحية"][a]
-        } else {
-            ["Expired or not yet active", "منتهية أو لم تبدأ صلاحيتها"][a]
-        };
-        let anchors: Vec<_> = self
-            .roots
-            .iter()
-            .filter(|r| Info::parse(r).is_some_and(|v| v.ca && v.current()))
-            .filter_map(|r| webpki::anchor_from_trusted_cert(r).ok())
-            .collect();
-        let intermediates: Vec<_> = c
-            .certs
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != c.index)
-            .map(|(_, r)| r.clone())
-            .collect();
-        // id-kp-documentSigning (RFC 9336), when the leaf restricts extended usage.
-        let trusted = info.usage
-            && info.current()
-            && EndEntityCert::try_from(raw).is_ok_and(|ee| {
-                ee.verify_for_usage(
-                    webpki::ALL_VERIFICATION_ALGS,
-                    &anchors,
-                    &intermediates,
-                    UnixTime::now(),
-                    KeyUsage::required_if_present(&[43, 6, 1, 5, 5, 7, 3, 36]),
-                    None,
-                    None,
-                )
-                .is_ok()
-            });
-        let chain = if trusted {
-            out.current_trust = Valid;
-            ["Trusted local chain", "سلسلة موثوقة محليًا"][a]
-        } else {
-            out.current_trust = Indeterminate("Untrusted".into());
-            if info.subject == info.issuer {
-                ["Self-issued, untrusted", "ذاتية الإصدار، غير موثوقة"][a]
-            } else {
-                [
-                    "Unknown issuer or chain/usage failed",
-                    "مُصدر مجهول أو فشل فحص السلسلة أو الاستخدام",
-                ][a]
-            }
-        };
-        let labels = [
-            ["Subject", "Issuer", "Serial"],
-            ["صاحب الشهادة", "المُصدر", "الرقم التسلسلي"],
-        ][a];
-        out.reason = Some(format!(
-            "{integrity}\n{chain}\n{} {}\n{} {}\n{} {:02X?}\n{dates} (UTC {} – {})",
-            labels[0],
-            name(info.subject).unwrap_or_default(),
-            labels[1],
-            name(info.issuer).unwrap_or_default(),
-            labels[2],
-            info.serial,
-            info.start,
-            info.end
-        ));
-        out
-    }
-}
-
+/// Check all signatures and describe them in words, without any network.
 #[tracing::instrument(skip_all)]
 pub fn check(pdf: &[u8], ca: Option<&Path>, ar: bool) -> Result<String> {
     let a = usize::from(ar);
-    let roots = ca.map(bundle).transpose()?.unwrap_or_default();
-    let report =
-        verify_signatures(pdf, Limits::standalone(), &Offline { roots, ar }).map_err(|_| {
-            [
-                "Cannot establish PDF revision history",
-                "تعذر تحديد سجل نسخ المستند",
-            ][a]
-        })?;
-    if report.signatures.is_empty() {
+    let verifier = OfflineVerifier::new(ca)?;
+    let report = verifier.check(pdf).map_err(|_| {
+        [
+            "Cannot establish PDF revision history",
+            "تعذر تحديد سجل نسخ المستند",
+        ][a]
+    })?;
+    if report.document.signatures.is_empty() {
         return Ok(["No signatures", "لا توجد توقيعات"][a].into());
     }
     let mut lines = vec![[
-        "Offline at current time. Trusted signing time and revocation (OCSP/CRL) not checked.",
-        "فحص محلي بالوقت الحالي. لم يُفحص وقت التوقيع الموثوق أو الإلغاء (OCSP/CRL).",
+        "Offline check. Only roots that you choose are trusted, and revocation is known only from what the file carries.",
+        "فحص محلي. لا يوثق إلا بالجذور التي تختارها، ولا يُعرف الإلغاء إلا مما يحمله الملف.",
     ][a]
         .to_owned()];
-    for s in report.signatures {
-        let coverage = if s.structural_integrity != VerificationStatus::Valid {
-            ["Malformed ByteRange or CMS", "نطاق بايتات أو توقيع تالف"][a]
-        } else if s.covers_whole_document {
-            [
-                "ByteRange covers whole file",
-                "نطاق البايتات يغطي الملف كله",
-            ][a]
-        } else {
-            [
-                "Earlier revision only, later bytes unsigned by this signature",
-                "نسخة سابقة فقط، لا يشمل التوقيع البيانات اللاحقة",
-            ][a]
-        };
-        let detail = s
-            .reason
-            .as_deref()
-            .unwrap_or_else(|| match &s.crypto_integrity {
-                VerificationStatus::Unsupported(v) if v == "Legacy SHA-1" => [
-                    "Weak legacy SHA-1, not verified",
-                    "خوارزمية SHA-1 ضعيفة وقديمة، لم تُفحص",
-                ][a],
-                _ => [
-                    "Unsupported or malformed signature. Integrity and trust not established.",
-                    "توقيع غير مدعوم أو تالف. لم تثبت السلامة أو الثقة.",
-                ][a],
-            });
-        lines.push(format!("#{} {coverage}\n{detail}", s.revision_index + 1));
+    for (s, d) in report.document.signatures.iter().zip(&report.details) {
+        lines.push(format!("#{} {}", s.revision_index + 1, describe(s, d, a)));
     }
     Ok(lines.join("\n\n"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_nonminimal_truncated_or_trailing_der() {
-        for raw in [&[48, 128][..], &[48, 129, 1, 0], &[48, 2, 0], &[48, 0, 0]] {
-            assert!(Reader(raw).only(48).is_none());
-        }
-        for n in [0, 127, 128, 255, 256, 32768] {
-            assert_eq!(Reader(&der(4, &vec![0; n])).only(4).unwrap().0.len(), n);
-        }
+fn describe(s: &RevisionSignatureReport, d: &SignatureDetails, a: usize) -> String {
+    use VerificationStatus::*;
+    let coverage = if s.structural_integrity != Valid {
+        ["Malformed ByteRange or CMS", "نطاق بايتات أو توقيع تالف"][a]
+    } else if s.covers_whole_document {
+        [
+            "ByteRange covers whole file",
+            "نطاق البايتات يغطي الملف كله",
+        ][a]
+    } else {
+        [
+            "Earlier revision only, later bytes unsigned by this signature",
+            "نسخة سابقة فقط، لا يشمل التوقيع البيانات اللاحقة",
+        ][a]
+    };
+    let mut lines = vec![coverage.to_owned()];
+    if matches!(
+        s.later_changes,
+        ChangeClassification::DisallowedModification(_)
+    ) {
+        lines.push(
+            [
+                "Changed after signing in a way that is not permitted",
+                "عُدّل بعد التوقيع تعديلًا غير مسموح",
+            ][a]
+                .into(),
+        );
     }
+    let integrity = match &s.crypto_integrity {
+        Valid => ["Digest and signature passed", "تطابقت البصمة والتوقيع"][a],
+        Invalid(why) if why == "Digest mismatch" => ["Digest mismatch", "البصمة غير مطابقة"][a],
+        Invalid(why) if why == "Timestamp imprint mismatch" => {
+            ["Timestamp digest mismatch", "بصمة الختم الزمني غير مطابقة"][a]
+        }
+        Invalid(_) => ["Signature failed", "فشل التوقيع"][a],
+        Unsupported(why) if why == "Legacy SHA-1" => {
+            lines.push(
+                [
+                    "Weak legacy SHA-1, not verified",
+                    "خوارزمية SHA-1 ضعيفة وقديمة، لم تُفحص",
+                ][a]
+                    .into(),
+            );
+            return lines.join("\n");
+        }
+        _ => {
+            lines.push(
+                [
+                    "Unsupported or malformed signature. Integrity and trust not established.",
+                    "توقيع غير مدعوم أو تالف. لم تثبت السلامة أو الثقة.",
+                ][a]
+                    .into(),
+            );
+            return lines.join("\n");
+        }
+    };
+    lines.push(integrity.into());
+    let trust = match s.trust_policy {
+        TrustPolicy::Current => &s.current_trust,
+        _ => &s.historical_trust,
+    };
+    lines.push(
+        if *trust == Valid {
+            ["Trusted local chain", "سلسلة موثوقة محليًا"][a]
+        } else if d.self_issued {
+            ["Self-issued, untrusted", "ذاتية الإصدار، غير موثوقة"][a]
+        } else {
+            [
+                "Unknown issuer or chain/usage failed",
+                "مُصدر مجهول أو فشل فحص السلسلة أو الاستخدام",
+            ][a]
+        }
+        .into(),
+    );
+    if let Some(leaf) = d.chain.last() {
+        let labels = [
+            ["Subject", "Issuer", "Serial"],
+            ["صاحب الشهادة", "المُصدر", "الرقم التسلسلي"],
+        ][a];
+        let dates = if d.active_now {
+            ["Within date range", "ضمن فترة الصلاحية"][a]
+        } else {
+            ["Expired or not yet active", "منتهية أو لم تبدأ صلاحيتها"][a]
+        };
+        lines.push(format!("{} {}", labels[0], leaf.subject));
+        lines.push(format!("{} {}", labels[1], leaf.issuer));
+        lines.push(format!("{} {}", labels[2], leaf.serial_hex));
+        lines.push(format!(
+            "{dates} (UTC {} – {})",
+            leaf.not_before_utc, leaf.not_after_utc
+        ));
+    }
+    lines.push(match (&s.trusted_time, &d.trusted_time_utc) {
+        (Valid, Some(time)) => format!("{} {time} UTC", ["Proven time", "وقت مثبت"][a]),
+        (NotChecked, _) => ["No trusted timestamp", "لا يوجد ختم زمني موثوق"][a].into(),
+        _ => [
+            "The timestamp does not prove a time",
+            "الختم الزمني لا يثبت وقتًا",
+        ][a]
+            .into(),
+    });
+    lines.push(
+        match s.revocation {
+            Valid => ["Not revoked", "الشهادة غير ملغاة"],
+            Invalid(_) => ["Certificate revoked", "الشهادة ملغاة"],
+            _ => ["Revocation unknown", "حالة الإلغاء غير معروفة"],
+        }[a]
+            .into(),
+    );
+    if let Some(level) = s.profile.label() {
+        lines.push(level.into());
+    }
+    lines.join("\n")
 }

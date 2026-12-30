@@ -57,10 +57,11 @@ fn find_inherited_entry_strict<'a>(
     Err(budget("page inheritance depth exceeded"))
 }
 
-pub(super) fn placement(base: &VerifiedBase, slot: &FieldSlot) -> Result<Placement> {
+/// Where a page is in its own units: the visible box, the rotation and the size of a unit.
+fn sheet(base: &VerifiedBase, index: usize) -> Result<([f64; 4], u32, f64)> {
     let doc = &base.doc;
-    let info = doc.page_info(slot.page)?;
-    let page = &doc.raw_pdf().pages()[slot.page];
+    let info = doc.page_info(index)?;
+    let page = &doc.raw_pdf().pages()[index];
     let crop = page.intersected_crop_box();
     // The page API normalizes unsupported rotations to zero. Validate the
     // original inheritable number before relying on the normalized rotation.
@@ -85,32 +86,66 @@ pub(super) fn placement(base: &VerifiedBase, slot: &FieldSlot) -> Result<Placeme
     if !unit.is_finite() || !(1.0..=75000.).contains(&unit) {
         return Err(invalid("invalid UserUnit"));
     }
+    let rotation = u32::from(info.rotation);
+    Ok(([crop.x0, crop.y0, crop.x1, crop.y1], rotation, unit))
+}
+
+/// Turns the axes of a form of this size, so that it fills its rectangle upright.
+fn upright(rotation: u32, w: f64, h: f64) -> Result<[f64; 6]> {
+    Ok(match rotation {
+        0 => [1., 0., 0., 1., 0., 0.],
+        90 => [0., 1., -1., 0., h, 0.],
+        180 => [-1., 0., 0., -1., w, h],
+        270 => [0., -1., 1., 0., 0., w],
+        _ => return Err(invalid("invalid page rotation")),
+    })
+}
+
+/// The place of a widget that the document already has. Its rectangle stays as it is.
+pub(super) fn existing(base: &VerifiedBase, page: usize, rect: Option<&V>) -> Result<Placement> {
+    let ([l, b, r, t], rotation, _) = sheet(base, page)?;
+    let Some(V::Array(numbers)) = rect else {
+        return Err(invalid("invalid signature rectangle"));
+    };
+    let numbers: Vec<f64> = numbers.iter().filter_map(V::as_f64).collect();
+    let [ax, ay, bx, by] = numbers[..] else {
+        return Err(invalid("invalid signature rectangle"));
+    };
+    let (x0, x1, y0, y1) = (ax.min(bx), ax.max(bx), ay.min(by), ay.max(by));
+    if !numbers.iter().all(|v| v.is_finite()) || x1 - x0 < 0.001 || y1 - y0 < 0.001 {
+        return Err(invalid("invalid signature rectangle"));
+    }
+    if x0 < l - 0.01 || y0 < b - 0.01 || x1 > r + 0.01 || y1 > t + 0.01 {
+        return Err(invalid("signature outside CropBox"));
+    }
+    let (w, h) = if matches!(rotation, 90 | 270) {
+        (y1 - y0, x1 - x0)
+    } else {
+        (x1 - x0, y1 - y0)
+    };
+    Ok(Placement {
+        rect: V::Array(numbers.into_iter().map(V::Real).collect()),
+        w,
+        h,
+        matrix: V::Array(upright(rotation, w, h)?.map(V::Real).into()),
+    })
+}
+
+pub(super) fn placement(base: &VerifiedBase, slot: &FieldSlot) -> Result<Placement> {
+    let ([l, b, right, top], rotation, unit) = sheet(base, slot.page)?;
     let r = slot.rect;
     let [x, y, w, h] = [r.x, r.y, r.w, r.h].map(|v| f64::from(v) / unit);
     if ![x, y, w, h].iter().all(|v| v.is_finite()) || x < 0. || y < 0. || w < 0.001 || h < 0.001 {
         return Err(invalid("invalid signature rectangle"));
     }
-    let (l, b, right, top) = (crop.x0, crop.y0, crop.x1, crop.y1);
     // Undo page rotation once for the rectangle, and rotate the local form's
     // axes by the same inverse. Its transformed BBox then fits Rect exactly.
-    let (bounds, matrix) = match info.rotation {
-        0 => (
-            [l + x, top - y - h, l + x + w, top - y],
-            [1., 0., 0., 1., 0., 0.],
-        ),
-        90 => (
-            [l + y, b + x, l + y + h, b + x + w],
-            [0., 1., -1., 0., h, 0.],
-        ),
-        180 => (
-            [right - x - w, b + y, right - x, b + y + h],
-            [-1., 0., 0., -1., w, h],
-        ),
-        270 => (
-            [right - y - h, top - x - w, right - y, top - x],
-            [0., -1., 1., 0., 0., w],
-        ),
-        _ => return Err(invalid("invalid page rotation")),
+    let matrix = upright(rotation, w, h)?;
+    let bounds = match rotation {
+        0 => [l + x, top - y - h, l + x + w, top - y],
+        90 => [l + y, b + x, l + y + h, b + x + w],
+        180 => [right - x - w, b + y, right - x, b + y + h],
+        _ => [right - y - h, top - x - w, right - y, top - x],
     };
     let [x0, y0, x1, y1] = bounds;
     if !bounds.iter().all(|v| v.is_finite())
