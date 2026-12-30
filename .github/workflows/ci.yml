@@ -20,11 +20,17 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     env:
-      # Keep the unoptimized dev/test profiles, debug assertions and overflow
-      # checks. Omit only symbols and incremental build data on hosted runners.
+      # Keep our own crates unoptimized in the dev/test profiles, with debug
+      # assertions and overflow checks. Omit only symbols and incremental build
+      # data on hosted runners.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      # Quicker to compile. The release workflow builds what is shipped, with the
+      # release profile as it is.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v6
       - name: Install Linux window and font development packages
@@ -37,6 +43,8 @@ jobs:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -j 4
       # Another program offers real files, and the pointer of the system drags them over the window.
       - name: Drag files from another program onto the window
@@ -90,6 +98,10 @@ jobs:
       - name: Build the debug app
         if: ${{ !cancelled() }}
         run: cargo build --locked -j 4 -p wathaeq
+      # From here on every test and clippy step names the whole workspace and no
+      # features. With `-p` or `--features` Cargo picks other features for the
+      # libraries, and compiles Slint, the kit and the viewer again. Filters
+      # choose the tests; a file of the same name in another crate runs none.
       - name: Check app exits, page eviction and peak memory in debug and release
         if: ${{ !cancelled() }}
         shell: bash
@@ -109,7 +121,7 @@ jobs:
           check_profile() {
             local profile="$1"
             shift
-            cargo test --locked -j 4 -p wathaeq --test crash_and_memory "$@" -- --ignored --nocapture || result=1
+            cargo test --locked -j 4 --workspace --test crash_and_memory "$@" -- --ignored --nocapture || result=1
             if ! grep -Fq "| $profile |" "$GITHUB_STEP_SUMMARY"; then
               echo "| $profile | Failed | — | — | — |" >> "$GITHUB_STEP_SUMMARY"
               result=1
@@ -127,7 +139,7 @@ jobs:
       - name: Free space for the release test binaries
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clean --profile dev -p wathaeq -p wathaeq-core -p wathaeq-render -p wathaeq-slint
-      - run: cargo test --release --locked -j 4 --no-fail-fast
+      - run: cargo test --release --locked -j 4 --workspace --no-fail-fast
         if: ${{ !cancelled() }}
         env:
           WATHAEQ_PRINT_OUT: ${{ runner.temp }}/print
@@ -157,9 +169,8 @@ jobs:
       - name: Capture the print window at 2x
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
-          SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_PRINT_OUT: ${{ runner.temp }}/print
-        run: cargo test --release --locked -j 4 -p wathaeq-slint --test print print_window_captures -- --ignored
+        run: cargo test --release --locked -j 4 --workspace --test print print_window_captures -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && runner.os == 'Linux'
         with:
@@ -180,19 +191,18 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test bookmarks --test redact --no-fail-fast --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping time_to_change
+        run: cargo test --release --locked -j 2 --workspace --test screenshots --test bookmarks --test redact --no-fail-fast -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping time_to_change
       - name: Time blacking out in a long file
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: cargo test --release --locked -j 2 -p wathaeq-core --test redact -- --ignored --nocapture time_to_black_out_in_a_long_file
+        run: cargo test --release --locked -j 2 --workspace --test redact -- --ignored --nocapture time_to_black_out_in_a_long_file
       - name: Time comparing the look of a long file
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: cargo test --release --locked -j 2 -p wathaeq-render --test looks -- --ignored --nocapture time_to_compare_a_long_file
+        run: cargo test --release --locked -j 2 --workspace --test looks -- --ignored --nocapture time_to_compare_a_long_file
       - name: Render website samples at 1x and 2x
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
-          SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test writing --test compare --test protect --test layout --test tabs --test recover --test parts --test attached --test smaller --test shared --test selection --test bookmarks --test recent --test places --test redact --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 --workspace --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test writing --test compare --test protect --test layout --test tabs --test recover --test parts --test attached --test smaller --test shared --test selection --test bookmarks --test recent --test places --test redact --no-fail-fast screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -243,6 +253,8 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the reader of both versions
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -281,6 +293,8 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Save files with passwords
         env:
           WATHAEQ_LOCKED: ${{ runner.temp }}/locked
@@ -302,6 +316,8 @@ jobs:
           toolchain: 1.100.1
       - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check byte-oriented PDF APIs without default features
         run: cargo check -p wathaeq-core -p wathaeq-render --target wasm32-unknown-unknown --no-default-features --locked
       - name: Check that default logging stays native-only
@@ -319,6 +335,8 @@ jobs:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: No font and no shaper come along
         run: |
           cargo tree $PLAIN --edges normal --target wasm32-unknown-unknown > tree.txt
@@ -339,6 +357,8 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --manifest-path fuzz/Cargo.toml
   licenses:
     runs-on: ubuntu-latest

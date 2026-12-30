@@ -49,6 +49,11 @@ wathaeq-render = { version = "0.1.2", path = "wathaeq-render" }
 wathaeq-slint = { version = "0.1.2", path = "wathaeq-slint" }
 guide-build = { version = "0.1.2", path = "guide-build" }
 
+# Libraries from elsewhere draw, unpack and shape text much faster this way in debug builds and
+# tests. They keep their debug assertions and overflow checks, and our own crates stay unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Slint 1.19 has no accessible-language. See vendor/accesskit_winit/WATHAEQ.md.
 [patch.crates-io]
 accesskit_winit = { path = "vendor/accesskit_winit" }
