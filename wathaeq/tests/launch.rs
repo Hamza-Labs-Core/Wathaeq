@@ -411,3 +411,63 @@ fn a_comment_export_says_in_both_languages_what_is_not_in_the_file() {
     );
     assert_eq!(result.status.code(), Some(1));
 }
+
+/// The checks of a pull request compile the app once per profile. Cargo makes the libraries again
+/// for each other set of features, and `-p` or `--features` on one step is another set.
+#[test]
+fn the_checks_share_one_build_and_keep_the_cache_of_main() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(root.join(name)).unwrap();
+        text.replace("\r\n", "\n")
+    };
+
+    // Libraries from elsewhere are optimized in debug builds. Our own keep the profile as it is.
+    let manifest = read("Cargo.toml");
+    let libraries = manifest
+        .split("[profile.dev.package.\"*\"]\n")
+        .nth(1)
+        .expect("a debug profile for the libraries from elsewhere");
+    let libraries = libraries.split("\n[").next().unwrap();
+    assert!(libraries.lines().any(|line| line == "opt-level = 2"));
+    for off in ["debug-assertions", "overflow-checks", "[profile.dev]"] {
+        assert!(!manifest.contains(off), "{off} in Cargo.toml");
+    }
+
+    let checks = read(".github/workflows/ci.yml");
+    let reader = read(".github/workflows/screen-reader.yml");
+    for (name, text) in [("ci.yml", &checks), ("screen-reader.yml", &reader)] {
+        let caches = text.matches("uses: Swatinem/rust-cache@").count();
+        let kept = text
+            .matches("save-if: ${{ github.ref == 'refs/heads/main' }}")
+            .count();
+        assert!(caches > 0, "{name}");
+        assert_eq!(kept, caches, "{name}: only main may save a cache");
+        for setting in [
+            "CARGO_PROFILE_DEV_DEBUG: \"0\"",
+            "CARGO_PROFILE_TEST_DEBUG: \"0\"",
+            "CARGO_INCREMENTAL: \"0\"",
+        ] {
+            assert!(text.contains(setting), "{name}: {setting}");
+        }
+        // The build script of Slint runs again when this changes, and all that uses it is made
+        // again. The `test-probe` feature already gives the tests the names of the elements.
+        assert!(!text.contains("SLINT_EMIT_DEBUG_INFO"), "{name}");
+    }
+
+    let verify = checks.split("\n  verify:\n").nth(1).unwrap();
+    let verify = verify.split("\n  reading-order:\n").next().unwrap();
+    let steps: Vec<&str> = verify
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| line.contains("cargo test") || line.contains("cargo clippy"))
+        .collect();
+    assert_eq!(steps.len(), 9, "{steps:#?}");
+    for step in steps {
+        assert!(step.contains(" --workspace"), "{step}");
+        for other in [" -p ", " --package", "features"] {
+            assert!(!step.contains(other), "{other} in {step}");
+        }
+    }
+}
