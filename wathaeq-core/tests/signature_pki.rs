@@ -1337,7 +1337,7 @@ fn signed_attributes_are_read_to_their_end() {
     let other = seq(&[&seq(&[&oid("1.2.3"), &octets(b"x")])]);
     for (attributes, good) in [
         (vec![named.clone()], true),
-        (vec![ess(seq(&[&seq(&[32, &id]), &policies]))], true),
+        (vec![ess(seq(&[&seq(&[&whole, &id]), &policies]))], true),
         (vec![ess(seq(&[&seq(&[&seq(&[&hash, &int(1)])])]))], false),
         (vec![ess(seq(&[&seq(&[&seq(&[&hash, &issuer])])]))], false),
         (vec![ess(seq(&[&seq(&[&id, &int(1)])]))], false),
