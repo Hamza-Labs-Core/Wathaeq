@@ -16,6 +16,13 @@ pub(super) struct Token<'a> {
     pub time: NaiveDateTime,
 }
 
+/// What a token says.
+struct Info<'a> {
+    hash: Hash,
+    imprint: &'a [u8],
+    time: NaiveDateTime,
+}
+
 /// Accuracy: seconds, then thousandths and millionths from 1 to 999, each only if it is needed.
 fn accuracy(mut value: Reader<'_>) -> Option<()> {
     if value.peek() == Some(2) && value.integer()?[0] > 127 {
@@ -41,21 +48,41 @@ impl<'a> Token<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, VerificationStatus> {
         let damaged = || Invalid("Unreadable timestamp".into());
         let unknown = || Unsupported("Timestamp algorithm".into());
-        let cms = SignedData::parse(raw, STAMP).map_err(|why| match why {
-            ParseError::Malformed => damaged(),
-            ParseError::Unsupported => unknown(),
-        })?;
-        Self::read(cms).ok_or_else(damaged)?.ok_or_else(unknown)
+        match SignedData::parse(raw, STAMP) {
+            Ok(cms) => {
+                let info = Self::read(cms.content).ok_or_else(damaged)?;
+                let Info {
+                    hash,
+                    imprint,
+                    time,
+                } = info.ok_or_else(unknown)?;
+                Ok(Self {
+                    cms,
+                    hash,
+                    imprint,
+                    time,
+                })
+            }
+            Err(ParseError::Malformed) => Err(damaged()),
+            Err(ParseError::Unsupported(content)) => {
+                // Damage inside is damage, whatever the envelope is.
+                Self::read(content).ok_or_else(damaged)?;
+                Err(unknown())
+            }
+        }
     }
 
     /// `None` if it is malformed, and `Some(None)` if it is only not supported.
-    fn read(cms: SignedData<'a>) -> Option<Option<Self>> {
-        let mut info = Reader(cms.content?).only(48)?;
+    fn read(content: Option<&'a [u8]>) -> Option<Option<Info<'a>>> {
+        let mut info = Reader(content?).only(48)?;
         let mut known = info.integer()? == [1];
         info.take(6)?;
         let mut imprint = info.take(48)?;
         let hash = Hash::of(imprint.algorithm()?).filter(|h| *h != Hash::Sha1);
         let bytes = imprint.only(4)?.0;
+        if hash.is_some_and(|h| bytes.len() != h.parts(&[]).as_ref().len()) {
+            return None;
+        }
         info.integer()?;
         let time = generalized_time(&mut info)?;
         // Accuracy, ordering, nonce, name and extensions decide nothing here, but they come in
@@ -78,8 +105,7 @@ impl<'a> Token<'a> {
             })?;
         }
         info.done()?;
-        Some(hash.filter(|_| known).map(|hash| Self {
-            cms,
+        Some(hash.filter(|_| known).map(|hash| Info {
             hash,
             imprint: bytes,
             time,

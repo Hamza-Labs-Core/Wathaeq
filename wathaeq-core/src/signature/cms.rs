@@ -284,12 +284,12 @@ pub(super) enum Bound {
 
 /// Why something is not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ParseError {
+pub(super) enum ParseError<'a> {
     /// It is not what the standard says.
     Malformed,
     /// It is in order, but uses a version or a hash that is not known or too weak, or leaves out
-    /// the certificate of its signer.
-    Unsupported,
+    /// the certificate of its signer. Nobody has looked at its content yet.
+    Unsupported(Option<&'a [u8]>),
 }
 
 /// One signer's SignedData.
@@ -324,15 +324,15 @@ impl<'a> SignedData<'a> {
         )
     }
 
-    pub fn parse(raw: &'a [u8], kind: &[u8]) -> Result<Self, ParseError> {
+    pub fn parse(raw: &'a [u8], kind: &[u8]) -> Result<Self, ParseError<'a>> {
         Self::read(raw, kind)
             .ok_or(ParseError::Malformed)?
-            .ok_or(ParseError::Unsupported)
+            .map_err(ParseError::Unsupported)
     }
 
-    /// `None` if it is malformed, and `Some(None)` if it is only not supported. For that it has
-    /// to be read to its end all the same.
-    fn read(raw: &'a [u8], kind: &[u8]) -> Option<Option<Self>> {
+    /// `None` if it is malformed, and the content alone if it is only not supported. For that it
+    /// has to be read to its end all the same.
+    fn read(raw: &'a [u8], kind: &[u8]) -> Option<Result<Self, Option<&'a [u8]>>> {
         let mut outer = Reader(raw).only(48)?;
         if outer.take(6)?.0 != SIGNED {
             return None;
@@ -470,9 +470,9 @@ impl<'a> SignedData<'a> {
         }
         signer.done()?;
         let (Some(hash), Some(index), true) = (hash, index, known) else {
-            return Some(None);
+            return Some(Err(content));
         };
-        Some(Some(Self {
+        Some(Ok(Self {
             certs,
             crls,
             ocsps,
@@ -500,24 +500,56 @@ fn some(mut list: Reader<'_>, item: impl Fn(&mut Reader<'_>) -> Option<()>) -> O
 
 /// One GeneralName of RFC 5280.
 pub(super) fn general_name(r: &mut Reader<'_>) -> Option<()> {
-    match r.peek()? {
-        // A choice inside, so its tag comes on top.
+    let tag = r.peek()?;
+    let mut name = r.take(tag)?;
+    match tag {
+        // An address, a domain or a link, all in ASCII.
+        129 | 130 | 134 => name.0.is_ascii().then_some(()),
+        // The address of a computer.
+        135 => matches!(name.0.len(), 4 | 16).then_some(()),
+        // An identifier.
+        136 => (!name.0.is_empty()).then_some(()),
+        // Any other kind: which one, and then the name.
+        160 => {
+            name.take(6)?;
+            let mut value = name.only(160)?;
+            value.any()?;
+            value.done()
+        }
+        // X.400 and EDI, which nobody looks into.
+        163 | 165 => {
+            while !name.0.is_empty() {
+                name.any()?;
+            }
+            Some(())
+        }
+        // The name of a holder: sets of attributes. It is a choice, so its tag comes on top.
         164 => {
-            r.take(164)?.only(48)?;
+            let mut parts = name.only(48)?;
+            while !parts.0.is_empty() {
+                some(parts.take(49)?, pair)?;
+            }
+            Some(())
         }
-        tag @ (129 | 130 | 134..=136 | 160 | 163 | 165) => {
-            r.take(tag)?;
-        }
-        _ => return None,
+        _ => None,
     }
-    Some(())
+}
+
+/// An identifier and one value.
+fn pair(r: &mut Reader<'_>) -> Option<()> {
+    let mut one = r.take(48)?;
+    one.take(6)?;
+    one.any()?;
+    one.done()
 }
 
 /// One PolicyInformation: the policy and what qualifies it.
 fn policy(r: &mut Reader<'_>) -> Option<()> {
     let mut one = r.take(48)?;
     one.take(6)?;
-    one.maybe(48)?;
+    if let Some(qualifiers) = one.maybe(48)? {
+        some(qualifiers, pair)?;
+    }
     one.done()
 }
 
