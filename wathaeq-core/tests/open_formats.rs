@@ -192,7 +192,9 @@ fn annotation_page_and_xfdf_share_geometry_deduplication_and_undo() {
     let mut source = EditSession::open(blank.clone(), limits).unwrap();
     let xfdf=br##"<xfdf><annots><text page="0" rect="11,20,31,40" title="Reader"><contents>one &amp; two</contents></text><highlight page="1" rect="10,10,80,50" coords="10,50,80,50,10,40,80,40,10,20,50,20,10,10,50,10" color="#ff8811"/></annots></xfdf>"##;
     assert_eq!(exchange::import(&mut source, xfdf).unwrap(), 2);
-    let data = exchange::export_web(&source.live_document().unwrap(), &source.marks().0).unwrap();
+    let data = exchange::export_web(&source, &source.marks().0)
+        .unwrap()
+        .bytes;
     let text = std::str::from_utf8(&data).unwrap();
     for part in [
         "http://www.w3.org/ns/anno.jsonld",
@@ -261,7 +263,7 @@ fn web_annotations_use_display_points_on_rotated_pages() {
     let doc = edit.live_document().unwrap();
     let rect = doc.quad_display(0, &edit.marks().0[0].quads[0]).unwrap();
     assert_eq!((rect.x, rect.y, rect.w, rect.h), (30., 40., 60., 20.));
-    let data = exchange::export_web(&doc, &edit.marks().0).unwrap();
+    let data = exchange::export_web(&edit, &edit.marks().0).unwrap().bytes;
     let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
     assert!(value["items"][0]["id"].is_string());
     assert_eq!(

@@ -19,7 +19,18 @@ fn rotating_log_records_format_operations_without_book_or_annotation_content() {
     let mut edit = EditSession::open(bytes, limits).unwrap();
     exchange::import(&mut edit,br#"<xfdf><annots><text page="0" rect="5,10,25,30" title="authorCanary"><contents>noteCanary</contents></text></annots></xfdf>"#).unwrap();
     let doc = edit.live_document().unwrap();
-    let json = exchange::export_web(&doc, &edit.marks().0).unwrap();
+    let json = exchange::export_web(&edit, &edit.marks().0).unwrap().bytes;
+    // A reply goes along, and an attached file does not.
+    let note = edit.marks().0[0].id;
+    edit.add_reply(note, "replyCanary", "answererCanary", "D:20261230101500Z")
+        .unwrap();
+    let place = [60., 80., 80., 80., 60., 60., 80., 60.];
+    edit.attach_file("fileCanary.csv", b"1".to_vec().into(), Some((0, place)))
+        .unwrap();
+    let rows = edit.marks().0;
+    exchange::export(&edit, &rows, false).unwrap();
+    exchange::export(&edit, &rows, true).unwrap();
+    exchange::export_web(&edit, &rows).unwrap();
     exchange::import(&mut edit, &json).unwrap();
     let book = epub::export_epub(&doc).unwrap();
     epub::open_to_pdf(&book, limits).unwrap();
@@ -30,6 +41,11 @@ fn rotating_log_records_format_operations_without_book_or_annotation_content() {
         .collect::<String>();
     for format in ["markdown", "epub", "annot.json", "xfdf"] {
         assert!(log.contains(format));
+    }
+    for format in ["xfdf", "fdf", "annot.json"] {
+        let event = format!("format=\"{format}\" exported_count=2 skipped_count=1");
+        let lines = log.lines().filter(|line| line.ends_with(&event));
+        assert_eq!(lines.count(), 1, "{event}\n{log}");
     }
     assert!(!log.contains("Canary"));
 }

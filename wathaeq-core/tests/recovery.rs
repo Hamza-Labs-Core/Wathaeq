@@ -310,10 +310,52 @@ const PARTS: [usize; 3] = [16, 20, 52];
 /// What version 8 added at the end of a copy without marks: five empty lists and two answers.
 const ADDED: usize = 5 * 8 + 2;
 
+/// Version 9 added the name of a comment, at the end of it. The one that [`mark`] makes has
+/// none: a single zero among those for all that it lacks, which come after its colour.
+fn without_name(mut copy: Vec<u8>) -> Vec<u8> {
+    let color = [[255u8, 220, 0].as_slice(), &[0; 32]].concat();
+    let at = copy.windows(color.len()).rposition(|w| w == color).unwrap();
+    copy.remove(at + 3);
+    copy
+}
+
+/// A copy as version 8 made it.
+fn from_version_8(edit: &EditSession) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut copy = without_name(edit.recovery_bytes(None).unwrap());
+    let [number, sum, body] = PARTS;
+    copy[number..sum].copy_from_slice(&8u32.to_le_bytes());
+    let new = Sha256::new()
+        .chain_update(8u32.to_le_bytes())
+        .chain_update(&copy[body..])
+        .finalize();
+    copy[sum..body].copy_from_slice(&new);
+    copy
+}
+
+#[test]
+fn a_copy_from_before_the_names_of_comments_comes_back() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let new = back(&from_version_8(&edit), None).unwrap();
+    assert!(new.is_dirty());
+    assert_eq!(new.marks(), edit.marks());
+    // The name is there again after a crash that comes later.
+    let mut edit = session(sample(), None);
+    let xfdf = br#"<xfdf><annots><ink page="0" rect="0,0,9,9" name="mine"><inklist><gesture>1,1;5,5</gesture><gesture>6,6;8,8</gesture></inklist></ink></annots></xfdf>"#;
+    wathaeq_core::marks::exchange::import(&mut edit, xfdf).unwrap();
+    let new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    let rows = new.marks().0;
+    let file = wathaeq_core::marks::exchange::export(&new, &rows, false).unwrap();
+    let text = String::from_utf8(file.bytes).unwrap();
+    assert!(text.contains(r#"name="mine""#), "{text}");
+    assert_eq!(text.matches("<gesture>").count(), 2, "{text}");
+}
+
 /// A copy as version 7 made it, which had no marks and did not check its number.
 fn from_version_7(edit: &EditSession) -> Vec<u8> {
     use sha2::{Digest, Sha256};
-    let mut copy = edit.recovery_bytes(None).unwrap();
+    let mut copy = without_name(edit.recovery_bytes(None).unwrap());
     let end = copy.len() - ADDED;
     assert!(copy[end..].iter().all(|byte| *byte == 0));
     copy.truncate(end);

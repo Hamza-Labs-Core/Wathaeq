@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Highlights and notes: what is written, what is kept, what is refused.
 
+use std::sync::Arc;
 use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
     Document, EditNotice, EditSession, Limits, MarkKind, NewMark, PageSize, Rect, ReviewState,
     SaveMode, SignPicture,
 };
-use std::sync::Arc;
 
 /// A small PDF from object bodies 1.., with a classic xref table.
 fn pdf(objects: &[&str]) -> Vec<u8> {
@@ -17,7 +17,9 @@ fn pdf(objects: &[&str]) -> Vec<u8> {
         out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for o in offsets {
         out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
     }
@@ -79,9 +81,7 @@ const WORD: Rect = Rect {
 };
 
 fn contains(bytes: &[u8], needle: &str) -> bool {
-    bytes
-        .windows(needle.len())
-        .any(|w| w == needle.as_bytes())
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
 #[test]
@@ -126,7 +126,11 @@ fn marks_are_appended_as_standard_annotations_and_read_back() {
             assert_eq!(m.author, "Reader");
             assert_eq!(m.color, Some([255, 226, 102]));
             assert!(m.can_delete && m.can_edit_text && m.can_recolor);
-            let shown = again.live_document().unwrap().quad_display(0, &m.quads[0]).unwrap();
+            let shown = again
+                .live_document()
+                .unwrap()
+                .quad_display(0, &m.quads[0])
+                .unwrap();
             assert!((shown.x - WORD.x).abs() < 0.1 && (shown.y - WORD.y).abs() < 0.1);
             assert!((shown.w - WORD.w).abs() < 0.1 && (shown.h - WORD.h).abs() < 0.1);
         }
@@ -149,7 +153,10 @@ fn undo_redo_edit_and_delete_leave_nothing_behind() {
         .edit_mark(id, Some([1, 2, 3]), Some("second\nline"), "D:2028")
         .unwrap());
     let (marks, _) = edit.marks();
-    assert_eq!((marks[0].color, marks[0].text.as_str()), (Some([1, 2, 3]), "second\nline"));
+    assert_eq!(
+        (marks[0].color, marks[0].text.as_str()),
+        (Some([1, 2, 3]), "second\nline")
+    );
     assert!(edit.undo());
     assert_eq!(edit.marks().0[0].color, Some([255, 226, 102]));
     assert!(edit.redo());
@@ -160,7 +167,10 @@ fn undo_redo_edit_and_delete_leave_nothing_behind() {
     while edit.undo() {}
     assert!(!edit.is_dirty());
     assert!(edit.marks().0.is_empty());
-    assert!(std::sync::Arc::ptr_eq(&edit.live_document().unwrap(), edit.base_document()));
+    assert!(std::sync::Arc::ptr_eq(
+        &edit.live_document().unwrap(),
+        edit.base_document()
+    ));
 }
 
 fn foreign() -> Vec<u8> {
@@ -224,14 +234,21 @@ fn comments_from_other_apps_are_listed_changed_and_deleted_without_losing_anythi
     assert!(edit.replies(marks[1].id).is_empty() && edit.replies(marks[2].id).is_empty());
     edit.delete_mark(marks[0].id).unwrap();
     let left: Vec<String> = edit.marks().0.into_iter().map(|m| m.text).collect();
-    assert_eq!(left, ["direct too", "locked"], "the list is what a save keeps");
+    assert_eq!(
+        left,
+        ["direct too", "locked"],
+        "the list is what a save keeps"
+    );
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     let again = open(&saved);
     let texts: Vec<String> = again.marks().0.into_iter().map(|m| m.text).collect();
     assert_eq!(texts, ["direct too", "locked"]);
     let tail = &saved[base.len()..];
     assert!(contains(tail, "/Annots [10 0 R 11 0 R"));
-    assert_eq!(again.live_document().unwrap().page_links(0).unwrap().len(), 1);
+    assert_eq!(
+        again.live_document().unwrap().page_links(0).unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -240,26 +257,48 @@ fn replies_and_decisions_are_written_as_the_standard_says_and_read_back() {
     let mut edit = open(&base);
     let marks = edit.marks().0;
     // A decision without a name, made by the other app.
-    assert_eq!((marks[0].state, marks[0].state_by.as_str()), (ReviewState::Accepted, ""));
-    assert_eq!((marks[0].answers, marks[1].answers), (None, Some(marks[0].id)));
+    assert_eq!(
+        (marks[0].state, marks[0].state_by.as_str()),
+        (ReviewState::Accepted, "")
+    );
+    assert_eq!(
+        (marks[0].answers, marks[1].answers),
+        (None, Some(marks[0].id))
+    );
     let date = "D:20261223101500Z";
 
     // An answer to a reply joins the thread. So does one to a comment without an object number.
-    let second = edit.add_reply(marks[1].id, "نعم\r\nyes", " سارة ", date).unwrap();
+    let second = edit
+        .add_reply(marks[1].id, "نعم\r\nyes", " سارة ", date)
+        .unwrap();
     edit.add_reply(marks[2].id, "inside", "", date).unwrap();
-    assert!(edit.set_review_state(marks[2].id, ReviewState::Completed, "Sara", date).unwrap());
+    assert!(edit
+        .set_review_state(marks[2].id, ReviewState::Completed, "Sara", date)
+        .unwrap());
     // The same person deciding the same again changes nothing.
-    assert!(!edit.set_review_state(marks[2].id, ReviewState::Completed, "Sara", date).unwrap());
+    assert!(!edit
+        .set_review_state(marks[2].id, ReviewState::Completed, "Sara", date)
+        .unwrap());
     // On a locked comment as well: it is not changed.
     edit.add_reply(marks[3].id, "to locked", "", date).unwrap();
     // On a comment that is itself new, with an answer.
     let doc = edit.live_document().unwrap();
-    let own = edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD)).unwrap();
+    let own = edit
+        .add_mark(0, mark(&doc, 0, MarkKind::Note, WORD))
+        .unwrap();
     edit.add_reply(own, "own", "Sara", date).unwrap();
-    edit.set_review_state(own, ReviewState::Rejected, "Sara", date).unwrap();
+    edit.set_review_state(own, ReviewState::Rejected, "Sara", date)
+        .unwrap();
     let order = [
-        "old", "a reply", "نعم\nyes", "direct", "inside", "locked", "to locked",
-        "ملاحظة: check this", "own",
+        "old",
+        "a reply",
+        "نعم\nyes",
+        "direct",
+        "inside",
+        "locked",
+        "to locked",
+        "ملاحظة: check this",
+        "own",
     ];
     let check = |edit: &EditSession| {
         let marks = edit.marks().0;
@@ -268,9 +307,15 @@ fn replies_and_decisions_are_written_as_the_standard_says_and_read_back() {
         assert_eq!(marks[2].author, "سارة");
         assert_eq!(marks[2].answers, Some(marks[0].id));
         assert!(marks[2].can_edit_text && marks[2].can_delete && !marks[2].can_recolor);
-        assert_eq!((marks[3].state, marks[3].state_by.as_str()), (ReviewState::Completed, "Sara"));
+        assert_eq!(
+            (marks[3].state, marks[3].state_by.as_str()),
+            (ReviewState::Completed, "Sara")
+        );
         assert_eq!(marks[6].answers, Some(marks[5].id));
-        assert_eq!((marks[7].state, marks[8].answers), (ReviewState::Rejected, Some(marks[7].id)));
+        assert_eq!(
+            (marks[7].state, marks[8].answers),
+            (ReviewState::Rejected, Some(marks[7].id))
+        );
     };
     check(&edit);
 
@@ -282,19 +327,36 @@ fn replies_and_decisions_are_written_as_the_standard_says_and_read_back() {
     assert!(contains(tail, "(Completed set by Sara)") && contains(tail, "/F 30"));
     check(&open(&saved));
     check(&open(&edit.save_bytes(SaveMode::Compact).unwrap()));
-    assert!(open(&saved).live_document().unwrap().page_links(0).unwrap().len() == 1);
+    assert!(
+        open(&saved)
+            .live_document()
+            .unwrap()
+            .page_links(0)
+            .unwrap()
+            .len()
+            == 1
+    );
 
     // A second decision answers the first one of the same person, and is the one that counts.
     let mut again = open(&saved);
     let id = again.marks().0[3].id;
-    again.set_review_state(id, ReviewState::None, "Sara", date).unwrap();
+    again
+        .set_review_state(id, ReviewState::None, "Sara", date)
+        .unwrap();
     let marks = again.marks().0;
-    assert_eq!((marks[3].state, marks[3].state_by.as_str()), (ReviewState::None, ""));
+    assert_eq!(
+        (marks[3].state, marks[3].state_by.as_str()),
+        (ReviewState::None, "")
+    );
     let twice = again.save_bytes(SaveMode::Incremental).unwrap();
     assert_eq!(open(&twice).marks().0[3].state, ReviewState::None);
     // Taken back before saving: nothing of it is written.
-    again.set_review_state(id, ReviewState::Accepted, "Sara", date).unwrap();
-    again.set_review_state(id, ReviewState::Completed, "Sara", date).unwrap();
+    again
+        .set_review_state(id, ReviewState::Accepted, "Sara", date)
+        .unwrap();
+    again
+        .set_review_state(id, ReviewState::Completed, "Sara", date)
+        .unwrap();
     assert_eq!(again.marks().0[3].state, ReviewState::Completed);
     let tail = again.save_bytes(SaveMode::Incremental).unwrap()[saved.len()..].to_vec();
     assert!(!contains(&tail, "/StateModel"));
@@ -319,9 +381,8 @@ fn replies_and_decisions_are_written_as_the_standard_says_and_read_back() {
 
 #[test]
 fn strange_answers_never_hide_a_comment() {
-    let note = |n: &str| {
-        format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] /Contents (c) {n} >>")
-    };
+    let note =
+        |n: &str| format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] /Contents (c) {n} >>");
     let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -346,7 +407,9 @@ fn strange_answers_never_hide_a_comment() {
     let mut edit = open(&pdf(&objects));
     let marks = edit.marks().0;
     assert_eq!(marks.len(), 6);
-    assert!(marks.iter().all(|m| m.answers.is_none() && m.state == ReviewState::None));
+    assert!(marks
+        .iter()
+        .all(|m| m.answers.is_none() && m.state == ReviewState::None));
     edit.add_reply(marks[0].id, "r", "", "").unwrap();
     let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
     assert_eq!(again.marks().0.len(), 7);
@@ -358,11 +421,18 @@ fn a_decision_about_a_new_reply_can_be_saved() {
     let first = edit.marks().0[0].id;
     let date = "D:20261223101500Z";
     let reply = edit.add_reply(first, "done", "Sara", date).unwrap();
-    assert!(edit.set_review_state(reply, ReviewState::Completed, "Sara", date).unwrap());
+    assert!(edit
+        .set_review_state(reply, ReviewState::Completed, "Sara", date)
+        .unwrap());
     edit.live_document().unwrap();
     for mode in [SaveMode::Incremental, SaveMode::Compact] {
         let again = open(&edit.save_bytes(mode).unwrap());
-        let mark = again.marks().0.into_iter().find(|m| m.text == "done").unwrap();
+        let mark = again
+            .marks()
+            .0
+            .into_iter()
+            .find(|m| m.text == "done")
+            .unwrap();
         assert_eq!(mark.state, ReviewState::Completed);
     }
 }
@@ -376,10 +446,14 @@ fn a_decision_is_recorded_under_the_name_of_who_made_it() {
         let mark = edit.marks().0.remove(0);
         (mark.state, mark.state_by)
     };
-    assert!(edit.set_review_state(id, ReviewState::Accepted, "Omar", date).unwrap());
+    assert!(edit
+        .set_review_state(id, ReviewState::Accepted, "Omar", date)
+        .unwrap());
     let mut edit = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
     let id = edit.marks().0[0].id;
-    assert!(!edit.set_review_state(id, ReviewState::Accepted, "Omar", date).unwrap());
+    assert!(!edit
+        .set_review_state(id, ReviewState::Accepted, "Omar", date)
+        .unwrap());
     for state in [ReviewState::Rejected, ReviewState::Accepted] {
         assert!(edit.set_review_state(id, state, " Sara ", date).unwrap());
         assert_eq!(said(&edit), (state, "Sara".into()));
@@ -387,7 +461,9 @@ fn a_decision_is_recorded_under_the_name_of_who_made_it() {
     let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
     assert_eq!(said(&again), (ReviewState::Accepted, "Sara".into()));
     // A canceled comment is written the way the standard spells it.
-    assert!(edit.set_review_state(id, ReviewState::Cancelled, "Sara", date).unwrap());
+    assert!(edit
+        .set_review_state(id, ReviewState::Cancelled, "Sara", date)
+        .unwrap());
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     assert!(contains(&saved, "/State (Cancelled)"));
     assert_eq!(said(&open(&saved)), (ReviewState::Cancelled, "Sara".into()));
@@ -403,31 +479,43 @@ fn taking_a_decision_back_leaves_those_of_others() {
         (mark.state, mark.state_by)
     };
     let omar = (ReviewState::Accepted, "Omar".to_string());
-    assert!(edit.set_review_state(id, ReviewState::Accepted, "Omar", date).unwrap());
+    assert!(edit
+        .set_review_state(id, ReviewState::Accepted, "Omar", date)
+        .unwrap());
     // Both before anything is saved, and with Omar's in the file.
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     for mut edit in [edit, open(&saved)] {
         let id = edit.marks().0[2].id;
-        assert!(!edit.set_review_state(id, ReviewState::None, "Sara", date).unwrap());
-        assert!(edit.set_review_state(id, ReviewState::Accepted, "Sara", date).unwrap());
+        assert!(!edit
+            .set_review_state(id, ReviewState::None, "Sara", date)
+            .unwrap());
+        assert!(edit
+            .set_review_state(id, ReviewState::Accepted, "Sara", date)
+            .unwrap());
         let both = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
         assert_eq!(said(&both), (ReviewState::Accepted, "Sara".into()));
         // Sara takes it back, at once or after saving.
         for mut edit in [edit, both] {
             let id = edit.marks().0[2].id;
-            assert!(edit.set_review_state(id, ReviewState::None, "Sara", date).unwrap());
+            assert!(edit
+                .set_review_state(id, ReviewState::None, "Sara", date)
+                .unwrap());
             assert_eq!(said(&edit), omar);
-            assert_eq!(said(&open(&edit.save_bytes(SaveMode::Incremental).unwrap())), omar);
-            assert_eq!(said(&open(&edit.save_bytes(SaveMode::Compact).unwrap())), omar);
+            assert_eq!(
+                said(&open(&edit.save_bytes(SaveMode::Incremental).unwrap())),
+                omar
+            );
+            assert_eq!(
+                said(&open(&edit.save_bytes(SaveMode::Compact).unwrap())),
+                omar
+            );
         }
     }
 }
 
 #[test]
 fn what_the_list_shows_is_what_a_save_keeps() {
-    let text = |more: &str| {
-        format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] {more} >>")
-    };
+    let text = |more: &str| format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] {more} >>");
     let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
     let bytes = pdf(&[
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -450,22 +538,38 @@ fn what_the_list_shows_is_what_a_save_keeps() {
     };
     let mut edit = open(&bytes);
     let marks = edit.marks().0;
-    let shown = ["first", "to the decision", "to the hidden one", "grouped", "other"];
+    let shown = [
+        "first",
+        "to the decision",
+        "to the hidden one",
+        "grouped",
+        "other",
+    ];
     assert_eq!(texts(&edit), shown);
     assert_eq!(marks[0].state, ReviewState::Accepted);
     assert!(marks[1..3].iter().all(|m| m.answers == Some(marks[0].id)));
     for (i, m) in marks.iter().enumerate() {
-        let reply = edit.add_reply(m.id, &format!("new {i}"), "Sara", "").unwrap();
-        edit.set_review_state(m.id, ReviewState::Rejected, "Sara", "").unwrap();
-        edit.set_review_state(reply, ReviewState::Completed, "Sara", "").unwrap();
+        let reply = edit
+            .add_reply(m.id, &format!("new {i}"), "Sara", "")
+            .unwrap();
+        edit.set_review_state(m.id, ReviewState::Rejected, "Sara", "")
+            .unwrap();
+        edit.set_review_state(reply, ReviewState::Completed, "Sara", "")
+            .unwrap();
     }
     assert_eq!(texts(&edit).len(), 10);
-    assert_eq!(texts(&open(&edit.save_bytes(SaveMode::Incremental).unwrap())), texts(&edit));
+    assert_eq!(
+        texts(&open(&edit.save_bytes(SaveMode::Incremental).unwrap())),
+        texts(&edit)
+    );
     assert_eq!(edit.replies(marks[0].id).len(), 7);
     edit.delete_mark(marks[0].id).unwrap();
     assert_eq!(texts(&edit), ["other", "new 4"]);
     for mode in [SaveMode::Incremental, SaveMode::Compact] {
-        assert_eq!(texts(&open(&edit.save_bytes(mode).unwrap())), ["other", "new 4"]);
+        assert_eq!(
+            texts(&open(&edit.save_bytes(mode).unwrap())),
+            ["other", "new 4"]
+        );
     }
     assert!(edit.undo());
     assert_eq!(texts(&edit).len(), 10);
@@ -484,10 +588,16 @@ fn turned_and_cropped_pages_put_marks_where_they_are_seen() {
         ]);
         let mut edit = open(&bytes);
         let doc = edit.live_document().unwrap();
-        edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
-        edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD)).unwrap();
+        edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD))
+            .unwrap();
+        edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD))
+            .unwrap();
         for m in edit.marks().0 {
-            let r = edit.live_document().unwrap().quad_display(0, &m.quads[0]).unwrap();
+            let r = edit
+                .live_document()
+                .unwrap()
+                .quad_display(0, &m.quads[0])
+                .unwrap();
             assert!(
                 (r.x - WORD.x).abs() < 0.01
                     && (r.y - WORD.y).abs() < 0.01
@@ -503,11 +613,13 @@ fn turned_and_cropped_pages_put_marks_where_they_are_seen() {
 fn marks_follow_their_pages_and_blank_pages_can_be_marked() {
     let mut edit = open(&simple());
     let doc = edit.live_document().unwrap();
-    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD))
+        .unwrap();
     edit.insert_blank_pages(0, 1, PageSize::A4).unwrap();
     assert_eq!(edit.marks().0[0].page, 1);
     let doc = edit.live_document().unwrap();
-    edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD)).unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD))
+        .unwrap();
     edit.rotate_pages(&[1], 90).unwrap();
     for mode in [SaveMode::Incremental, SaveMode::Compact] {
         let again = open(&edit.save_bytes(mode).unwrap());
@@ -533,7 +645,10 @@ fn a_file_saved_many_times_still_opens_with_every_mark() {
         edit.add_mark(0, m).unwrap();
         bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
     }
-    let marks = EditSession::open(bytes, Limits::attachment()).unwrap().marks().0;
+    let marks = EditSession::open(bytes, Limits::attachment())
+        .unwrap()
+        .marks()
+        .0;
     let texts: Vec<String> = marks.into_iter().map(|m| m.text).collect();
     assert_eq!(texts, (0..40).map(|i| i.to_string()).collect::<Vec<_>>());
 }
@@ -541,17 +656,15 @@ fn a_file_saved_many_times_still_opens_with_every_mark() {
 #[test]
 fn a_damaged_file_is_marked_in_a_repaired_copy() {
     let mut bytes = foreign();
-    let at = bytes
-        .windows(9)
-        .rposition(|w| w == b"startxref")
-        .unwrap();
+    let at = bytes.windows(9).rposition(|w| w == b"startxref").unwrap();
     bytes.truncate(at);
     bytes.extend_from_slice(b"startxref\n99999999\n%%EOF\n");
     let Ok(mut edit) = EditSession::open(bytes, Limits::standalone()) else {
         panic!("this damaged file opens for reading");
     };
     let doc = edit.live_document().unwrap();
-    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD))
+        .unwrap();
     assert!(edit.was_repaired());
     let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
     assert_eq!(again.marks().0.len(), 5);
@@ -588,7 +701,8 @@ fn a_highlight_keeps_the_page_ready_for_dark_reading() {
     let mut edit = open(&simple());
     let doc = edit.live_document().unwrap();
     assert!(!doc.page_text(0).unwrap().complex_paint);
-    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD))
+        .unwrap();
     let live = edit.live_document().unwrap();
     let text = live.page_text(0).unwrap();
     assert!(!text.complex_paint);
@@ -671,7 +785,11 @@ fn every_kind_of_signature_is_placed_saved_moved_and_kept() {
         assert!(kept == *art);
         let (w, h) = art.size().unwrap();
         assert!(w > 1.0 && h >= 1.0);
-        assert!(Document::open(art.page(Limits::standalone()).unwrap(), Limits::standalone()).is_ok());
+        assert!(Document::open(
+            art.page(Limits::standalone()).unwrap(),
+            Limits::standalone()
+        )
+        .is_ok());
 
         let base = simple();
         let mut edit = open(&base);
@@ -688,7 +806,10 @@ fn every_kind_of_signature_is_placed_saved_moved_and_kept() {
         assert!(saved.starts_with(&base));
         assert!(contains(&saved[base.len()..], "/Subtype /Stamp"));
         for word in ["/ByteRange", "/FT /Sig"] {
-            assert!(!contains(&saved[base.len()..], word), "it is only a picture");
+            assert!(
+                !contains(&saved[base.len()..], word),
+                "it is only a picture"
+            );
         }
         let mut again = open(&saved);
         let mark = again.marks().0.remove(0);
@@ -706,7 +827,11 @@ fn every_kind_of_signature_is_placed_saved_moved_and_kept() {
         assert!(twice.starts_with(&saved));
         let last = open(&twice);
         let mark = last.marks().0.remove(0);
-        let r = last.live_document().unwrap().quad_display(0, &mark.quads[0]).unwrap();
+        let r = last
+            .live_document()
+            .unwrap()
+            .quad_display(0, &mark.quads[0])
+            .unwrap();
         assert!((r.x - 200.0).abs() < 0.1 && (r.y - 100.0).abs() < 0.1);
         assert!((r.w - 140.0).abs() < 0.1 && (r.h - 48.0).abs() < 0.1);
         assert!(again.undo());
@@ -744,10 +869,26 @@ fn an_empty_or_unwritable_signature_is_refused() {
 #[test]
 fn a_photo_taken_sideways_stands_upright() {
     let plain = wathaeq_core::encode_jpeg(16, 8, &[200; 16 * 8 * 4], 90).unwrap();
-    for (big, turn, size) in [(true, 6, (8., 16.)), (false, 8, (8., 16.)), (true, 3, (16., 8.))] {
+    for (big, turn, size) in [
+        (true, 6, (8., 16.)),
+        (false, 8, (8., 16.)),
+        (true, 3, (16., 8.)),
+    ] {
         let mut exif = b"Exif\0\0".to_vec();
-        let n16 = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
-        let n32 = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let n16 = |v: u16| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let n32 = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
         exif.extend(if big { b"MM" } else { b"II" });
         exif.extend(n16(42));
         exif.extend(n32(8));
@@ -782,7 +923,11 @@ fn clear_png(w: u32, h: u32) -> Vec<u8> {
 #[test]
 fn a_page_with_a_clear_signature_picture_still_opens() {
     let art = Arc::new(SignPicture::image(clear_png(1000, 400), Limits::attachment()).unwrap());
-    let preview = Document::open(art.page(Limits::attachment()).unwrap(), Limits::attachment()).unwrap();
+    let preview = Document::open(
+        art.page(Limits::attachment()).unwrap(),
+        Limits::attachment(),
+    )
+    .unwrap();
     let base = simple();
     let mut edit = open(&base);
     let quad = edit.live_document().unwrap().display_quad(0, WORD).unwrap();
@@ -851,7 +996,7 @@ fn exchange_keeps_geometry_unicode_and_undo_across_reopen() {
         source.add_mark(0, m).unwrap();
     }
     for fdf in [false, true] {
-        let bytes = export(&source.marks().0, fdf).unwrap();
+        let bytes = export(&source, &source.marks().0, fdf).unwrap().bytes;
         let mut target = open(&base);
         assert_eq!(import(&mut target, &bytes).unwrap(), 4);
         assert_eq!(import(&mut target, &bytes).unwrap(), 0);

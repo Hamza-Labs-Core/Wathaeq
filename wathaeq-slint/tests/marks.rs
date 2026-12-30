@@ -170,20 +170,19 @@ fn key(ui: &ViewerWindow, text: impl Into<SharedString>) {
     let text = text.into();
     ui.window()
         .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-    ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
 }
 
 fn with_keys(ui: &ViewerWindow, held: &[Key], text: &str) {
     for k in held {
-        ui.window().dispatch_event(WindowEvent::KeyPressed {
-            text: (*k).into(),
-        });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: (*k).into() });
     }
     key(ui, text);
     for k in held {
-        ui.window().dispatch_event(WindowEvent::KeyReleased {
-            text: (*k).into(),
-        });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: (*k).into() });
     }
 }
 
@@ -235,7 +234,11 @@ fn a_selection_is_marked_listed_undone_and_saved_in_both_languages() {
             assert_eq!(marks.get_cards().row_count(), OWN + 1, "{lang}");
             let card = marks.get_cards().row_data(OWN).unwrap();
             assert_eq!((card.kind, card.page), (1, 0));
-            assert_eq!(card.excerpt.as_str(), text, "the word that was dragged over");
+            assert_eq!(
+                card.excerpt.as_str(),
+                text,
+                "the word that was dragged over"
+            );
             assert!(ui.get_dirty());
 
             ui.invoke_organize_undo();
@@ -273,13 +276,19 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         assert!(ui.get_inline_editor_focused(), "ready to type");
         let apart = height_of(ui.window(), "Comment text") - height_of(ui.window(), "Delete");
         // The rows with the decisions and the colours are between them.
-        assert!((60. ..170.).contains(&apart), "the editor is one block: {apart}");
+        assert!(
+            (60. ..170.).contains(&apart),
+            "the editor is one block: {apart}"
+        );
         for c in "Ask about مبلغ".chars() {
             key(&ui, c);
         }
         // Saving keeps what is being typed.
         with_keys(&ui, &[Key::Control], "s");
-        assert_eq!(marks.get_cards().row_data(OWN).unwrap().text, "Ask about مبلغ");
+        assert_eq!(
+            marks.get_cards().row_data(OWN).unwrap().text,
+            "Ask about مبلغ"
+        );
         let mut again = Session::open(saved.borrow().last().unwrap().clone()).unwrap();
         assert_eq!(again.comments()[OWN].text, "Ask about مبلغ");
 
@@ -298,10 +307,25 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
 fn a_comment_is_answered_and_marked_as_done() {
     for (lang, rtl, reply, add, leave, done, canceled, field) in [
         (
-            "en", false, "Reply", "Add the reply", "Leave the reply", "Completed", "Canceled",
+            "en",
+            false,
+            "Reply",
+            "Add the reply",
+            "Leave the reply",
+            "Completed",
+            "Canceled",
             "Reply text",
         ),
-        ("ar", true, "رد", "إضافة الرد", "ترك الرد", "مكتمل", "ملغى", "نص الرد"),
+        (
+            "ar",
+            true,
+            "رد",
+            "إضافة الرد",
+            "ترك الرد",
+            "مكتمل",
+            "ملغى",
+            "نص الرد",
+        ),
     ] {
         on_ui_thread(move || {
             let (ui, saved) = window(agreement(lang), "Agreement.pdf", rtl);
@@ -314,7 +338,10 @@ fn a_comment_is_answered_and_marked_as_done() {
             click(ui.window(), reply);
             pump();
             assert!(marks.get_replying() && ui.get_inline_editor_focused());
-            assert_eq!((card(OWN).text.as_str(), marks.get_draft().as_str()), ("Check it", ""));
+            assert_eq!(
+                (card(OWN).text.as_str(), marks.get_draft().as_str()),
+                ("Check it", "")
+            );
             // Escape leaves nothing behind.
             type_words(&ui, "no");
             key(&ui, Key::Escape);
@@ -380,7 +407,10 @@ fn a_comment_is_answered_and_marked_as_done() {
                 key(&ui, Key::Escape);
                 pump();
                 let (draft, count) = (marks.get_draft(), marks.get_cards().row_count());
-                assert!(!marks.get_replying(), "still replying: {draft:?}, {count} cards");
+                assert!(
+                    !marks.get_replying(),
+                    "still replying: {draft:?}, {count} cards"
+                );
                 assert_eq!(count, OWN + 2, "the reply was kept: {draft:?}");
                 assert_eq!(marks.get_selected(), OWN as i32);
                 // The page has the keyboard again: its Escape lets the comment go.
@@ -459,7 +489,14 @@ fn free_areas_and_keyboard_notes_do_not_need_text() {
         assert_eq!(marks.get_cards().row_count(), OWN + 5);
         // A click finds the topmost mark and selects it.
         assert!(marks.invoke_pick(0, 30., 30.));
-        assert_eq!(marks.get_cards().row_data(marks.get_selected() as usize).unwrap().kind, 3);
+        assert_eq!(
+            marks
+                .get_cards()
+                .row_data(marks.get_selected() as usize)
+                .unwrap()
+                .kind,
+            3
+        );
         assert!(!marks.invoke_pick(0, 300., 5.));
         assert_eq!(marks.get_selected(), -1);
         // Turning the view moves nothing in the file.
@@ -522,8 +559,7 @@ fn closing_asks_about_comments_and_about_the_signature() {
     on_ui_thread(|| {
         let close = |ui: &ViewerWindow| ui.window().dispatch_event(WindowEvent::CloseRequested);
         let (ui, saved) = window(agreement("en"), "Agreement.pdf", false);
-        ui.global::<Markup>()
-            .invoke_free(0, 1, 20., 20., 90., 40.);
+        ui.global::<Markup>().invoke_free(0, 1, 20., 20., 90., 40.);
         close(&ui);
         assert!(ui.window().is_visible());
         let question = ui.global::<CloseQuestion>();
@@ -598,7 +634,14 @@ fn screenshots() {
             assert_eq!(marks.get_cards().row_count(), OWN + 4);
             let note = marks.get_selected();
             marks.invoke_reply(note);
-            marks.set_draft(if rtl { "نعم، شامل" } else { "Yes, it does" }.into());
+            marks.set_draft(
+                if rtl {
+                    "نعم، شامل"
+                } else {
+                    "Yes, it does"
+                }
+                .into(),
+            );
             marks.invoke_commit();
             marks.invoke_select(note);
             marks.invoke_set_state(note, 3);
@@ -816,6 +859,67 @@ fn filtered_rows_edit_the_right_comment_and_share_only_matches() {
             m.invoke_remove(0);
             assert_eq!(m.get_cards().row_count(), 0);
             ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn an_export_says_how_many_comments_are_not_in_the_file() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            // The agreement has a highlight and typed text, which no export takes along.
+            let (ui, _) = window(agreement("en"), "Agreement.pdf", rtl);
+            let m = ui.global::<Markup>();
+            m.set_author("Sara".into());
+            m.invoke_place_note(0, -1., -1.);
+            m.set_draft("Check it".into());
+            m.invoke_commit();
+            assert_eq!(m.get_cards().row_count(), OWN + 1);
+            let all = if rtl {
+                "حُفظت التعليقات"
+            } else {
+                "Comments saved"
+            };
+            for (mode, ending) in [(1, "xfdf"), (1, "fdf"), (1, "json"), (3, "annot.json")] {
+                let name = format!("wathaeq-left-out-{}-{rtl}.{ending}", std::process::id());
+                let path = std::env::temp_dir().join(name);
+                let share = || m.invoke_exchange(mode, path.to_str().unwrap().into());
+
+                m.set_filter_kind(0);
+                m.invoke_refilter();
+                share();
+                let said = ui.get_status();
+                assert_ne!(said, all, "{ending}");
+                let expected = if rtl {
+                    "عدد التعليقات المحفوظة: 2. عدد التعليقات التي لم تُحفظ لأن هذا التصدير لا يدعمها: 1."
+                } else {
+                    "Comments saved: 2. Left out because this export does not support them: 1."
+                };
+                assert_eq!(said, expected, "{ending}");
+                assert_eq!(ui.get_error_text(), "");
+                std::fs::remove_file(&path).unwrap();
+
+                // Only the note.
+                m.set_filter_kind(4);
+                m.invoke_refilter();
+                share();
+                assert_eq!(ui.get_status(), all, "{ending}");
+                std::fs::remove_file(&path).unwrap();
+
+                // Only the typed text: there is nothing to write.
+                m.set_filter_kind(5);
+                m.invoke_refilter();
+                share();
+                assert_ne!(ui.get_status(), all, "{ending}");
+                let expected = if rtl {
+                    "لم يُحفظ أي تعليق. عدد التعليقات التي لا يدعمها هذا التصدير: 1."
+                } else {
+                    "No comments were saved. Comments that this export does not support: 1."
+                };
+                assert_eq!(ui.get_error_text(), expected, "{ending}");
+                assert!(!path.exists(), "{ending}");
+            }
+            let _ = ui.hide();
         }
     });
 }
