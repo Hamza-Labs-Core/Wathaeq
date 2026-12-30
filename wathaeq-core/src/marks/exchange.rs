@@ -7,17 +7,23 @@
 use super::*;
 mod web;
 use crate::publication::traced;
-use drawing::{corners, directed, join, pairs, MAX_POINTS};
+use drawing::{append, corners, directed, pairs, MAX_POINTS};
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt::Write;
-pub use web::export_web;
+pub use web::{export_web, export_web_session};
 
 /// Maximum size of an interchange file, on disk.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Every comment can come with a decision.
 const MAX_ITEMS: usize = 2 * MAX_LISTED_MARKS;
+/// Most XML nodes in a file, read or written.
+const MAX_XFDF_NODES: usize = 100_000;
+/// Room for a comment of [`MAX_MARK_TEXT`] characters in any encoding, with the mark before it.
+const MAX_FDF_TEXT_BYTES: usize = 4 * MAX_MARK_TEXT + 8;
+/// Room for a name, an author, a date or a decision.
+const MAX_FDF_META_BYTES: usize = 16 * 1024;
 /// Longest text of a stamp that is transferred, in characters.
 const MAX_STAMP: usize = 1_000;
 /// Longest name of an annotation that is kept, in characters.
@@ -55,14 +61,20 @@ pub struct Export {
 struct Item {
     /// Stays the same in every file and in the document. Empty when a file gives none.
     name: String,
+    /// The name was given to it, and not made up out of what it says.
+    named: bool,
     page: usize,
     /// The name of the comment that this is a reply to, or a decision about.
     answers: Option<String>,
+    /// It is no comment, but says what was decided about one.
+    decision: bool,
+    /// `None` for what is not known here, and for the check mark one person gives a comment for
+    /// themselves.
     state: Option<ReviewState>,
     /// The quads are empty for drawings and for replies out of a file.
     mark: NewMark,
     /// Its points are page coordinates here.
-    drawing: Option<Drawing>,
+    drawing: Option<StoredDrawing>,
 }
 
 pub(crate) fn escape(s: &str) -> String {
@@ -161,6 +173,8 @@ impl Item {
         let key = Key {
             page: self.page,
             kind,
+            color: self.mark.color,
+            fill: self.drawing.as_ref().and_then(|d| d.fill),
             closed,
             starts,
             count: coords.len(),
@@ -175,6 +189,8 @@ impl Item {
 struct Key {
     page: usize,
     kind: MarkKind,
+    color: [u8; 3],
+    fill: Option<[u8; 3]>,
     closed: bool,
     starts: Vec<usize>,
     count: usize,
@@ -198,11 +214,70 @@ impl Names {
     }
 }
 
+/// The name that an annotation was given.
+#[derive(Debug, Clone)]
+struct Own {
+    name: String,
+    /// The same in every way that files write it.
+    iri: String,
+}
+impl Own {
+    fn of(item: &Item) -> Option<Self> {
+        let name = plain(base(&item.name));
+        let fits = item.named && !name.trim().is_empty() && name.chars().count() <= MAX_NAME;
+        fits.then(|| Self {
+            iri: web::iri(&name),
+            name,
+        })
+    }
+
+    /// Whether both can be the name of one annotation. One of them may have got a number, see
+    /// [`Names::take`].
+    fn agrees(&self, other: &Self) -> bool {
+        let numbered = |long: &str, short: &str| {
+            let rest = long.strip_prefix(short).and_then(|r| r.strip_prefix('.'));
+            rest.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        self.iri == other.iri
+            || numbered(&self.name, &other.name)
+            || numbered(&other.name, &self.name)
+    }
+}
+
+/// What looks the same in the document, by where it is, with its name.
+type Known<T> = Vec<(T, Option<Own>, MarkId)>;
+
+/// The one of `known` that a comment of a file is, if any. The one with its name comes first, and
+/// one with another name is never it. `claimed` has the names in the file of those found before,
+/// so that two comments of a file do not become one.
+fn find_same<T>(
+    known: &[(T, Option<Own>, MarkId)],
+    own: Option<&Own>,
+    claimed: &mut HashMap<MarkId, String>,
+    near: impl Fn(&T) -> bool,
+) -> Option<MarkId> {
+    let Some(own) = own else {
+        return known.iter().find(|(at, ..)| near(at)).map(|k| k.2);
+    };
+    let free = |id: &MarkId| claimed.get(id).is_none_or(|iri| *iri == own.iri);
+    let exact = known.iter().find(|(at, name, id)| {
+        name.as_ref().is_some_and(|name| name.iri == own.iri) && free(id) && near(at)
+    });
+    let found = exact.or_else(|| {
+        known.iter().find(|(at, name, id)| {
+            name.as_ref().is_none_or(|name| name.agrees(own)) && free(id) && near(at)
+        })
+    });
+    let id = found?.2;
+    claimed.entry(id).or_insert_with(|| own.iri.clone());
+    Some(id)
+}
+
 /// What the list of comments does not say about one of them.
 #[derive(Default)]
 struct Facts {
     name: String,
-    drawing: Option<(MarkKind, Drawing)>,
+    drawing: Option<(MarkKind, StoredDrawing)>,
     /// The words and the place of a stamp.
     stamp: Option<(String, Quad)>,
 }
@@ -210,7 +285,7 @@ struct Facts {
 impl Facts {
     fn new(added: &Added) -> Self {
         let mark = &added.mark;
-        let place = |d: &Drawing| Drawing {
+        let place = |d: &StoredDrawing| StoredDrawing {
             points: d.placed(mark.kind, quads_bounds(&mark.quads)),
             ..d.clone()
         };
@@ -331,13 +406,15 @@ fn item(m: &Mark, facts: Facts) -> Option<Item> {
         drawing = Some(path);
     } else if let Some((words, quad)) = facts.stamp {
         (mark.kind, mark.text, mark.quads) = (MarkKind::Stamp, words, vec![quad]);
-    } else if !markup && !(m.kind == MarkKind::Stamp && m.size.is_some()) {
+    } else if !markup && !(m.kind == MarkKind::Stamp && !m.text.trim().is_empty()) {
         return None;
     }
     let mut item = Item {
         name: plain(&facts.name),
+        named: true,
         page: m.page,
         answers: None,
+        decision: false,
         state: None,
         mark,
         drawing,
@@ -348,6 +425,7 @@ fn item(m: &Mark, facts: Facts) -> Option<Item> {
         let seen = format!("{key:?}{}{}", numbers(coords.into_iter(), " "), m.date);
         let digest = format!("{:x}", Sha256::digest(seen));
         item.name = format!("wathaeq-{}", &digest[..24]);
+        item.named = false;
     }
     Some(item)
 }
@@ -392,8 +470,10 @@ fn collect(
             let text = m.state.sentence(&author);
             Item {
                 name: names.take(&format!("{}-state", item.name)),
+                named: true,
                 page: m.page,
                 answers: Some(item.name.clone()),
+                decision: true,
                 state: Some(m.state),
                 mark: threads::beside(quads_bounds(&m.quads), text, &author, ""),
                 drawing: None,
@@ -419,37 +499,86 @@ fn counted(format: &'static str, run: impl FnOnce() -> Result<Export>) -> Result
     })
 }
 
-/// Export the listed comments of `edit` in display order, as FDF or as XFDF. Fails for an empty
-/// list. Comments that cannot be transferred are counted in [`Export::skipped`].
-pub fn export(edit: &EditSession, rows: &[Mark], fdf: bool) -> Result<Export> {
+/// The listed notes and text markup without their names, as a list alone tells them. Fails when
+/// there are none.
+fn basics(rows: &[Mark]) -> Result<Vec<Item>> {
+    let listed = |m: &&Mark| {
+        let markup = m.kind == MarkKind::Note || marks_text(m.kind);
+        markup && m.answers.is_none()
+    };
+    let items: Option<Vec<Item>> = rows
+        .iter()
+        .filter(listed)
+        .map(|m| {
+            let mut item = item(m, Facts::default())?;
+            item.name.clear();
+            (1..=4096).contains(&item.mark.quads.len()).then_some(item)
+        })
+        .collect();
+    items.filter(|items| !items.is_empty()).ok_or_else(bad)
+}
+
+/// Export the listed notes and text markup in display order, as FDF or as XFDF. Fails when there
+/// are none. Everything else is left out without a word: use [`export_session`] for replies,
+/// decisions, drawings and stamps, and to learn how many comments are not in the file.
+pub fn export(rows: &[Mark], fdf: bool) -> Result<Vec<u8>> {
+    traced(if fdf { "fdf" } else { "xfdf" }, "export", || {
+        document(&basics(rows)?, fdf)
+    })
+}
+
+/// Export the listed comments of `edit` in display order, as FDF or as XFDF, with replies,
+/// decisions, drawings and stamps. Fails for an empty list. Comments that cannot be transferred
+/// are counted in [`Export::skipped`].
+pub fn export_session(edit: &EditSession, rows: &[Mark], fdf: bool) -> Result<Export> {
     counted(if fdf { "fdf" } else { "xfdf" }, || {
         let (items, exported) = collect(edit, rows, |_| true)?;
-        let write: fn(&mut String, &Item) = if fdf { write_fdf } else { write_xfdf };
-        let (head, tail) = if fdf {
-            (
-                "%FDF-1.2\n1 0 obj\n<< /FDF << /Annots [\n",
-                "] >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
-            )
-        } else {
-            (
-                r#"<?xml version="1.0" encoding="UTF-8"?><xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve"><annots>"#,
-                "</annots></xfdf>",
-            )
-        };
-        let mut out = String::from(head);
-        for item in &items {
-            write(&mut out, item);
-            if out.len() > MAX_BYTES - 100 {
-                return Err(bad());
-            }
-        }
-        out.push_str(tail);
         Ok(Export {
-            bytes: out.into_bytes(),
+            bytes: document(&items, fdf)?,
             exported,
             skipped: rows.len() - exported,
         })
     })
+}
+
+/// How many XML nodes [`write_xfdf`] makes of an item.
+fn nodes(item: &Item) -> usize {
+    let path = match (&item.drawing, item.mark.kind) {
+        (Some(drawing), MarkKind::Ink) => 1 + 2 * (drawing.starts.len() + 1),
+        (Some(_), MarkKind::Other) => 2,
+        _ => 0,
+    };
+    2 + usize::from(!item.mark.text.is_empty()) + path
+}
+
+fn document(items: &[Item], fdf: bool) -> Result<Vec<u8>> {
+    let write: fn(&mut String, &Item) = if fdf { write_fdf } else { write_xfdf };
+    let (head, tail) = if fdf {
+        (
+            "%FDF-1.2\n1 0 obj\n<< /FDF << /Annots [\n",
+            "] >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        )
+    } else {
+        (
+            r#"<?xml version="1.0" encoding="UTF-8"?><xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve"><annots>"#,
+            "</annots></xfdf>",
+        )
+    };
+    let mut out = String::from(head);
+    // The reader also counts the document that the two elements above are in.
+    let mut count = 3;
+    for item in items {
+        count += nodes(item);
+        if !fdf && count > MAX_XFDF_NODES {
+            return Err(bad());
+        }
+        write(&mut out, item);
+        if out.len() > MAX_BYTES - 100 {
+            return Err(bad());
+        }
+    }
+    out.push_str(tail);
+    Ok(out.into_bytes())
 }
 
 fn write_fdf(out: &mut String, item: &Item) {
@@ -463,15 +592,17 @@ fn write_fdf(out: &mut String, item: &Item) {
     };
     write!(
         out,
-        "<< /Type /Annot /Subtype /{subtype} /Page {} /Rect [{}] /C [{}] /NM {} /T {} /Contents {}",
+        "<< /Type /Annot /Subtype /{subtype} /Page {} /Rect [{}] /C [{}] /T {} /Contents {}",
         item.page,
         numbers(item.frame().into_iter(), " "),
         color(mark.color),
-        hex(&item.name),
         hex(&mark.author),
         hex(&mark.text),
     )
     .unwrap();
+    if !item.name.is_empty() {
+        write!(out, " /NM {}", hex(&item.name)).unwrap();
+    }
     if !mark.date.is_empty() {
         write!(out, " /M {}", hex(&mark.date)).unwrap();
     }
@@ -553,14 +684,16 @@ fn write_xfdf(out: &mut String, item: &Item) {
     };
     write!(
         out,
-        r#"<{tag} page="{}" rect="{}" color="{}" flags="{flags}" name="{}" title="{}""#,
+        r#"<{tag} page="{}" rect="{}" color="{}" flags="{flags}" title="{}""#,
         item.page,
         numbers(item.frame().into_iter(), ","),
         color(mark.color),
-        escape(&item.name),
         escape(&mark.author),
     )
     .unwrap();
+    if !item.name.is_empty() {
+        write!(out, r#" name="{}""#, escape(&item.name)).unwrap();
+    }
     if !mark.date.is_empty() {
         write!(out, r#" date="{}""#, escape(&mark.date)).unwrap();
     }
@@ -637,7 +770,7 @@ fn rgb(s: &str) -> Option<[u8; 3]> {
 }
 
 /// The path of an XFDF element. `None` when it has none that can be drawn here.
-fn xfdf_drawing(n: roxmltree::Node<'_, '_>, tag: &str) -> Option<(MarkKind, Drawing)> {
+fn xfdf_drawing(n: roxmltree::Node<'_, '_>, tag: &str) -> Option<(MarkKind, StoredDrawing)> {
     let points = |s: &str| Some(pairs(&floats(s, 2 * MAX_POINTS + 2)?));
     let number = |key: &str| n.attribute(key).and_then(|s| s.trim().parse::<f64>().ok());
     let child = |tag: &str| n.children().find(|c| c.has_tag_name(tag));
@@ -645,14 +778,18 @@ fn xfdf_drawing(n: roxmltree::Node<'_, '_>, tag: &str) -> Option<(MarkKind, Draw
     let mut starts = Vec::new();
     let (kind, points) = match tag {
         "ink" => {
-            let strokes: Option<Vec<_>> = child("inklist")?
-                .children()
-                .filter(|c| c.has_tag_name("gesture"))
-                .map(|c| points(c.text().unwrap_or_default()))
-                .collect();
-            let (points, further) = join(strokes?);
-            starts = further;
-            (MarkKind::Ink, points)
+            let mut path = Vec::new();
+            let list = child("inklist")?;
+            let gestures = list.children().filter(|c| c.has_tag_name("gesture"));
+            // Reading stops with the first point too many.
+            for gesture in gestures.take(MAX_POINTS + 1) {
+                let room = MAX_POINTS - path.len();
+                let stroke = floats(gesture.text().unwrap_or_default(), 2 * (room + 1))?;
+                if !append(&mut path, &mut starts, pairs(&stroke)) {
+                    return None;
+                }
+            }
+            (MarkKind::Ink, path)
         }
         "line" => {
             let mut ends = points(n.attribute("start")?)?;
@@ -673,7 +810,7 @@ fn xfdf_drawing(n: roxmltree::Node<'_, '_>, tag: &str) -> Option<(MarkKind, Draw
         "polygon" | "polyline" => (MarkKind::Other, points(child("vertices")?.text()?)?),
         _ => return None,
     };
-    let drawing = Drawing {
+    let drawing = StoredDrawing {
         points,
         width,
         opacity: number("opacity").filter(|v| v.is_finite()).unwrap_or(1.),
@@ -689,7 +826,7 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
         std::str::from_utf8(data)
             .ok()?
             .trim_start_matches('\u{feff}'),
-        100_000,
+        MAX_XFDF_NODES as u32,
     )
     .ok()?;
     let root = doc.root_element();
@@ -712,13 +849,15 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
             })
             .unwrap_or_default();
         let answers = n.attribute("inreplyto").map(str::to_owned);
-        let state = match n.attribute("statemodel") {
-            None => None,
-            Some("Review") => Some(ReviewState::from_word(
-                n.attribute("state").unwrap_or_default(),
-            )),
-            // The check mark one person gives a comment for themselves.
-            Some(_) => continue,
+        let model = n.attribute("statemodel");
+        let state = n.attribute("state").filter(|_| model == Some("Review"));
+        let state = state.and_then(ReviewState::parse_word);
+        let decision = model.is_some();
+        let page = match n.attribute("page") {
+            Some(page) => page.parse().ok()?,
+            // These are where their comment is.
+            None if answers.is_some() || decision => 0,
+            None => return None,
         };
         let mut mark = NewMark {
             kind: MarkKind::Note,
@@ -730,7 +869,7 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
         };
         let mut drawing = None;
         let markup = TYPES.iter().find(|(name, _)| *name == tag);
-        if answers.is_some() {
+        if answers.is_some() || decision {
             let grouped = n
                 .attribute("replyType")
                 .is_some_and(|t| t.eq_ignore_ascii_case("group"));
@@ -775,8 +914,10 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
         }
         rows.push(Item {
             name: n.attribute("name").unwrap_or_default().into(),
-            page: n.attribute("page")?.parse().ok()?,
+            named: true,
+            page,
             answers,
+            decision,
             state,
             mark,
             drawing,
@@ -786,6 +927,20 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
         }
     }
     Some(rows)
+}
+
+/// A string of an FDF file, empty when there is none. `None` when it is longer than it may be,
+/// because half of a text would pass for all of it.
+fn fdf_text(d: &HDict<'_>, key: &[u8], most: usize) -> Option<String> {
+    let Some(s) = d.get::<HString<'_>>(key) else {
+        return Some(String::new());
+    };
+    let bytes = s.as_bytes();
+    (bytes.len() <= most).then(|| {
+        decode_pdf_string_bounded(bytes, most)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+    })
 }
 
 // FDF omits the PDF cross-reference table. Read dictionary objects in order,
@@ -837,21 +992,29 @@ fn fdf(mut data: &[u8]) -> Option<Vec<Item>> {
         else {
             continue;
         };
-        let string = |key: &[u8]| read_text(d, key, Limits::default());
+        let string = |key: &[u8]| fdf_text(d, key, MAX_FDF_META_BYTES);
         // By its name, as the standard says for FDF, or as in a PDF.
         let answers = match d.get_ref(b"IRT") {
-            Some(r) => {
-                let to = objects.get(&r.obj_number);
-                Some(to.map_or_else(String::new, |to| read_text(to, b"NM", Limits::default())))
-            }
-            None => d.contains_key(b"IRT").then(|| string(b"IRT")),
+            Some(r) => Some(match objects.get(&r.obj_number) {
+                Some(to) => fdf_text(to, b"NM", MAX_FDF_META_BYTES)?,
+                None => String::new(),
+            }),
+            None if d.contains_key(b"IRT") => Some(string(b"IRT")?),
+            None => None,
         };
-        let state = if !d.contains_key(b"StateModel") {
-            None
-        } else if string(b"StateModel") == "Review" {
-            Some(ReviewState::from_word(&string(b"State")))
+        let decision = d.contains_key(b"StateModel");
+        let state = if string(b"StateModel")? == "Review" {
+            ReviewState::parse_word(&string(b"State")?)
         } else {
-            continue;
+            None
+        };
+        let page = if d.contains_key(b"Page") {
+            usize::try_from(d.get::<i32>(b"Page")?).ok()?
+        } else if answers.is_some() || decision {
+            // These are where their comment is.
+            0
+        } else {
+            return None;
         };
         let markup = kind.drawn_here();
         let default = if markup { YELLOW } else { [0; 3] };
@@ -859,12 +1022,12 @@ fn fdf(mut data: &[u8]) -> Option<Vec<Item>> {
             kind,
             quads: Vec::new(),
             color: read_color(d).unwrap_or(default),
-            text: string(b"Contents"),
-            author: string(b"T"),
-            date: string(b"M"),
+            text: fdf_text(d, b"Contents", MAX_FDF_TEXT_BYTES)?,
+            author: string(b"T")?,
+            date: string(b"M")?,
         };
         let mut drawing = None;
-        if answers.is_some() {
+        if answers.is_some() || decision {
             let grouped = d
                 .get::<HName<'_>>(b"RT")
                 .is_some_and(|n| n.as_ref() == b"Group");
@@ -893,9 +1056,11 @@ fn fdf(mut data: &[u8]) -> Option<Vec<Item>> {
             mark.quads = vec![typed::turned(quads_bounds(&quads), degrees)];
         }
         rows.push(Item {
-            name: string(b"NM"),
-            page: usize::try_from(d.get::<i32>(b"Page")?).ok()?,
+            name: string(b"NM")?,
+            named: true,
+            page,
             answers,
+            decision,
             state,
             mark,
             drawing,
@@ -938,7 +1103,7 @@ pub fn import(edit: &mut EditSession, data: &[u8]) -> Result<usize> {
 fn climb<'a>(file: &HashMap<&str, &'a Item>, answer: &'a Item, first: bool) -> Option<&'a str> {
     let mut to = answer.answers.as_deref()?;
     for _ in 0..DEEPEST {
-        let up = file.get(to).filter(|up| first || up.state.is_some());
+        let up = file.get(to).filter(|up| first || up.decision);
         match up.and_then(|up| up.answers.as_deref()) {
             Some(next) => to = next,
             None => return Some(to),
@@ -955,8 +1120,16 @@ fn place(staged: &mut EditSession, item: &Item, name: Option<String>) -> Result<
     if let Some(drawing) = &item.drawing {
         path = Some(drawing.clone().fit(&mut mark)?);
     } else if mark.kind == MarkKind::Stamp {
-        let fitting = typed::size_in(&mark.quads[0], &mark.text)?;
-        size = Some(typed::label(&mut mark, fitting)?);
+        if cfg!(feature = "write-text") {
+            size = typed::size_in(&mark.quads[0], &mark.text)
+                .and_then(|fitting| typed::label(&mut mark, fitting))
+                .ok();
+        }
+        if size.is_none() {
+            // Without its letters it is still a stamp that says what it says.
+            tracing::debug!("imported a stamp without its letters");
+            mark.text = clean_text(&mark.text);
+        }
     }
     let added = Added {
         id: 0,
@@ -983,7 +1156,7 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
     if capped {
         return Err(bad());
     }
-    let first = |item: &&Item| item.answers.is_none() && item.state.is_none();
+    let first = |item: &&Item| item.answers.is_none() && !item.decision;
     if rows
         .iter()
         .any(|item| item.mark.text.chars().count() > MAX_MARK_TEXT)
@@ -998,8 +1171,8 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
     // What is there already, by its looks and by its name.
     let mut names = Names::default();
     let mut there: HashMap<String, MarkId> = HashMap::new();
-    let mut seen: HashMap<Key, Vec<(Vec<f64>, MarkId)>> = HashMap::new();
-    let mut said: HashMap<(MarkId, String, String, String), MarkId> = HashMap::new();
+    let mut seen: HashMap<Key, Known<Vec<f64>>> = HashMap::new();
+    let mut said: HashMap<(MarkId, String, String, String), Known<()>> = HashMap::new();
     // The first comment of the thread of each reply, and the place of every first comment.
     let mut heads: HashMap<MarkId, MarkId> = HashMap::new();
     let mut frames: HashMap<MarkId, [f64; 4]> = HashMap::new();
@@ -1014,21 +1187,21 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
         }
         let Some(item) = item else { continue };
         names.take(&item.name);
+        let own = Own::of(&item);
         frames.insert(m.id, quads_bounds(&m.quads));
         if let Some(head) = m.answers {
             heads.insert(m.id, head);
-            said.entry(answer(head, &item.mark)).or_insert(m.id);
+            let alike = said.entry(answer(head, &item.mark)).or_default();
+            alike.push(((), own, m.id));
         } else {
             let (key, coords) = item.identity();
-            seen.entry(key).or_default().push((coords, m.id));
+            seen.entry(key).or_default().push((coords, own, m.id));
         }
+        // A web annotation names it by its identifier.
+        there.entry(web::iri(&item.name)).or_insert(m.id);
         there.entry(item.name).or_insert(m.id);
     }
-    let mut own_name = |item: &Item| {
-        let name = plain(base(&item.name));
-        let fits = !name.trim().is_empty() && name.chars().count() <= MAX_NAME;
-        fits.then(|| names.take(&name))
-    };
+    let mut own_name = |own: &Option<Own>| own.as_ref().map(|own| names.take(&own.name));
 
     // Nothing changes until all of it is accepted.
     edit.ensure_base_editable("add comments")?;
@@ -1036,21 +1209,26 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
     let mut file: HashMap<&str, &Item> = HashMap::new();
     let mut ids: HashMap<&str, MarkId> = HashMap::new();
     let mut fresh: HashSet<MarkId> = HashSet::new();
+    let mut claimed: HashMap<MarkId, String> = HashMap::new();
     for item in rows.iter().filter(|item| !item.name.is_empty()) {
         file.entry(&item.name).or_insert(item);
     }
     for item in rows.iter().filter(first) {
         let (key, coords) = item.identity();
+        let own = Own::of(item);
         let alike = seen.entry(key).or_default();
-        let same = alike.iter().find(|(known, _)| {
+        let same = find_same(alike, own.as_ref(), &mut claimed, |known| {
             let mut both = known.iter().zip(&coords);
             both.all(|(a, b)| (a - b).abs() < NEAR)
         });
-        let id = match same.map(|(_, id)| *id) {
+        let id = match same {
             Some(id) => id,
             None => {
-                let id = place(&mut staged, item, own_name(item))?;
-                alike.push((coords, id));
+                let id = place(&mut staged, item, own_name(&own))?;
+                if let Some(own) = &own {
+                    claimed.insert(id, own.iri.clone());
+                }
+                alike.push((coords, own, id));
                 frames.insert(id, item.frame());
                 fresh.insert(id);
                 id
@@ -1062,7 +1240,7 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
     }
     for item in rows
         .iter()
-        .filter(|item| item.answers.is_some() && item.state.is_none())
+        .filter(|item| item.answers.is_some() && !item.decision)
     {
         let to = climb(&file, item, true);
         let to = to.and_then(|to| ids.get(to).or_else(|| there.get(base(to))));
@@ -1070,19 +1248,24 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
         let Some(&to) = to else { continue };
         let head = heads.get(&to).copied().unwrap_or(to);
         let known = answer(head, &item.mark);
-        let id = match said.get(&known).copied() {
+        let own = Own::of(item);
+        let alike = said.entry(known.clone()).or_default();
+        let id = match find_same(alike, own.as_ref(), &mut claimed, |()| true) {
             Some(id) => id,
             None => {
                 staged.ensure_markable(head.source)?;
                 let frame = frames.get(&head).copied().ok_or_else(bad)?;
                 let (_, author, text, _) = &known;
                 let mark = threads::beside(frame, text.clone(), author, &item.mark.date);
-                let new = staged.push_answer(head, None, mark, own_name(item));
+                let new = staged.push_answer(head, None, mark, own_name(&own));
                 let id = MarkId {
                     mark: MarkRef::New(new),
                     ..head
                 };
-                said.insert(known, id);
+                if let Some(own) = &own {
+                    claimed.insert(id, own.iri.clone());
+                }
+                alike.push(((), own, id));
                 heads.insert(id, head);
                 frames.insert(id, frame);
                 fresh.insert(id);
@@ -1097,22 +1280,32 @@ fn merge(edit: &mut EditSession, rows: &[Item]) -> Result<usize> {
         return Err(bad());
     }
     let mut count = fresh.len();
-    for item in rows {
-        let Some(state) = item.state.filter(|state| *state != ReviewState::None) else {
-            continue;
-        };
+    // The last word of each person about a comment, in the order they spoke.
+    let mut decisions: BTreeMap<MarkId, Vec<(String, ReviewState, &str)>> = BTreeMap::new();
+    for item in rows.iter().filter(|item| item.decision) {
+        let Some(state) = item.state else { continue };
         let to = climb(&file, item, false);
         let to = to.and_then(|to| ids.get(to).or_else(|| there.get(base(to))));
         let Some(&to) = to else { continue };
         // What was decided here stands.
-        if !decided.insert(to) {
+        if decided.contains(&to) {
             continue;
         }
+        let author = plain(&item.mark.author).trim().to_owned();
+        let all = decisions.entry(to).or_default();
+        all.retain(|(other, ..)| *other != author);
+        all.push((author, state, item.mark.date.as_str()));
+    }
+    for (to, all) in decisions {
+        // Who took a decision back says nothing about those of others.
+        let mut all = all.into_iter().rev();
+        let Some((author, state, date)) = all.find(|(_, state, _)| *state != ReviewState::None)
+        else {
+            continue;
+        };
         staged.ensure_markable(to.source)?;
         let frame = frames.get(&to).copied().ok_or_else(bad)?;
-        let author = plain(&item.mark.author);
-        let author = author.trim();
-        let mark = threads::beside(frame, state.sentence(author), author, &item.mark.date);
+        let mark = threads::beside(frame, state.sentence(&author), &author, date);
         staged.push_answer(to, Some(state), mark, None);
         count += usize::from(!fresh.contains(&to));
     }

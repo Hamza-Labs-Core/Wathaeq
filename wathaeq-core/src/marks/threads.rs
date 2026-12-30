@@ -47,8 +47,10 @@ impl ReviewState {
         }
     }
 
-    pub(super) fn from_word(word: &str) -> Self {
+    /// What a file says, unless no reader knows it.
+    pub(super) fn parse_word(word: &str) -> Option<Self> {
         [
+            Self::None,
             Self::Accepted,
             Self::Rejected,
             Self::Cancelled,
@@ -56,7 +58,6 @@ impl ReviewState {
         ]
         .into_iter()
         .find(|s| s.word() == word)
-        .unwrap_or_default()
     }
 }
 
@@ -82,7 +83,7 @@ impl Decision {
             object,
             answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
             state: (text(b"StateModel") == "Review")
-                .then(|| ReviewState::from_word(&text(b"State"))),
+                .then(|| ReviewState::parse_word(&text(b"State")).unwrap_or_default()),
             author: text(b"T"),
         }
     }

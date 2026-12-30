@@ -32,6 +32,7 @@ mod proof;
 mod threads;
 mod typed;
 pub use drawing::Drawing;
+use drawing::StoredDrawing;
 pub use measure::{number as measurement_number, Measurement, Unit};
 pub use threads::ReviewState;
 use threads::{taken_along, Decision, Link, Threads};
@@ -270,7 +271,7 @@ struct Added {
     art: Option<Arc<SignPicture>>,
     /// Height of the letters of typed text.
     typed: Option<f32>,
-    drawing: Option<Drawing>,
+    drawing: Option<StoredDrawing>,
     measurement: Option<Measurement>,
     /// The comment this is a reply to, or a decision about.
     answers: Option<MarkRef>,
@@ -697,6 +698,10 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
         ) {
             if let Some((size, ink, quad)) = typed::read(&dict, limits) {
                 (typed, color, quads) = (Some(size), Some(ink), vec![quad]);
+            } else if kind == MarkKind::Stamp {
+                // It was written without a font, and only says how its words run.
+                let degrees = dict.get::<i32>(b"Rotate").unwrap_or(0);
+                quads = vec![typed::turned(quads_bounds(&quads), degrees)];
             }
         }
         if let (MarkKind::StrikeOut, Some(id)) = (kind, object) {
@@ -805,6 +810,27 @@ fn darker([r, g, b]: [u8; 3]) -> [u8; 3] {
     [r, g, b].map(|c| (u16::from(c) * 45 / 100) as u8)
 }
 
+/// The frame of a stamp whose words cannot be drawn here, for want of a font or a letter.
+fn frame(out: &mut Vec<u8>, q: &Quad, color: [u8; 3]) {
+    let [x0, y0, x1, y1] = quads_bounds(&[*q]);
+    let line = ((x1 - x0).min(y1 - y0) * 0.06).clamp(0.5, 2.0);
+    for c in color {
+        num(out, f64::from(c) / 255.0);
+    }
+    out.extend_from_slice(b"RG\n");
+    num(out, line);
+    out.extend_from_slice(b"w\n");
+    for v in [
+        x0 + line / 2.0,
+        y0 + line / 2.0,
+        (x1 - x0 - line).max(0.0),
+        (y1 - y0 - line).max(0.0),
+    ] {
+        num(out, v);
+    }
+    out.extend_from_slice(b"re S\n");
+}
+
 /// Drawing operators for a mark, in page user space.
 fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
     let mut out = b"q\n/G0 gs\n".to_vec();
@@ -814,6 +840,7 @@ fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
         let line = (h * 0.07).clamp(0.6, 3.0).min(h) / h;
         match kind {
             MarkKind::Underline => patch(&mut out, q, [0.0, 1.0 - line, 1.0, 1.0]),
+            MarkKind::Stamp => frame(&mut out, q, color),
             MarkKind::Squiggly | MarkKind::Caret => proof::paint(&mut out, q, kind, color),
             MarkKind::StrikeOut | MarkKind::ReplaceText => {
                 patch(
@@ -909,6 +936,13 @@ fn new_annotation(
     } else if mark.kind == MarkKind::Caret {
         d.dict_set(b"Sy", PdfVal::name(b"None"));
         d.dict_set(b"Subj", PdfVal::text_str("Insert Text"));
+    } else if mark.kind == MarkKind::Stamp {
+        let turn = mark.quads.first().map_or(0, typed::turn);
+        d.dict_set(
+            b"Name",
+            PdfVal::name(typed::stamp_name(&mark.text).as_bytes()),
+        );
+        d.dict_set(b"Rotate", PdfVal::Int(turn.into()));
     } else {
         if mark.kind == MarkKind::ReplaceText {
             d.dict_set(b"Subj", PdfVal::text_str("Replace Text"));
@@ -1231,6 +1265,11 @@ pub(crate) fn apply_to_source(
                         let name = format!("{SIGNATURE_NAME}{}-{}", added.mark.date, added.id);
                         signature_annotation(&added.mark, art, &name, page_ref, &mut builder)?
                     }
+                    // Its words are not drawn. The name tells that it is a stamp of this app.
+                    _ if added.mark.kind == MarkKind::Stamp => {
+                        let name = format!("{}{name}", typed::NAME);
+                        new_annotation(&added.mark, name, page_ref, &mut builder)?
+                    }
                     _ => new_annotation(&added.mark, name.clone(), page_ref, &mut builder)?,
                 }
             };
@@ -1440,12 +1479,13 @@ impl EditSession {
                     author: a.mark.author.clone(),
                     date: a.mark.date.clone(),
                     can_recolor: a.mark.kind.drawn_here()
-                        || a.drawing.is_some()
+                        || a.mark.kind.drawing()
                         || a.typed.is_some(),
-                    can_edit_text: !a.mark.kind.dimension(),
+                    can_edit_text: !a.mark.kind.dimension()
+                        && (a.mark.kind != MarkKind::Stamp || a.typed.is_some()),
                     can_delete: true,
                     can_move: a.file.is_some()
-                        || a.drawing.is_some()
+                        || a.mark.kind.drawing()
                         || a.art.is_some()
                         || a.typed.is_some(),
                     size: a.typed,
@@ -1638,7 +1678,7 @@ impl EditSession {
         mark: NewMark,
         art: Option<Arc<SignPicture>>,
         typed: Option<f32>,
-        drawing: Option<Drawing>,
+        drawing: Option<StoredDrawing>,
         measurement: Option<Measurement>,
     ) -> Result<MarkId> {
         let added = Added {

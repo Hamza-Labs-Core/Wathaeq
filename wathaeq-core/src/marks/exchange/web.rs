@@ -3,9 +3,9 @@
 //! from the top left. Keep the precise PDF quads for multi-line markup, and the points of
 //! drawings. A reply has the annotation it answers as its target.
 use super::{
-    bad, collect, counted, join, marks_text, Document, Drawing, EditSession, Export, Item, Mark,
-    MarkKind, NewMark, Quad, Rect, Result, ReviewState, MAX_BYTES, MAX_ITEMS, MAX_POINTS, TYPES,
-    YELLOW,
+    bad, basics, collect, counted, drawing::join, marks_text, traced, Document, EditSession,
+    Export, Item, Mark, MarkKind, NewMark, Quad, Rect, Result, ReviewState, StoredDrawing,
+    MAX_BYTES, MAX_ITEMS, MAX_POINTS, TYPES, YELLOW,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -64,7 +64,7 @@ fn place(doc: &Document, item: &Item) -> Result<Rect> {
 }
 
 /// The path for readers that draw more than a box.
-fn svg(doc: &Document, item: &Item, drawing: &Drawing) -> Result<String> {
+fn svg(doc: &Document, item: &Item, drawing: &StoredDrawing) -> Result<String> {
     let at = |[x, y]: [f64; 2]| doc.quad_display(item.page, &[x, y, x, y, x, y, x, y]);
     let shape = match item.mark.kind {
         MarkKind::Rectangle | MarkKind::Oval => {
@@ -100,7 +100,7 @@ fn svg(doc: &Document, item: &Item, drawing: &Drawing) -> Result<String> {
 }
 
 /// The identifier of an annotation, from the name it keeps in every file.
-fn iri(name: &str) -> String {
+pub(super) fn iri(name: &str) -> String {
     if ["urn:", "http://", "https://"]
         .iter()
         .any(|scheme| name.starts_with(scheme))
@@ -112,7 +112,10 @@ fn iri(name: &str) -> String {
 
 fn written(doc: &Document, source: &str, item: &Item) -> Result<Value> {
     let mark = &item.mark;
-    let mut own = json!({"name": item.name, "date": mark.date});
+    let mut own = json!({"date": mark.date});
+    if !item.name.is_empty() {
+        own["name"] = json!(item.name);
+    }
     let (motivation, target) = if let Some(to) = &item.answers {
         let motivation = match item.state {
             Some(state) => {
@@ -154,7 +157,6 @@ fn written(doc: &Document, source: &str, item: &Item) -> Result<Value> {
         (motivation, target)
     };
     let mut out = json!({
-        "id": iri(&item.name),
         "type": "Annotation",
         "motivation": motivation,
         "body": {"type": "TextualBody", "format": "text/plain", "value": mark.text},
@@ -164,13 +166,26 @@ fn written(doc: &Document, source: &str, item: &Item) -> Result<Value> {
     if !mark.author.is_empty() {
         out["creator"] = json!({"type": "Person", "name": mark.author});
     }
+    let id = if item.name.is_empty() {
+        let seen = serde_json::to_vec(&out).map_err(|_| bad())?;
+        format!("urn:wathaeq:annotation:{:x}", Sha256::digest(seen))
+    } else {
+        iri(&item.name)
+    };
+    out["id"] = json!(id);
     Ok(out)
 }
 
-/// Serialize the listed comments of `edit`. Fails for an empty list. What cannot be transferred
-/// is counted in [`Export::skipped`]. Do not put the source filename or a local URI in the
-/// interchange file.
-pub fn export_web(edit: &EditSession, rows: &[Mark]) -> Result<Export> {
+/// Serialize the listed notes and text markup. Fails when there are none. Everything else is left
+/// out without a word: use [`export_web_session`] for replies, decisions, drawings and stamps, and
+/// to learn how many comments are not in the file.
+pub fn export_web(doc: &Document, rows: &[Mark]) -> Result<Vec<u8>> {
+    traced("annot.json", "export", || page(doc, &basics(rows)?))
+}
+
+/// Serialize the listed comments of `edit` with replies, decisions, drawings and stamps. Fails for
+/// an empty list. What cannot be transferred is counted in [`Export::skipped`].
+pub fn export_web_session(edit: &EditSession, rows: &[Mark]) -> Result<Export> {
     counted("annot.json", || {
         let doc = edit.live_document()?;
         // A place outside its page cannot be read back.
@@ -182,28 +197,33 @@ pub fn export_web(edit: &EditSession, rows: &[Mark]) -> Result<Export> {
             r.w > 0. && r.h > 0. && !r.off_page(info)
         };
         let (items, exported) = collect(edit, rows, fits)?;
-        let mut out =
-            format!(r#"{{"@context":"{CONTEXT}","type":"AnnotationPage","items":["#).into_bytes();
-        let bytes: &[u8] = doc.raw_pdf().data().as_ref();
-        let source = format!("urn:wathaeq:document:{:x}", Sha256::digest(bytes));
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            let item = written(&doc, &source, item)?;
-            serde_json::to_writer(&mut out, &item).map_err(|_| bad())?;
-            if out.len() > MAX_BYTES - 128 {
-                return Err(bad());
-            }
-        }
-        let id = Sha256::digest(&out);
-        out.extend_from_slice(format!(r#"],"id":"urn:wathaeq:annotations:{id:x}"}}"#).as_bytes());
         Ok(Export {
-            bytes: out,
+            bytes: page(&doc, &items)?,
             exported,
             skipped: rows.len() - exported,
         })
     })
+}
+
+/// Do not put the source filename or a local URI in the interchange file.
+fn page(doc: &Document, items: &[Item]) -> Result<Vec<u8>> {
+    let mut out =
+        format!(r#"{{"@context":"{CONTEXT}","type":"AnnotationPage","items":["#).into_bytes();
+    let bytes: &[u8] = doc.raw_pdf().data().as_ref();
+    let source = format!("urn:wathaeq:document:{:x}", Sha256::digest(bytes));
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        let item = written(doc, &source, item)?;
+        serde_json::to_writer(&mut out, &item).map_err(|_| bad())?;
+        if out.len() > MAX_BYTES - 128 {
+            return Err(bad());
+        }
+    }
+    let id = Sha256::digest(&out);
+    out.extend_from_slice(format!(r#"],"id":"urn:wathaeq:annotations:{id:x}"}}"#).as_bytes());
+    Ok(out)
 }
 fn selector(target: &Value) -> Option<(usize, Rect)> {
     let fragment = if let Some(iri) = target.as_str() {
@@ -234,7 +254,7 @@ fn selector(target: &Value) -> Option<(usize, Rect)> {
     Some((page, Rect { x, y, w, h }))
 }
 /// The path of a drawing. The number of points is known before they are read.
-fn path(pdf: &Value, kind: MarkKind, closed: bool) -> Option<Drawing> {
+fn path(pdf: &Value, kind: MarkKind, closed: bool) -> Option<StoredDrawing> {
     let strokes = pdf["strokes"].as_array()?;
     let count = |stroke: &Value| stroke.as_array().map_or(0, Vec::len);
     if strokes.iter().map(count).sum::<usize>() > MAX_POINTS {
@@ -242,7 +262,7 @@ fn path(pdf: &Value, kind: MarkKind, closed: bool) -> Option<Drawing> {
     }
     let strokes: Vec<Vec<[f64; 2]>> = serde_json::from_value(pdf["strokes"].clone()).ok()?;
     let (points, starts) = join(strokes);
-    let drawing = Drawing {
+    let drawing = StoredDrawing {
         points,
         width: pdf["width"].as_f64()?,
         opacity: pdf["opacity"].as_f64()?,
@@ -285,22 +305,25 @@ fn row(doc: &Document, item: &Value, names: &HashMap<&str, &str>) -> Option<Item
         author: item["creator"]["name"].as_str().unwrap_or_default().into(),
         date: item[PDF]["date"].as_str().unwrap_or_default().into(),
     };
-    let named = name(item).to_owned();
+    let own_name = name(item).to_owned();
+    // Files without the names were written before there were any. Their identifiers only say
+    // what is in them.
+    let named = item.get(PDF).is_none_or(|own| own["name"].is_string());
     if matches!(motivation, "replying" | "assessing") {
         let target = &item["target"];
         let to = target
             .as_str()
             .or_else(|| target["id"].as_str())
             .or_else(|| target["source"].as_str())?;
-        let state = match motivation {
-            "assessing" => Some(ReviewState::from_word(item[PDF]["state"].as_str()?)),
-            _ => None,
-        };
+        let decision = motivation == "assessing";
+        let state = item[PDF]["state"].as_str().filter(|_| decision);
         return Some(Item {
-            name: named,
+            name: own_name,
+            named,
             page: 0,
             answers: Some(names.get(to).copied().unwrap_or(to).to_owned()),
-            state,
+            decision,
+            state: state.and_then(ReviewState::parse_word),
             mark,
             drawing: None,
         });
@@ -347,9 +370,11 @@ fn row(doc: &Document, item: &Value, names: &HashMap<&str, &str>) -> Option<Item
         }
     }
     Some(Item {
-        name: named,
+        name: own_name,
+        named,
         page,
         answers: None,
+        decision: false,
         state: None,
         mark,
         drawing,

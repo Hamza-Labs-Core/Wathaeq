@@ -85,7 +85,7 @@ const USAGE: &str = "Usage:
   wathaeq export-pdf -o <new.pdf> <document>
   wathaeq <export-epub|export-cbz|export-pdfa> [--allow-decrypt] -o <new file> <document>
   wathaeq export-text --format txt|md|html -o <new file> <document>
-  wathaeq export-comments -o <comments.xfdf|comments.annot.json> <document>
+  wathaeq export-comments [--lang=ar|en] -o <comments.xfdf|comments.fdf|comments.annot.json> <document>
   wathaeq import-comments -o <new.pdf> <document> <comments.xfdf|comments.annot.json>
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
   wathaeq <ocr|rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-office|export-text|extract-images|impose> [options]";
@@ -937,9 +937,8 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "--transparent",
             "--grayscale",
         ],
-        "export-epub" | "export-cbz" | "export-pdfa" | "export-comments" => {
-            &["-o", "--password", "--allow-decrypt"]
-        }
+        "export-epub" | "export-cbz" | "export-pdfa" => &["-o", "--password", "--allow-decrypt"],
+        "export-comments" => &["-o", "--password", "--allow-decrypt", "--lang"],
         "export-pdf" | "import-comments" => &["-o", "--password"],
         "export-office" => &["-o", "--password", "--format", "--allow-decrypt"],
         "export-text" => &["-o", "--password", "--pages", "--format"],
@@ -1185,11 +1184,17 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     let mut start_page: usize = 1;
     let mut label_style_str = "decimal".to_string();
     let mut raw_inputs: Vec<String> = Vec::new();
+    let mut arabic = false;
 
     while let Some(arg) = iter.next() {
         if let Some(val) = arg.strip_prefix("--password=") {
             used_flags.push("--password");
             password = val.to_string();
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            used_flags.push("--lang");
+            arabic = validate_lang(val)?.starts_with("ar");
             continue;
         }
         match arg.as_str() {
@@ -1202,6 +1207,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 password = iter
                     .next()
                     .ok_or_else(|| "--password requires a value".to_string())?;
+            }
+            "--lang" => {
+                used_flags.push("--lang");
+                let val = next_flag_val(&mut iter, "--lang")?;
+                arabic = validate_lang(&val)?.starts_with("ar");
             }
             "--pages" => {
                 used_flags.push("--pages");
@@ -2118,10 +2128,16 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let mut edit = EditSession::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             let stop = AtomicBool::new(false);
+            let mut warning = None;
             let mut done = String::from("Saved a new copy");
+            // Only the comment export takes a language. The others stay in English.
+            let say = |en: &str, ar: &str| String::from(if arabic { ar } else { en });
             check_doc_rewrite_allowed(edit.base_document(), allow_decrypt)?;
             if subcmd != "import-comments" && !edit.may_copy() {
-                return Err("This file restricts copying.".into());
+                return Err(say(
+                    "This file restricts copying.",
+                    "هذا الملف لا يسمح بالنسخ.",
+                ));
             }
             let output = match subcmd {
                 "export-epub" => wathaeq_core::epub::export_epub(edit.base_document()),
@@ -2137,26 +2153,36 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 "export-comments" => {
                     let (rows, capped) = edit.marks();
                     if capped {
-                        return Err("Too many comments to export.".into());
+                        return Err(say(
+                            "Too many comments to export.",
+                            "التعليقات أكثر من أن تُصدَّر.",
+                        ));
+                    }
+                    if rows.is_empty() {
+                        return Err(say("No comments to export.", "لا توجد تعليقات للتصدير."));
                     }
                     let export = match input_extension(&out_path).to_ascii_lowercase().as_str() {
-                        "json" => exchange::export_web(&edit, &rows),
-                        "xfdf" => exchange::export(&edit, &rows, false),
-                        "fdf" => exchange::export(&edit, &rows, true),
-                        _ => return Err("expected .annot.json, .xfdf or .fdf".into()),
+                        "json" => exchange::export_web_session(&edit, &rows),
+                        "xfdf" => exchange::export_session(&edit, &rows, false),
+                        "fdf" => exchange::export_session(&edit, &rows, true),
+                        _ => {
+                            return Err(say(
+                                "expected .annot.json, .xfdf or .fdf",
+                                "اختر امتدادًا من annot.json أو xfdf أو fdf.",
+                            ))
+                        }
                     }
                     .map_err(|e| e.to_string())?;
                     let (exported, skipped) = (export.exported, export.skipped);
+                    done = wathaeq_slint::export_notice(exported, skipped, arabic);
                     if exported == 0 {
-                        return Err(format!(
-                            "No comments were saved. Comments that this export does not support: {skipped}."
-                        ));
+                        return Err(done);
                     }
                     if skipped > 0 {
-                        done = format!(
-                            "Comments saved: {exported}. Left out because this export does not support them: {skipped}."
-                        );
-                        eprintln!("Warning: {skipped} comments were left out of the export");
+                        warning = Some(say(
+                            &format!("Warning: {skipped} comments were left out of the export"),
+                            &format!("تحذير: لم يُحفظ {skipped} تعليقًا في التصدير"),
+                        ));
                     }
                     Ok(export.bytes)
                 }
@@ -2172,6 +2198,9 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             .map_err(|e| e.to_string())?;
             write_pdf_safely(&inputs, &out_path, &output)?;
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
             Ok(done)
         }
         "export-office" => {

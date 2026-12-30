@@ -1769,8 +1769,6 @@ impl Desk {
                 } else {
                     None
                 },
-                starts: Vec::new(),
-                closed: false,
             })
         };
         drop(s);
@@ -1797,7 +1795,7 @@ impl Desk {
 }
 
 /// What an export did, with the number of comments that are not in the file.
-fn export_notice(exported: usize, skipped: usize, rtl: bool) -> String {
+pub fn export_notice(exported: usize, skipped: usize, rtl: bool) -> String {
     match (exported, skipped, rtl) {
         (_, 0, false) => "Comments saved".into(),
         (_, 0, true) => "حُفظت التعليقات".into(),
@@ -1908,8 +1906,8 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let export = match (mode, ext.as_str()) {
-                (1, "xfdf" | "fdf") => exchange::export(&s.edit, &rows, ext == "fdf").ok(),
-                (1 | 3, "json") => exchange::export_web(&s.edit, &rows).ok(),
+                (1, "xfdf" | "fdf") => exchange::export_session(&s.edit, &rows, ext == "fdf").ok(),
+                (1 | 3, "json") => exchange::export_web_session(&s.edit, &rows).ok(),
                 (2, "html") => Some(exchange::Export {
                     bytes: summary(&rows, rtl),
                     exported: rows.len(),

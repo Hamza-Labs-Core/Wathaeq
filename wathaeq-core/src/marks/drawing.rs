@@ -21,14 +21,37 @@ pub struct Drawing {
     pub width: f64,
     /// Both stroking and nonstroking alpha, from zero to one.
     pub opacity: f64,
-    /// Interior of rectangles, ovals and polygons.
+    /// Interior of rectangles and ovals.
     pub fill: Option<[u8; 3]>,
-    /// Where each further stroke of a pen mark begins in `points`.
-    pub starts: Vec<usize>,
-    /// A path of [`MarkKind::Other`] is a polygon, and not an open polyline.
-    pub closed: bool,
 }
-packed!(struct Drawing { points, width, opacity, fill, starts since 9, closed since 9 });
+
+/// A path as it is kept, with what the tools here have no other way to say. Hosts build a
+/// [`Drawing`], so that one stays as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StoredDrawing {
+    pub(super) points: Vec<[f64; 2]>,
+    pub(super) width: f64,
+    pub(super) opacity: f64,
+    pub(super) fill: Option<[u8; 3]>,
+    /// Where each further stroke of a pen mark begins in `points`.
+    pub(super) starts: Vec<usize>,
+    /// A path of [`MarkKind::Other`] is a polygon, and not an open polyline.
+    pub(super) closed: bool,
+}
+packed!(struct StoredDrawing { points, width, opacity, fill, starts since 9, closed since 9 });
+
+impl From<Drawing> for StoredDrawing {
+    fn from(drawing: Drawing) -> Self {
+        Self {
+            points: drawing.points,
+            width: drawing.width,
+            opacity: drawing.opacity,
+            fill: drawing.fill,
+            starts: Vec::new(),
+            closed: false,
+        }
+    }
+}
 
 fn invalid() -> Error {
     Error::InvalidPdf("invalid annotation path or style".into())
@@ -42,6 +65,34 @@ impl EditSession {
         mut mark: NewMark,
         drawing: Drawing,
     ) -> Result<MarkId> {
+        if !mark.kind.drawing() {
+            return Err(invalid());
+        }
+        let drawing = StoredDrawing::from(drawing).fit(&mut mark)?;
+        self.add_any(index, mark, None, None, Some(drawing), None)
+    }
+
+    /// Add a pen mark of several strokes in PDF user coordinates as a single undo step.
+    pub fn add_ink(
+        &mut self,
+        index: usize,
+        mut mark: NewMark,
+        strokes: Vec<Vec<[f64; 2]>>,
+        width: f64,
+        opacity: f64,
+    ) -> Result<MarkId> {
+        if mark.kind != MarkKind::Ink {
+            return Err(invalid());
+        }
+        let (points, starts) = join(strokes);
+        let drawing = StoredDrawing {
+            points,
+            width,
+            opacity,
+            fill: None,
+            starts,
+            closed: false,
+        };
         let drawing = drawing.fit(&mut mark)?;
         self.add_any(index, mark, None, None, Some(drawing), None)
     }
@@ -96,7 +147,7 @@ fn rgb([r, g, b]: [u8; 3]) -> String {
     format!("{r:.5} {g:.5} {b:.5}")
 }
 
-/// The strokes of a path. `starts` was checked by [`Drawing::validate`].
+/// The strokes of a path. `starts` was checked by [`StoredDrawing::validate`].
 fn split<'a>(points: &'a [[f64; 2]], starts: &[usize]) -> Vec<&'a [[f64; 2]]> {
     let mut from = 0;
     starts
@@ -107,21 +158,31 @@ fn split<'a>(points: &'a [[f64; 2]], starts: &[usize]) -> Vec<&'a [[f64; 2]]> {
         .collect()
 }
 
-/// One list of points for several strokes, and where the later ones begin. A dot becomes a line
-/// without length. Reading ends once there are more points than a mark may have.
+/// Add a stroke to a path. A dot becomes a line without length. Returns whether a mark may have
+/// that many points.
+pub(super) fn append(
+    points: &mut Vec<[f64; 2]>,
+    starts: &mut Vec<usize>,
+    mut stroke: Vec<[f64; 2]>,
+) -> bool {
+    if let [dot] = stroke[..] {
+        stroke.push(dot);
+    }
+    if !points.is_empty() && !stroke.is_empty() {
+        starts.push(points.len());
+    }
+    points.append(&mut stroke);
+    points.len() <= MAX_POINTS
+}
+
+/// One list of points for several strokes, and where the later ones begin. Reading ends once
+/// there are more points than a mark may have.
 pub(super) fn join(
     strokes: impl IntoIterator<Item = Vec<[f64; 2]>>,
 ) -> (Vec<[f64; 2]>, Vec<usize>) {
     let (mut points, mut starts) = (Vec::new(), Vec::new());
-    for mut stroke in strokes {
-        if let [dot] = stroke[..] {
-            stroke.push(dot);
-        }
-        if !points.is_empty() && !stroke.is_empty() {
-            starts.push(points.len());
-        }
-        points.append(&mut stroke);
-        if points.len() > MAX_POINTS {
+    for stroke in strokes {
+        if !append(&mut points, &mut starts, stroke) {
             break;
         }
     }
@@ -166,7 +227,7 @@ pub(super) fn directed(
 }
 
 /// The path of a comment made by any app, as far as the tools here can draw it.
-pub(super) fn read(d: &HDict<'_>) -> Option<(MarkKind, Drawing)> {
+pub(super) fn read(d: &HDict<'_>) -> Option<(MarkKind, StoredDrawing)> {
     if d.contains_key(b"Measure") {
         return None;
     }
@@ -182,7 +243,12 @@ pub(super) fn read(d: &HDict<'_>) -> Option<(MarkKind, Drawing)> {
     let (kind, points) = match subtype.as_ref() {
         b"Ink" => {
             let strokes = d.get::<HArray<'_>>(b"InkList")?;
-            let (points, further) = join(strokes.iter::<HArray<'_>>().map(|s| pairs(&list(s))));
+            let (points, further) = join(
+                strokes
+                    .iter::<HArray<'_>>()
+                    .take(MAX_POINTS + 1)
+                    .map(|s| pairs(&list(s))),
+            );
             starts = further;
             (MarkKind::Ink, points)
         }
@@ -215,7 +281,7 @@ pub(super) fn read(d: &HDict<'_>) -> Option<(MarkKind, Drawing)> {
         }
         _ => return None,
     };
-    let drawing = Drawing {
+    let drawing = StoredDrawing {
         points,
         width,
         opacity: d.get::<f64>(b"CA").unwrap_or(1.),
@@ -226,7 +292,7 @@ pub(super) fn read(d: &HDict<'_>) -> Option<(MarkKind, Drawing)> {
     drawing.usable(kind).map(|drawing| (kind, drawing))
 }
 
-impl Drawing {
+impl StoredDrawing {
     /// With a style that can be drawn here, unless the path itself cannot be.
     pub(super) fn usable(mut self, kind: MarkKind) -> Option<Self> {
         self.width = self.width.clamp(0.1, 100.);
@@ -511,7 +577,7 @@ pub(super) fn redraw(d: &mut V, change: &Change, builder: &mut PdfBuilder) -> Re
         }
         _ => (path(d.dict_get(b"L"))?, Vec::new()),
     };
-    let mut drawing = Drawing {
+    let mut drawing = StoredDrawing {
         points,
         width: d
             .dict_get(b"BS")

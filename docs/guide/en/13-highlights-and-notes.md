@@ -131,4 +131,4 @@ In **Comments**, choose **Export W3C Web Annotations** to save the same kinds of
 
 Open the matching document and choose **Import comments** for either format. Keep the same page sizes and order. Web annotations use page numbers starting at 1 and rectangles measured from the top left. Other readers may show one bounding box for several highlighted lines.
 
-From a terminal, use `wathaeq export-comments -o review.annot.json book.pdf` and `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. Use `review.xfdf` for XFDF. The command says how many comments were left out.
+From a terminal, use `wathaeq export-comments -o review.annot.json book.pdf` and `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. Use `review.xfdf` for XFDF. The command says how many comments were left out. Add `--lang=ar` to read its messages in Arabic.

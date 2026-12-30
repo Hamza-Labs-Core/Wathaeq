@@ -131,4 +131,4 @@
 
 افتح المستند المطابق واختر **استيراد التعليقات** لأيّ من الصيغتين. حافظ على ترتيب الصفحات وأبعادها. يبدأ ترقيم الصفحات في تعليقات الويب من ١ وتُقاس المستطيلات من الزاوية العلوية اليسرى. قد تعرض برامج أخرى مستطيلًا واحدًا للتظليل الممتد على عدة أسطر.
 
-من الطرفية استخدم `wathaeq export-comments -o review.annot.json book.pdf` ثم `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. استعمل `review.xfdf` لصيغة XFDF. يذكر الأمر عدد التعليقات التي لم تُحفظ.
+من الطرفية استخدم `wathaeq export-comments -o review.annot.json book.pdf` ثم `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. استعمل `review.xfdf` لصيغة XFDF. يذكر الأمر عدد التعليقات التي لم تُحفظ. أضف `--lang=ar` لعرض رسائله بالعربية.
