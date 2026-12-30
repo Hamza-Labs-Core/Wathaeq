@@ -216,6 +216,20 @@ fn height_of(window: &slint::Window, label: &str) -> f32 {
     lowest
 }
 
+/// Whether the button with this name can be pressed.
+fn enabled(window: &slint::Window, label: &str) -> bool {
+    let root = ItemRc::new_root(WindowInner::from_pub(window).component());
+    let found = root.visit_descendants(|item| {
+        let property = |what| item.accessible_string_property(what);
+        let named = property(AccessibleStringProperty::Label).is_some_and(|l| l == label);
+        match property(AccessibleStringProperty::Enabled) {
+            Some(on) if named && item.is_visible() => ControlFlow::Break(on == "true"),
+            _ => ControlFlow::Continue(()),
+        }
+    });
+    found.unwrap_or_else(|| panic!("no button labelled {label:?}"))
+}
+
 /// The sample agreements already hold a highlight and a text box from another app.
 const OWN: usize = 2;
 
@@ -700,6 +714,26 @@ fn certified_with_note() -> Vec<u8> {
          /TransformParams << /P 1 >> >>] >>",
         "<< /Type /Annot /Subtype /Text /Rect [20 260 40 280] /Contents (old) /C [1 1 0] /F 4 >>",
     ];
+    pdf(&objects)
+}
+
+/// A page with so many notes, each as long as a note may be.
+fn long_notes(count: usize) -> Vec<u8> {
+    let note = "<< /Type /Annot /Subtype /Text /Rect [20 260 40 280] /Contents 4 0 R >> ";
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [{}] >>",
+        note.repeat(count)
+    );
+    let text = format!("({})", "a".repeat(32_000));
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        &page,
+        &text,
+    ])
+}
+
+fn pdf(objects: &[&str]) -> Vec<u8> {
     let mut out = "%PDF-1.7\n".to_string();
     let mut table = "0000000000 65535 f \n".to_string();
     for (i, object) in objects.iter().enumerate() {
@@ -933,6 +967,74 @@ fn certificate_panel_checks_loaded_document_in_both_languages() {
             ui.invoke_certificate_action(0, "".into(), "".into(), false);
             assert_eq!(ui.get_certificate_report().as_str(), expected);
             assert!(saved.borrow().is_empty());
+        }
+    });
+}
+
+#[test]
+fn a_list_that_was_cut_short_is_neither_exported_nor_imported_into() {
+    on_ui_thread(|| {
+        // Nine of these are more than is read of one page.
+        for (rtl, count) in [(false, 2), (false, 9), (true, 9)] {
+            let capped = count == 9;
+            let (ui, _) = window(long_notes(count), "Long.pdf", rtl);
+            let m = ui.global::<Markup>();
+            m.set_can_share(true);
+            m.set_open(true);
+            m.invoke_refilter();
+            common::settle(ui.window());
+            assert_eq!(m.get_cards().row_count(), count);
+            assert_eq!(m.get_capped(), capped);
+            for (en, ar, whole) in [
+                ("Import comments", "استيراد التعليقات", true),
+                ("Export comments", "تصدير التعليقات", true),
+                (
+                    "Export W3C Web Annotations",
+                    "تصدير تعليقات الويب (W3C)",
+                    true,
+                ),
+                ("Save summary", "حفظ الملخص", false),
+            ] {
+                let label = if rtl { ar } else { en };
+                assert_eq!(enabled(ui.window(), label), !(capped && whole), "{label}");
+            }
+
+            let path = |ending: &str| {
+                let name = format!("wathaeq-cut-{}-{rtl}-{count}.{ending}", std::process::id());
+                std::env::temp_dir().join(name)
+            };
+            let refusal = if rtl {
+                "لا يمكن تصدير التعليقات أو استيرادها لأنها أكثر من أن تُقرأ كلها كاملة."
+            } else {
+                "Comments cannot be exported or imported, because there are too many to read all of them in full."
+            };
+            for (mode, ending) in [(1, "xfdf"), (1, "fdf"), (1, "json"), (3, "annot.json")] {
+                let path = path(ending);
+                ui.set_error_text("".into());
+                m.invoke_exchange(mode, path.to_str().unwrap().into());
+                assert_eq!(ui.get_error_text(), if capped { refusal } else { "" });
+                assert_eq!(path.exists(), !capped, "{ending}");
+                let _ = std::fs::remove_file(path);
+            }
+
+            let html = path("html");
+            m.invoke_exchange(2, html.to_str().unwrap().into());
+            assert_eq!(ui.get_error_text(), "");
+            let summary = std::fs::read_to_string(&html).unwrap();
+            std::fs::remove_file(html).unwrap();
+            assert_eq!(summary.matches("<article>").count(), count);
+
+            let new = path("new.xfdf");
+            let note = r#"<xfdf><annots><text page="0" rect="60,60,80,80"><contents>New</contents></text></annots></xfdf>"#;
+            std::fs::write(&new, note).unwrap();
+            m.invoke_exchange(0, new.to_str().unwrap().into());
+            std::fs::remove_file(new).unwrap();
+            pump();
+            assert_eq!(ui.get_error_text(), if capped { refusal } else { "" });
+            assert_eq!(ui.get_dirty(), !capped);
+            let count = if capped { count } else { count + 1 };
+            assert_eq!(m.get_cards().row_count(), count);
+            let _ = ui.hide();
         }
     });
 }

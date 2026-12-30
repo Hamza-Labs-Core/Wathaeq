@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use wathaeq_core::marks::{
     exchange::{export, export_session, export_web, export_web_session, import, Export},
-    Drawing, Mark, MarkId, Measurement, Unit,
+    Drawing, Mark, MarkId, Measurement, Unit, MAX_LISTED_MARKS,
 };
 use wathaeq_core::{
     untypable_letters, EditSession, Limits, MarkKind, NewMark, Quad, ReviewState, SaveMode,
@@ -1096,6 +1096,80 @@ fn comments_that_are_too_much_together_are_not_exported_in_part() {
         let file = export_session(&edit, &rows, false).unwrap();
         assert_eq!((file.exported, file.skipped), (rows.len(), 0));
     }
+}
+
+/// So many notes on each page. The first page has a replaced text as well when that is asked for,
+/// which takes two annotations and is one comment.
+fn noted(pages: &[usize], replaced: bool) -> EditSession {
+    let count = pages.len();
+    let kids: String = (0..count).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let (strike, caret) = (count + 3, count + 4);
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>"),
+    ];
+    for (i, notes) in pages.iter().enumerate() {
+        let mut list =
+            "<< /Type /Annot /Subtype /Text /Rect [20 20 40 40] /Contents (x) >> ".repeat(*notes);
+        if replaced && i == 0 {
+            list += &format!("{strike} 0 R {caret} 0 R");
+        }
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{list}] >>"
+        ));
+    }
+    objects.push(
+        "<< /Type /Annot /Subtype /StrikeOut /Rect [50 140 150 160] \
+         /QuadPoints [50 160 150 160 50 140 150 140] >>"
+            .to_owned(),
+    );
+    objects.push(format!(
+        "<< /Type /Annot /Subtype /Caret /Rect [150 140 155 160] /Contents (new) \
+         /IRT {strike} 0 R /RT /Group >>"
+    ));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    open(&pdf(&objects))
+}
+
+/// A list with only some of the comments says so, and nothing is exported or imported by it.
+#[test]
+fn more_comments_than_are_listed_are_not_exported_in_part() {
+    const MOST: usize = MAX_LISTED_MARKS;
+    for pages in [&[MOST + 1][..], &[MOST / 2 + 1, MOST / 2 + 1], &[MOST, 1]] {
+        let mut edit = noted(pages, false);
+        let (rows, capped) = edit.marks();
+        assert!(capped, "{pages:?}");
+        assert_eq!(rows.len(), MOST);
+        assert!(export_session(&edit, &rows[..1], false).is_err());
+        assert!(export_session(&edit, &rows[..1], true).is_err());
+        assert!(export_web_session(&edit, &rows[..1]).is_err());
+        assert!(import(&mut edit, file("").as_bytes()).is_err());
+        assert!(!edit.is_dirty());
+    }
+    // As many as fit are all of them, also with more pages to come.
+    let whole: [(&[usize], bool); 4] = [
+        (&[MOST], false),
+        (&[MOST / 2, MOST / 2], false),
+        (&[MOST, 0], false),
+        (&[MOST - 1], true),
+    ];
+    for (pages, replaced) in whole {
+        let edit = noted(pages, replaced);
+        let (rows, capped) = edit.marks();
+        assert_eq!((rows.len(), capped), (MOST, false), "{pages:?}");
+        assert!(export_session(&edit, &rows[..1], false).is_ok());
+        assert!(export_web_session(&edit, &rows[..1]).is_ok());
+    }
+
+    // What was added or deleted since counts as well.
+    let mut edit = noted(&[MOST], false);
+    let rows = edit.marks().0;
+    edit.add_mark(0, new(MarkKind::Note, "One more")).unwrap();
+    assert!(edit.marks().1);
+    assert!(export_session(&edit, &rows[..1], false).is_err());
+    edit.delete_mark(rows[1].id).unwrap();
+    assert!(!edit.marks().1);
+    assert!(export_session(&edit, &rows[..1], false).is_ok());
 }
 
 /// What an export writes can be imported, so a comment that is too long is left out and counted.
