@@ -540,7 +540,7 @@ impl Pdf {
             .copy_from_slice(format!("[0 {a:010} {b:010} {c:010}]").as_bytes());
         let signed = [&self.bytes[..a], &self.bytes[b..]].concat();
         let made = make(&sha(&signed), &signed);
-        assert!(made.len() * 2 <= DIGITS, "{} bytes", made.len());
+        assert!(made.len() * 2 <= DIGITS, "too long for its place");
         for (i, byte) in made.iter().enumerate() {
             let at = a + 1 + 2 * i;
             self.bytes[at..at + 2].copy_from_slice(format!("{byte:02X}").as_bytes());
@@ -794,14 +794,10 @@ fn wrong_timestamp_imprint_or_unauthorized_tsa_fails_trusted_time() {
         };
         token_of(&world.tsa, &sha(s), &[int(9), long_time(SIGNED)], extra)
     };
-    for stamp in [unsupported_alg, with_parameters, without_certificate] {
+    for (i, stamp) in (0..).zip([unsupported_alg, with_parameters, without_certificate]) {
         let pdf = Pdf::signed(|digest| cms(&world.signer, digest, &[], &[stamp]));
         let (s, _) = world.first(&pdf);
-        assert!(
-            matches!(s.trusted_time, Unsupported(_)),
-            "{:?}",
-            s.trusted_time
-        );
+        assert!(matches!(s.trusted_time, Unsupported(_)), "case {i}");
     }
     for (stamp, invalid) in [
         (wrong, true),
@@ -883,8 +879,8 @@ fn valid_covering_doc_timestamp_provides_trusted_time() {
         assert_eq!(report.signatures[0].trusted_time, NotChecked);
         let stamp = &report.signatures[1];
         for status in [&stamp.crypto_integrity, &stamp.trusted_time] {
-            assert_eq!(matches!(status, Invalid(_)), damaged, "{status:?}");
-            assert_eq!(matches!(status, Unsupported(_)), !damaged, "{status:?}");
+            assert_eq!(matches!(status, Invalid(_)), damaged);
+            assert_eq!(matches!(status, Unsupported(_)), !damaged);
         }
     }
 }
@@ -1102,7 +1098,7 @@ fn archival_doc_timestamp_own_chain_must_exist_at_archival_revision() {
     let lists = [world.clean_list(), crl(&middle, LATER, Some(END), &[])];
     // The certificate between the clock of the archive and the root can be in the timestamp, in
     // the DSS that it covers, or in one that came too late.
-    for (in_token, in_dss) in [(false, false), (true, false), (false, true)] {
+    for (i, (in_token, in_dss)) in (0..).zip([(false, false), (true, false), (false, true)]) {
         let mut pdf = world.stamped();
         let mut certs: Vec<&[u8]> = vec![&world.root.cert];
         if in_dss {
@@ -1128,14 +1124,14 @@ fn archival_doc_timestamp_own_chain_must_exist_at_archival_revision() {
         let [s, stamp] = &report.signatures[..] else {
             panic!("two signatures")
         };
-        assert_eq!(stamp.trusted_time, Valid, "{in_token} {in_dss}");
-        assert_eq!(s.status(), Valid, "{in_token} {in_dss}");
+        assert_eq!(stamp.trusted_time, Valid, "case {i}");
+        assert_eq!(s.status(), Valid, "case {i}");
         let level = if in_archive {
             PadesProfile::BLTA
         } else {
             PadesProfile::BLT
         };
-        assert_eq!(s.profile, level, "{in_token} {in_dss}");
+        assert_eq!(s.profile, level, "case {i}");
     }
 }
 
@@ -1246,7 +1242,7 @@ fn malformed_tstinfo_in_unsupported_cms_is_invalid_and_not_masked() {
     let short: Content<'_> = &|s| info(s, 31, &[]);
     let missing: Content<'_> = &|_| None;
     // The envelope is in order both times, without its certificate or with an unknown hash.
-    for unknown_hash in [false, true] {
+    for (envelope, unknown_hash) in (0..).zip([false, true]) {
         for (what, content, good) in [
             ("proper", proper, true),
             ("garbage", garbage, false),
@@ -1254,7 +1250,7 @@ fn malformed_tstinfo_in_unsupported_cms_is_invalid_and_not_masked() {
             ("short imprint", short, false),
             ("no content", missing, false),
         ] {
-            let said = format!("{what}, unknown hash: {unknown_hash}");
+            let said = format!("{what}, envelope {envelope}");
             let stamp: Stamp<'_> = &|s| {
                 let content = content(s);
                 let content = content.as_deref();
@@ -1335,7 +1331,7 @@ fn signed_attributes_are_read_to_their_end() {
     let other_name = [oid("1.2.3"), within(0, &int(1))].concat();
     let practice = seq(&[&oid("1.3.6.1.5.5.7.2.1"), &address]);
     let other = seq(&[&seq(&[&oid("1.2.3"), &octets(b"x")])]);
-    for (attributes, good) in [
+    for (i, (attributes, good)) in (0..).zip([
         (vec![named.clone()], true),
         (vec![ess(seq(&[&seq(&[&whole, &id]), &policies]))], true),
         (vec![ess(seq(&[&seq(&[&seq(&[&hash, &int(1)])])]))], false),
@@ -1379,8 +1375,7 @@ fn signed_attributes_are_read_to_their_end() {
             vec![named.clone(), attribute(ARCHIVAL, &seq(&[&int(1)]))],
             false,
         ),
-    ] {
-        let said = format!("{attributes:02x?}");
+    ]) {
         let pdf = Pdf::signed(|digest| {
             let extra = Extra {
                 attributes: Some(attributes.clone()),
@@ -1389,7 +1384,7 @@ fn signed_attributes_are_read_to_their_end() {
             signed_data(signer, DATA, None, digest, extra)
         });
         let (s, _) = world.first(&pdf);
-        assert_eq!(s.crypto_integrity == Valid, good, "{said}");
+        assert_eq!(s.crypto_integrity == Valid, good, "case {i}");
     }
     // One attribute holds one token.
     let pdf = Pdf::signed(|digest| {
@@ -1407,7 +1402,7 @@ fn timestamps_are_read_to_their_end() {
     let name = der(0x82, b"clock");
     let note = extension("1.2.3", false, &der(5, &[]));
     let demand = extension("1.2.3", true, &der(5, &[]));
-    for (fields, good) in [
+    for (i, (fields, good)) in (0..).zip([
         (vec![int(9), at()], true),
         (
             vec![
@@ -1453,14 +1448,14 @@ fn timestamps_are_read_to_their_end() {
             vec![int(9), at(), within(0, &[name.clone(), name].concat())],
             false,
         ),
-    ] {
+    ]) {
         let pdf = Pdf::signed(|digest| {
             let stamp: Stamp<'_> = &|s| token_of(&world.tsa, &sha(s), &fields, Extra::default());
             cms(&world.signer, digest, &[], &[stamp])
         });
         let (s, _) = world.first(&pdf);
         assert_eq!(s.crypto_integrity, Valid);
-        assert_eq!(s.trusted_time == Valid, good, "{fields:02x?}");
+        assert_eq!(s.trusted_time == Valid, good, "case {i}");
     }
 }
 
@@ -1478,7 +1473,7 @@ fn ocsp_answers_are_read_to_their_end() {
     };
     let longer = [int(world.signer.serial), int(1)].concat();
     let revoked = |more: &[u8]| within(1, &[&from, more].concat());
-    for (valid, (produced, answers)) in [
+    for (i, (valid, (produced, answers))) in (0..).zip([
         (true, (from.clone(), vec![good.clone()])),
         (true, beside(&int(77), GOOD)),
         (true, beside(&int(77), &revoked(&within(0, &der(10, &[1]))))),
@@ -1524,14 +1519,13 @@ fn ocsp_answers_are_read_to_their_end() {
             ),
         ),
         (false, (time(LATER), vec![good.clone()])),
-    ] {
+    ]) {
         let mut pdf = world.stamped();
         let answer = ocsp_of(root, &produced, &answers);
         pdf.evidence(&[&root.cert], &[answer, clock.clone()], &[]);
         let (s, _) = world.first(&pdf);
-        let said = format!("{answers:02x?}");
-        assert_eq!(s.revocation == Valid, valid, "{said}");
-        assert_eq!(matches!(s.revocation, Indeterminate(_)), !valid, "{said}");
+        assert_eq!(s.revocation == Valid, valid, "case {i}");
+        assert_eq!(matches!(s.revocation, Indeterminate(_)), !valid, "case {i}");
     }
 }
 
@@ -1540,19 +1534,19 @@ fn lists_are_read_to_their_end() {
     let other = |serial: &[u8], more: &[u8]| vec![seq(&[serial, &time(SIGNED), more])];
     // The list is for the certificates of people, not of authorities.
     let scope = |flag: u8| vec![extension("2.5.29.28", true, &seq(&[&der(0x81, &[flag])]))];
-    for (entries, extensions, valid) in [
+    for (i, (entries, extensions, valid)) in (0..).zip([
         (other(&int(77), &[]), vec![], true),
         (vec![], scope(255), true),
         (other(&int(77), &octets(&[])), vec![], false),
         (other(&der(2, &[0, 77]), &[]), vec![], false),
         (vec![], scope(1), false),
         (vec![], scope(0), false),
-    ] {
+    ]) {
         let mut pdf = world.stamped();
         let list = crl_of(&world.root, LATER, Some(END), &entries, &extensions);
         pdf.evidence(&[&world.root.cert], &[], &[list]);
         let (s, _) = world.first(&pdf);
-        assert_eq!(s.revocation == Valid, valid, "{entries:02x?}");
+        assert_eq!(s.revocation == Valid, valid, "case {i}");
         assert_eq!(matches!(s.revocation, Indeterminate(_)), !valid);
     }
 }
@@ -1576,7 +1570,7 @@ fn certificates_are_read_to_their_end() {
         .rposition(|w| w == inside)
         .unwrap();
     renamed.cert[at + inside.len() - 1] = 3;
-    for (id, good) in [
+    for (i, (id, good)) in (0..).zip([
         (
             person(&[flagged(255), basic(&[]), no_check(&der(5, &[]))]),
             true,
@@ -1588,10 +1582,10 @@ fn certificates_are_read_to_their_end() {
         (person(&[usage(0x80), basic(&[&der(2, &[0, 1])])]), false),
         (person(&[usage(0x80), no_check(&int(1))]), false),
         (renamed, false),
-    ] {
+    ]) {
         let pdf = Pdf::signed(|digest| cms(&id, digest, &[], &[]));
         let (s, _) = world.first(&pdf);
-        assert_eq!(s.crypto_integrity == Valid, good, "{:02x?}", id.cert);
+        assert_eq!(s.crypto_integrity == Valid, good, "case {i}");
     }
 }
 

@@ -155,7 +155,7 @@ fn signing_in_a_box_writes_a_new_file_that_is_honest_about_its_level() {
 
         let report = verify_offline(&copy, None).unwrap().document;
         let [s] = &report.signatures[..] else {
-            panic!("{report:?}")
+            panic!("one signature")
         };
         assert_eq!(s.field_name.as_deref(), Some("buyer"));
         assert_eq!(s.claims.sub_filter.as_deref(), Some("ETSI.CAdES.detached"));
@@ -325,11 +325,7 @@ fn a_file_that_holds_no_certificates_is_refused_in_the_language_of_the_window() 
             let ui = open(form(&["buyer"]), rtl);
             let sig = ui.global::<Signatures>();
             sig.invoke_chosen(0, folder.path("list.pem").into());
-            assert!(
-                sig.get_problem().starts_with(wrong),
-                "{}",
-                sig.get_problem()
-            );
+            assert!(sig.get_problem().starts_with(wrong), "rtl: {rtl}");
             assert_eq!(sig.get_trusted(), "");
             assert!(!Path::new(sig.get_problem().as_str()).is_absolute());
             let _ = ui.hide();
@@ -337,7 +333,8 @@ fn a_file_that_holds_no_certificates_is_refused_in_the_language_of_the_window() 
     });
 }
 
-/// The form with a signature of an old kind in its box, which rests on SHA-1.
+/// The form with a signature of an old kind in its box, which rests on SHA-1 and says that it is
+/// from Sara.
 fn old_signature() -> Vec<u8> {
     const RANGE: &str = "[0 0000000000 0000000000 0000000000]";
     const GAP: &str = "<3003020101000000>";
@@ -348,7 +345,7 @@ fn old_signature() -> Vec<u8> {
     let mut rows = String::new();
     for (id, body) in [
         (4, "<< /Type /Annot /Subtype /Widget /FT /Sig /T (buyer) /F 4 /P 3 0 R /Rect [40 160 200 210] /V 5 0 R >>".to_owned()),
-        (5, format!("<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.sha1 /Contents {GAP} /ByteRange {RANGE} >>")),
+        (5, format!("<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.sha1 /Name (Sara) /Contents {GAP} /ByteRange {RANGE} >>")),
     ] {
         rows += &format!("{id} 1\n{:010} 00000 n \n", out.len());
         out.extend(format!("{id} 0 obj\n{body}\nendobj\n").bytes());
@@ -389,8 +386,9 @@ fn arabic_ui_isolates_embedded_ltr_tokens() {
             let ui = open(form(&["buyer"]), rtl);
             ui.global::<Signatures>().invoke_start(0);
             settle(ui.window());
-            for said in ["\u{2068}PAdES-B-B\u{2069}", certificate, key] {
-                assert!(find(ui.window(), said).is_some(), "{said:?}");
+            let words = ["\u{2068}PAdES-B-B\u{2069}", certificate, key];
+            for (i, said) in words.into_iter().enumerate() {
+                assert!(find(ui.window(), said).is_some(), "words {i}, rtl: {rtl}");
             }
             assert!(find(ui.window(), "PAdES-B-B").is_none());
             let _ = ui.hide();
@@ -404,21 +402,24 @@ fn arabic_ui_isolates_embedded_ltr_tokens() {
             } else {
                 "SHA-1"
             };
-            assert!(facts.note.contains(weak), "{:?}", facts.note);
+            assert!(facts.note.contains(weak), "note, rtl: {rtl}");
             sig.set_open(true);
             settle(ui.window());
             let said = format!("{hash}: {}", facts.digest);
-            assert!(find(ui.window(), &said).is_some(), "{said:?}");
+            assert!(find(ui.window(), &said).is_some(), "hash, rtl: {rtl}");
 
-            // The name of the signer is set apart once, in the list too.
+            // The name of the signer is set apart once, in the list at the side too. The panel
+            // says the same, so it is closed for this. The box on the page has another name.
             let row = ui.get_signatures().row_data(0).unwrap();
-            ui.set_certificate_report("".into());
-            ui.set_sidebar_tab(3);
-            ui.set_sidebar_open(true);
-            settle(ui.window());
+            assert_eq!(row.signer, "\u{2068}Sara\u{2069}");
             let said = format!("{}: {}", row.signer, row.status);
-            assert!(row.signer.starts_with('\u{2068}'));
-            assert!(find(ui.window(), &said).is_some(), "{said:?}");
+            sig.set_open(false);
+            settle(ui.window());
+            assert!(find(ui.window(), &said).is_none(), "early, rtl: {rtl}");
+            ui.invoke_run_command("signatures".into());
+            sig.set_open(false);
+            settle(ui.window());
+            assert!(find(ui.window(), &said).is_some(), "list, rtl: {rtl}");
             let _ = ui.hide();
         }
     });
