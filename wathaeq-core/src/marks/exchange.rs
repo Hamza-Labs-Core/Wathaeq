@@ -452,8 +452,8 @@ fn collect(
     rows: &[Mark],
     fits: impl Fn(&Item) -> bool,
 ) -> Result<(Vec<Item>, usize)> {
-    // What was cut or left empty for want of room must not pass for all of it.
-    if rows.is_empty() || edit.contents_capped() {
+    // A list that was cut short must not pass for all of it.
+    if rows.is_empty() || edit.marks_capped() {
         return Err(bad());
     }
     let mut items = describe(edit, rows)?;

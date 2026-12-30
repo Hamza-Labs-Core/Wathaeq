@@ -690,51 +690,6 @@ pub(crate) fn with_followers(
     taken_along(&read_links(doc, page), deleted)
 }
 
-/// What kind of comment an annotation is and where, unless it is hidden or nowhere.
-fn read_place(dict: &HDict<'_>, kind: MarkKind, limits: Limits) -> Option<(MarkKind, Vec<Quad>)> {
-    if dict.get::<i32>(b"F").unwrap_or(0) & 2 != 0 {
-        return None;
-    }
-    let signed =
-        kind == MarkKind::Other && read_text(dict, b"NM", limits).starts_with(SIGNATURE_NAME);
-    let kind = if signed { MarkKind::Signature } else { kind };
-    let kind = measure::recognize(dict).unwrap_or_else(|| drawing::recognize(dict, kind, limits));
-    let quads = read_quads(dict, kind);
-    (!quads.is_empty()).then_some((kind, quads))
-}
-
-/// Take the comments of a page from `room` as [`read_page`] does, without reading them.
-fn measure_page(doc: &Document, page: usize, room: &mut Room) {
-    let limits = doc.limits();
-    room.next_page(limits);
-    let xref = doc.raw_pdf().xref();
-    let pages = doc.raw_pdf().pages();
-    let annots = pages
-        .get(page)
-        .and_then(|p| p.raw().get::<HArray<'_>>(b"Annots"));
-    let Some(annots) = annots else { return };
-    for item in annots.raw_iter().take(limits.max_page_annotations) {
-        let dict = match item {
-            MaybeRef::Ref(r) => xref.get::<HDict<'_>>(r.into()),
-            MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
-            MaybeRef::NotRef(_) => None,
-        };
-        let Some(dict) = dict.filter(|d| !d.contains_key(b"StateModel")) else {
-            continue;
-        };
-        let kind = dict
-            .get::<HName<'_>>(b"Subtype")
-            .and_then(|n| MarkKind::from_subtype(n.as_ref()));
-        if kind
-            .and_then(|kind| read_place(&dict, kind, limits))
-            .is_some()
-        {
-            let contents = dict.get::<HString<'_>>(b"Contents");
-            room.take(contents.map_or(0, |s| s.as_bytes().len()));
-        }
-    }
-}
-
 /// The comments of a page, and the decisions about them. What they say is taken from `room`.
 fn read_page(doc: &Document, page: usize, room: &mut Room) -> (Vec<Existing>, Vec<Decision>) {
     let limits = doc.limits();
@@ -773,9 +728,22 @@ fn read_page(doc: &Document, page: usize, room: &mut Room) -> (Vec<Existing>, Ve
             }));
             continue;
         }
-        let Some((kind, mut quads)) = read_place(&dict, kind, limits) else {
+        if flags & 2 != 0 {
             continue;
+        }
+        let kind = if kind == MarkKind::Other
+            && read_text(&dict, b"NM", limits).starts_with(SIGNATURE_NAME)
+        {
+            MarkKind::Signature
+        } else {
+            kind
         };
+        let kind =
+            measure::recognize(&dict).unwrap_or_else(|| drawing::recognize(&dict, kind, limits));
+        let mut quads = read_quads(&dict, kind);
+        if quads.is_empty() {
+            continue;
+        }
         let mut color = read_color(&dict);
         let mut typed = None;
         if matches!(
@@ -1473,42 +1441,19 @@ impl EditSession {
         let mut documents = HashMap::new();
         let mut room = Room::new(self.limits);
         for page in 0..self.current.pages.len() {
-            if out.len() >= MAX_LISTED_MARKS {
+            self.page_marks_into(page, &mut out, &mut documents, &mut room);
+            if out.len() > MAX_LISTED_MARKS {
                 out.truncate(MAX_LISTED_MARKS);
                 return (out, true);
             }
-            self.page_marks_into(page, &mut out, &mut documents, &mut room);
         }
         (out, room.cut)
     }
 
-    /// Whether the comments say more than [`Self::marks`] reads of them.
-    fn contents_capped(&self) -> bool {
-        let mut documents = HashMap::new();
-        let mut room = Room::new(self.limits);
-        (0..self.current.pages.len()).any(|page| {
-            if let Some((doc, _, page)) = self.marked_page(page, &mut documents) {
-                measure_page(doc, page, &mut room);
-            }
-            room.cut
-        })
-    }
-
-    /// The document and the page that hold the annotations of the page at `page`, with the number
-    /// of that document.
-    fn marked_page<'d>(
-        &self,
-        page: usize,
-        documents: &'d mut HashMap<usize, Arc<Document>>,
-    ) -> Option<(&'d Document, usize, usize)> {
-        let (source, page) = self.mark_target(page).ok()??;
-        let doc: &Document = match documents.entry(source) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(self.form_source(source).ok()?)
-            }
-        };
-        Some((doc, source, page))
+    /// Whether [`Self::marks`] cuts the list short. It asks the list itself, because what counts
+    /// depends on edits and on which annotations are one comment.
+    fn marks_capped(&self) -> bool {
+        self.marks().1
     }
 
     fn page_marks_into(
@@ -1518,10 +1463,19 @@ impl EditSession {
         documents: &mut HashMap<usize, Arc<Document>>,
         room: &mut Room,
     ) {
-        let Some((doc, source, source_page)) = self.marked_page(page, documents) else {
+        let Ok(Some((source, source_page))) = self.mark_target(page) else {
             return;
         };
         let marks = &self.current.marks;
+        let doc = match documents.entry(source) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Ok(doc) = self.form_source(source) else {
+                    return;
+                };
+                e.insert(doc)
+            }
+        };
         let (comments, decisions) = read_page(doc, source_page, room);
         let links = read_links(doc, source_page);
         let threads = Threads::new(&comments, &decisions, &links);

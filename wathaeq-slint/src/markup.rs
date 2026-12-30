@@ -1883,6 +1883,19 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         }
         let path = std::path::Path::new(path.as_str());
         let rtl = win.get_rtl();
+        // The summary is for reading. The others would pass a part of the list for all of it.
+        if mode != 2 && d.parts.state.borrow().markup.capped {
+            win.set_status("".into());
+            win.set_error_text(
+                if rtl {
+                    "لا يمكن تصدير التعليقات أو استيرادها لأنها أكثر من أن تُقرأ كلها كاملة."
+                } else {
+                    "Comments cannot be exported or imported, because there are too many to read all of them in full."
+                }
+                .into(),
+            );
+            return;
+        }
         if mode == 0 {
             let limits = wathaeq_core::Limits {
                 max_input_bytes: exchange::MAX_BYTES,

@@ -564,13 +564,13 @@ export component CommentsPanel inherits Rectangle {
                     IconButton {
                         icon: AppIcons.import;
                         text: root.rtl ? "استيراد التعليقات" : "Import comments";
-                        enabled: root.enabled;
+                        enabled: root.enabled && !Markup.capped;
                         clicked => { Markup.choose-comments(0); }
                     }
                     IconButton {
                         icon: AppIcons.export;
                         text: root.rtl ? "تصدير التعليقات" : "Export comments";
-                        enabled: root.enabled && Markup.cards.length > 0;
+                        enabled: root.enabled && !Markup.capped && Markup.cards.length > 0;
                         clicked => { Markup.choose-comments(1); }
                     }
                     IconButton {
@@ -603,7 +603,7 @@ export component CommentsPanel inherits Rectangle {
             if Markup.can-share: IconLabelButton {
                 icon: AppIcons.export;
                 label: root.rtl ? "تصدير تعليقات الويب (W3C)" : "Export W3C Web Annotations";
-                enabled: root.enabled && Markup.cards.length > 0;
+                enabled: root.enabled && !Markup.capped && Markup.cards.length > 0;
                 clicked => { Markup.choose-comments(3); }
             }
             ComboBox {
