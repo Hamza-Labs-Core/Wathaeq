@@ -64,6 +64,8 @@ pub fn verify_offline(
 struct Proven<'a> {
     time: NaiveDateTime,
     authority: Option<String>,
+    /// The certificate that signed the timestamp.
+    signer: &'a [u8],
     path: Vec<&'a [u8]>,
     /// The revision of a document timestamp. `None` for one inside the signature.
     revision: Option<usize>,
@@ -73,13 +75,30 @@ struct Proven<'a> {
 struct Later<'b, 'a> {
     revision: usize,
     proven: &'b Proven<'a>,
-    held: Option<Evidence<'a>>,
+    held: Option<&'b Evidence<'a>>,
 }
 
 enum Parsed<'a> {
     Signature(SignedData<'a>),
     Stamp(Token<'a>),
     Unknown,
+}
+impl<'a> Parsed<'a> {
+    /// What came inside the signature, and inside a timestamp in it.
+    fn evidence(&self) -> Evidence<'a> {
+        let mut carried = Evidence::default();
+        match self {
+            Self::Signature(cms) => {
+                carried.add_cms(cms);
+                if let Some(token) = cms.timestamp.and_then(Token::parse) {
+                    carried.add_cms(&token.cms);
+                }
+            }
+            Self::Stamp(token) => carried.add_cms(&token.cms),
+            Self::Unknown => {}
+        }
+        carried
+    }
 }
 
 /// Judges the certificates of a path, the root aside.
@@ -182,6 +201,7 @@ impl OfflineVerifier {
         Ok(Proven {
             time: token.time,
             authority: token.authority(),
+            signer: token.cms.signer(),
             path,
             revision,
         })
@@ -310,11 +330,7 @@ impl OfflineVerifier {
         let mut trusted_time = NotChecked;
         if let Some(raw) = cms.timestamp {
             let proven = match Token::parse(raw) {
-                Some(token) => {
-                    let mut evidence = all.clone();
-                    evidence.add_cms(&token.cms);
-                    self.prove(&token, &[cms.signature], &evidence, now, None)
-                }
+                Some(token) => self.prove(&token, &[cms.signature], all, now, None),
                 None => Err(Unsupported("Unreadable timestamp".into())),
             };
             match proven {
@@ -322,14 +338,17 @@ impl OfflineVerifier {
                 Err(why) => trusted_time = why,
             }
         }
+        // A timestamp in the signature that is wrong stays wrong, whatever comes after it.
+        let broken = matches!(trusted_time, Invalid(_));
         for Later {
             revision, proven, ..
-        } in later
+        } in later.iter().filter(|_| !broken)
         {
             if time.as_ref().is_none_or(|t| proven.time < t.time) {
                 time = Some(Proven {
                     time: proven.time,
                     authority: proven.authority.clone(),
+                    signer: proven.signer,
                     path: proven.path.clone(),
                     revision: Some(*revision),
                 });
@@ -358,24 +377,22 @@ impl OfflineVerifier {
             (Some(path), TrustPolicy::AtTrustedTime) => path,
             _ => &current,
         };
-        // The authority that proved the time is a part of what has to be checked. Not here
-        // for a document timestamp that is itself the archive: nothing can come after it.
-        let settled = |evidence: &Evidence<'_>, path: &[&[u8]], archive: Option<usize>| {
-            let mut status = summary(&revoked(path, evidence, when, false));
-            if let Some(t) = &time {
-                if archive.is_none() || t.revision.is_none_or(|r| Some(r) < archive) {
-                    let at = When { at: t.time, now };
-                    status = worst(status, summary(&revoked(&t.path, evidence, at, true)));
-                }
-            }
-            status
-        };
         let status = |r: &Result<Vec<&[u8]>, trust::Refusal>| match r {
             Ok(_) => Valid,
             Err(why) => why.status(),
         };
         let revocation = match governing {
-            Ok(path) => settled(all, path, None),
+            Ok(path) => {
+                let signer = summary(&revoked(path, all, when, false));
+                // The authority that proved the time is a part of what has to be checked.
+                match &time {
+                    Some(t) => {
+                        let at = When { at: t.time, now };
+                        worst(signer, summary(&revoked(&t.path, all, at, true)))
+                    }
+                    None => signer,
+                }
+            }
             Err(_) => {
                 // Without a trusted path nobody can vouch for the certificate, but its own
                 // issuer can still have revoked it.
@@ -398,23 +415,22 @@ impl OfflineVerifier {
         } else if !trusted || revocation != Valid {
             PadesProfile::BT
         } else {
-            // The archive holds only with what it had when it was timestamped.
+            // The archive holds only with what it had when it was timestamped, so both paths are
+            // looked for again in that alone.
             let archived = later.iter().any(|l| {
-                l.held.as_ref().is_some_and(|held| {
-                    let mut held = held.clone();
-                    held.add_cms(cms);
-                    if let Some(token) = cms.timestamp.and_then(Token::parse) {
-                        held.add_cms(&token.cms);
-                    }
-                    let path = trust::path(
-                        cms.signer(),
-                        &held.certs,
-                        &self.roots,
-                        when.at,
-                        Purpose::Sign,
-                    );
-                    path.is_ok_and(|p| settled(&held, &p, Some(l.revision)) == Valid)
-                })
+                let Some(held) = l.held else { return false };
+                let good = |leaf, when: When, purpose| {
+                    trust::path(leaf, &held.certs, &self.roots, when.at, purpose).is_ok_and(|p| {
+                        summary(&revoked(&p, held, when, purpose == Purpose::Stamp)) == Valid
+                    })
+                };
+                // Not for the authority of the archive itself: nothing can come after it.
+                let earlier = time
+                    .as_ref()
+                    .filter(|t| t.revision.is_none_or(|r| r < l.revision));
+                good(cms.signer(), when, Purpose::Sign)
+                    && earlier
+                        .is_none_or(|t| good(t.signer, When { at: t.time, now }, Purpose::Stamp))
             });
             if archived {
                 PadesProfile::BLTA
@@ -459,13 +475,10 @@ impl EvidenceVerifier for OfflineVerifier {
             .collect();
         // All that any part of the document carries helps to find a path. None of it is
         // believed without a signature by the one it has to come from.
+        let carried: Vec<_> = parsed.iter().map(Parsed::evidence).collect();
         let mut shared = Evidence::default();
-        for (s, p) in slices.iter().zip(&parsed) {
-            match p {
-                Parsed::Signature(cms) => shared.add_cms(cms),
-                Parsed::Stamp(token) => shared.add_cms(&token.cms),
-                Parsed::Unknown => {}
-            }
+        for (s, own) in slices.iter().zip(&carried) {
+            shared.add(own);
             if let Some(vri) = s.vri {
                 shared.add_vri(vri);
             }
@@ -487,6 +500,24 @@ impl EvidenceVerifier for OfflineVerifier {
                 _ => None,
             })
             .collect();
+        // What a document timestamp covers: the DSS of its revision, and what the signatures
+        // before it brought. Nothing that came later.
+        let held: Vec<_> = slices
+            .iter()
+            .map(|s| {
+                let dss = s
+                    .signed_dss
+                    .filter(|_| s.kind == SignatureKind::DocTimeStamp)?;
+                let mut held = Evidence::default();
+                held.add_dss(dss);
+                for (earlier, own) in slices.iter().zip(&carried) {
+                    if earlier.revision_index < s.revision_index {
+                        held.add(own);
+                    }
+                }
+                Some(held)
+            })
+            .collect();
 
         slices
             .iter()
@@ -497,19 +528,13 @@ impl EvidenceVerifier for OfflineVerifier {
                     Parsed::Signature(cms) => {
                         let later: Vec<_> = slices[i + 1..]
                             .iter()
-                            .zip(&proven[i + 1..])
+                            .zip(proven[i + 1..].iter().zip(&held[i + 1..]))
                             .filter(|(l, _)| l.revision_index > s.revision_index)
-                            .filter_map(|(l, p)| {
-                                let proven = p.as_ref()?.as_ref().ok()?;
-                                let held = l.signed_dss.map(|dss| {
-                                    let mut held = Evidence::default();
-                                    held.add_dss(dss);
-                                    held
-                                });
+                            .filter_map(|(l, (proven, held))| {
                                 Some(Later {
                                     revision: l.revision_index,
-                                    proven,
-                                    held,
+                                    proven: proven.as_ref()?.as_ref().ok()?,
+                                    held: held.as_ref(),
                                 })
                             })
                             .collect();

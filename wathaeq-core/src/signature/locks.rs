@@ -55,6 +55,7 @@ pub(super) struct Forms {
     names: BTreeSet<String>,
     /// Signed, locked or read-only, or asking for something that is not supported.
     locked: BTreeSet<String>,
+    /// There is a signature or a timestamp, in a field or not.
     signed: bool,
 }
 
@@ -711,17 +712,30 @@ impl Walk<'_> {
     }
 }
 
+/// Whether the permissions are of a kind that this app never writes, and that only the replay of
+/// all revisions knows.
+fn wider(transform: &V) -> bool {
+    let Some(params) = transform.dict_get(b"TransformParams") else {
+        return false;
+    };
+    (named(transform, b"TransformMethod", b"DocMDP") && params.dict_get(b"P") != Some(&V::Int(2)))
+        || (named(transform, b"TransformMethod", b"FieldMDP")
+            && !named(params, b"Action", b"Include"))
+}
+
 /// Whether every signature has the permissions that this app writes, with nothing between one
 /// and the next. Then the strictest rules apply.
 fn own_history(
     doc: &Document,
     info: &BaseXrefInfo,
+    verified: &History,
     catalog: &V,
     slots: &BTreeMap<String, Slot>,
     signed: &[String],
     limits: Limits,
 ) -> Result<bool> {
-    if catalog.dict_get(b"DSS").is_some() {
+    // A timestamp without a field is not among the signed ones.
+    if catalog.dict_get(b"DSS").is_some() || signed.len() != verified.signatures.len() {
         return Ok(false);
     }
     let mut oldest = 0;
@@ -731,7 +745,12 @@ fn own_history(
             return Err(invalid("indirect signature required"));
         };
         let sig = resolve_dict(doc, info, value.unwrap_or(&V::Null), limits)?;
-        if named(&sig, b"Type", b"DocTimeStamp") || sig.dict_get(b"Reference").is_none() {
+        let Some(reference) = sig.dict_get(b"Reference") else {
+            return Ok(false);
+        };
+        if named(&sig, b"Type", b"DocTimeStamp")
+            || matches!(reference, V::Array(all) if all.iter().any(wider))
+        {
             return Ok(false);
         }
         let place = info
@@ -907,14 +926,13 @@ impl Forms {
             signed,
             ..
         } = walk;
-        if signed.len() != verified.signatures.len()
-            || signed.len() != doc.security_report().signatures.len()
-        {
+        let total = verified.signatures.len();
+        if signed.len() > total || total != doc.security_report().signatures.len() {
             return Err(invalid("unaccounted signatures or certification"));
         }
         let mut locked = blocked;
-        if !signed.is_empty() {
-            let settled = if own_history(doc, info, &catalog, &slots, &signed, limits)? {
+        if total > 0 {
+            let settled = if own_history(doc, info, verified, &catalog, &slots, &signed, limits)? {
                 if signed.iter().any(|key| hidden.contains(key)) {
                     return Err(invalid(
                         "widget must be visible and printable on exactly one page",
@@ -934,7 +952,7 @@ impl Forms {
             } else {
                 // Another app signed, or validation material came in between. The replay of all
                 // revisions decides, and it knows only what it can prove to be harmless.
-                super::report::settled(pdf.data().as_ref(), info, limits)?
+                super::report::settled(pdf.data().as_ref(), info, signed.len(), limits)?
                     .into_iter()
                     .collect()
             };
@@ -947,7 +965,7 @@ impl Forms {
             slots,
             names,
             locked,
-            signed: !signed.is_empty(),
+            signed: total > 0,
         })
     }
 

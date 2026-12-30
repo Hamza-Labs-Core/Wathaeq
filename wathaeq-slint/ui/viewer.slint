@@ -3451,7 +3451,7 @@ export component WathaeqViewer inherits Rectangle {
                             height: 60px;
                             width: root.sidebar-w - 4px;
                             accessible-role: button;
-                            accessible-label: "\u{2068}" + sig.signer + "\u{2069}: " + sig.status;
+                            accessible-label: sig.signer + ": " + sig.status;
                             accessible-action-default => { root.show-signature(n); }
                             TouchArea {
                                 mouse-cursor: pointer;

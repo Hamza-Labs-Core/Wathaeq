@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! RFC 3161 tokens. A token proves a time only after its imprint, its signature and the
 //! authority behind it have all been checked.
-use super::cms::{date, Hash, Reader, SignedData, STAMP};
+use super::cms::{generalized_time, shortest, Hash, Reader, SignedData, STAMP};
 use super::trust::{self, Cert, Purpose, Refusal};
 use super::VerificationStatus::{self, Indeterminate, Invalid, Unsupported, Valid};
 use chrono::NaiveDateTime;
@@ -14,23 +14,56 @@ pub(super) struct Token<'a> {
     pub time: NaiveDateTime,
 }
 
+/// Accuracy: seconds, then thousandths and millionths from 1 to 999, each only if it is needed.
+fn accuracy(mut value: Reader<'_>) -> Option<()> {
+    if value.peek() == Some(2) {
+        value.integer()?;
+    }
+    for tag in [128, 129] {
+        if let Some(Reader(part)) = value.maybe(tag)? {
+            let number = match *part {
+                [low] if low < 128 => u16::from(low),
+                [high, low] if high < 128 && shortest(part) => u16::from_be_bytes([high, low]),
+                _ => return None,
+            };
+            if !(1..=999).contains(&number) {
+                return None;
+            }
+        }
+    }
+    value.done()
+}
+
 impl<'a> Token<'a> {
     pub fn parse(raw: &'a [u8]) -> Option<Self> {
         let cms = SignedData::parse(raw, STAMP)?;
         let mut info = Reader(cms.content?).only(48)?;
-        if info.take(2)?.0 != [1] {
+        if info.integer()? != [1] {
             return None;
         }
         info.take(6)?;
         let mut imprint = info.take(48)?;
         let hash = Hash::of(imprint.algorithm()?).filter(|h| *h != Hash::Sha1)?;
         let bytes = imprint.only(4)?.0;
-        info.take(2)?;
-        let time = date(&mut info)?;
-        // Accuracy, ordering, nonce, name and extensions decide nothing here.
-        while !info.0.is_empty() {
-            info.any()?;
+        info.integer()?;
+        let time = generalized_time(&mut info)?;
+        // Accuracy, ordering, nonce, name and extensions decide nothing here, but they come in
+        // this order and nothing else does.
+        if let Some(value) = info.maybe(48)? {
+            accuracy(value)?;
         }
+        info.default_false_bool(1)?;
+        if info.peek() == Some(2) {
+            info.integer()?;
+        }
+        if let Some(mut name) = info.maybe(160)? {
+            name.any()?;
+            name.done()?;
+        }
+        if let Some(list) = info.maybe(161)? {
+            trust::extensions(list, |_, critical, _| (!critical).then_some(()))?;
+        }
+        info.done()?;
         Some(Self {
             cms,
             hash,

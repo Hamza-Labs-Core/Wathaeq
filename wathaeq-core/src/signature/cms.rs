@@ -117,6 +117,19 @@ impl<'a> Reader<'a> {
     pub fn any(&mut self) -> Option<&'a [u8]> {
         self.full(self.peek()?)
     }
+    /// The content of an INTEGER in its shortest form.
+    pub fn integer(&mut self) -> Option<&'a [u8]> {
+        self.take(2).map(|v| v.0).filter(|v| shortest(v))
+    }
+    /// A BOOLEAN with this tag that is false when it is left out. DER leaves out a false one,
+    /// and writes a true one in a single way.
+    pub fn default_false_bool(&mut self, tag: u8) -> Option<bool> {
+        match self.maybe(tag)? {
+            None => Some(false),
+            Some(Reader([255])) => Some(true),
+            Some(_) => None,
+        }
+    }
     /// The content of a BIT STRING that is made of whole bytes.
     pub fn bits(&mut self) -> Option<&'a [u8]> {
         let (unused, bits) = self.take(3)?.0.split_first()?;
@@ -133,32 +146,44 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// UTCTime or GeneralizedTime. Fractions of a second are dropped.
+/// Whether this is the shortest way to write an INTEGER.
+pub(super) fn shortest(v: &[u8]) -> bool {
+    match v {
+        [] => false,
+        [0, next, ..] => *next >= 128,
+        [255, next, ..] => *next < 128,
+        _ => true,
+    }
+}
+
+const TIME: &str = "%Y%m%d%H%M%SZ";
+
+/// UTCTime or GeneralizedTime, as certificates and CRLs have them.
 pub(super) fn date(r: &mut Reader<'_>) -> Option<NaiveDateTime> {
-    let raw = if r.peek() == Some(23) {
-        let v = std::str::from_utf8(r.take(23)?.0).ok()?;
-        format!(
-            "{}{v}",
-            if v.get(..2)?.parse::<u8>().ok()? < 50 {
-                "20"
-            } else {
-                "19"
-            }
-        )
+    if r.peek() != Some(23) {
+        return generalized_time(r);
+    }
+    let v = std::str::from_utf8(r.take(23)?.0).ok()?;
+    let century = if v.get(..2)?.parse::<u8>().ok()? < 50 {
+        "20"
     } else {
-        let v = std::str::from_utf8(r.take(24)?.0).ok()?;
-        match v.split_once('.') {
-            Some((whole, rest)) => {
-                let digits = rest.strip_suffix('Z')?;
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                format!("{whole}Z")
-            }
-            None => v.to_owned(),
-        }
+        "19"
     };
-    NaiveDateTime::parse_from_str(&raw, "%Y%m%d%H%M%SZ").ok()
+    NaiveDateTime::parse_from_str(&format!("{century}{v}"), TIME).ok()
+}
+
+/// GeneralizedTime, the only one that timestamps and OCSP know. Fractions of a second are
+/// dropped.
+pub(super) fn generalized_time(r: &mut Reader<'_>) -> Option<NaiveDateTime> {
+    let v = std::str::from_utf8(r.take(24)?.0).ok()?;
+    let Some((whole, rest)) = v.split_once('.') else {
+        return NaiveDateTime::parse_from_str(v, TIME).ok();
+    };
+    let digits = rest.strip_suffix('Z')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(&format!("{whole}Z"), TIME).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,7 +310,7 @@ impl<'a> SignedData<'a> {
             return None;
         }
         let mut sd = outer.only(160)?.only(48)?;
-        if !matches!(sd.take(2)?.0, [1 | 3 | 4 | 5]) {
+        if !matches!(sd.integer()?, [1 | 3 | 4 | 5]) {
             return None;
         }
         let mut algorithms = sd.take(49)?;
@@ -308,7 +333,7 @@ impl<'a> SignedData<'a> {
         let mut bag = sd.maybe(160)?.unwrap_or(Reader(&[]));
         let mut lists = sd.maybe(161)?.unwrap_or(Reader(&[]));
         let mut signer = sd.only(49)?.only(48)?;
-        if !matches!(signer.take(2)?.0, [1 | 3]) {
+        if !matches!(signer.integer()?, [1 | 3]) {
             return None;
         }
         let sid = signer.any()?;
@@ -340,8 +365,12 @@ impl<'a> SignedData<'a> {
                 crls.push(item);
             } else if item[0] == 161 {
                 let mut other = Reader(item).only(161)?;
-                if other.take(6)?.0 == RI_OCSP {
-                    ocsps.push(other.full(48)?);
+                let format = other.take(6)?.0;
+                let info = other.any()?;
+                other.done()?;
+                if format == RI_OCSP {
+                    Reader(info).only(48)?;
+                    ocsps.push(info);
                 }
             }
         }
@@ -401,7 +430,10 @@ impl<'a> SignedData<'a> {
                 let id = attr.take(6)?.0;
                 let mut set = attr.only(49)?;
                 match id {
-                    TOKEN if timestamp.is_none() => timestamp = Some(set.any()?),
+                    TOKEN if timestamp.is_none() => {
+                        timestamp = Some(set.full(48)?);
+                        set.done()?;
+                    }
                     ARCHIVAL => archival(set, &mut crls, &mut ocsps)?,
                     _ => {}
                 }
@@ -425,17 +457,37 @@ impl<'a> SignedData<'a> {
     }
 }
 
-/// Whether the first ESSCertID is that of this certificate.
+/// Whether the first ESSCertID is that of this certificate. All of them have to be readable.
 fn names(set: Reader<'_>, v2: bool, cert: &[u8]) -> Option<bool> {
-    let mut id = set.only(48)?.take(48)?.take(48)?;
-    let hash = if !v2 {
-        Hash::Sha1
-    } else if id.peek() == Some(48) {
-        Hash::of(id.algorithm()?)?
-    } else {
-        Hash::Sha256
-    };
-    Some(id.take(4)?.0 == hash.parts(&[cert]).as_ref())
+    let mut value = set.only(48)?;
+    let mut ids = value.take(48)?;
+    // The policies, which decide nothing here.
+    value.maybe(48)?;
+    value.done()?;
+    let mut first = None;
+    while first.is_none() || !ids.0.is_empty() {
+        let mut id = ids.take(48)?;
+        let hash = if !v2 {
+            Hash::Sha1
+        } else if id.peek() == Some(48) {
+            Hash::of(id.algorithm()?).filter(|h| *h != Hash::Sha1)?
+        } else {
+            Hash::Sha256
+        };
+        let named = id.take(4)?.0;
+        if let Some(mut issuer) = id.maybe(48)? {
+            issuer.take(48)?;
+            issuer.integer()?;
+            issuer.done()?;
+        }
+        id.done()?;
+        let own = hash.parts(&[cert]);
+        if named.len() != own.as_ref().len() {
+            return None;
+        }
+        first.get_or_insert(named == own.as_ref());
+    }
+    first
 }
 
 fn archival<'a>(
@@ -455,7 +507,11 @@ fn archival<'a>(
             }
         }
     }
-    Some(())
+    // Other kinds of evidence, which nobody uses.
+    if let Some(list) = info.maybe(162)? {
+        list.only(48)?;
+    }
+    info.done()
 }
 
 #[cfg(test)]

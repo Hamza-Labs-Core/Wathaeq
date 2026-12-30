@@ -421,15 +421,24 @@ fn run(
 
 /// The fields that earlier signatures lock, once each of them is known to cover its revision
 /// and only permitted changes came after it. Any doubt is an error.
+///
+/// `in_fields` signatures are in the form now. Any other one has to be a document timestamp,
+/// the only kind that needs no field.
 pub(super) fn settled(
     bytes: &[u8],
     info: &BaseXrefInfo,
+    in_fields: usize,
     limits: Limits,
 ) -> Result<HashSet<String>> {
     let (history, index) = history::index(bytes, info, limits)?;
     let analysis = diff::analyze(bytes, info, &history, &index, limits)?;
     if analysis.sealed {
         return Err(invalid("the certification permits no further signatures"));
+    }
+    let (fields, loose): (Vec<&Candidate>, Vec<&Candidate>) =
+        analysis.candidates.iter().partition(|c| c.in_field);
+    if fields.len() != in_fields || loose.iter().any(|c| c.kind != SignatureKind::DocTimeStamp) {
+        return Err(invalid("unaccounted signatures or certification"));
     }
     let mut work = limits.max_input_bytes.saturating_mul(8);
     for candidate in analysis.candidates {
@@ -453,6 +462,8 @@ pub(super) struct Candidate {
     pub gap: Range<usize>,
     pub end: RangeInclusive<usize>,
     pub kind: SignatureKind,
+    /// A field of the form holds it, not only an object of its own.
+    pub in_field: bool,
     pub field_name: Option<String>,
     pub claims: SignatureClaims,
     pub changes: ChangeClassification,

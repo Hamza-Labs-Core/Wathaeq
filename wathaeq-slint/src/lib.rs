@@ -3371,10 +3371,10 @@ fn certificate_action(
     if action != 2 {
         return Some(certificate::check(&pdf, None, ar));
     }
-    let cert = pick(["Signer certificate chain (PEM)", "سلسلة شهادة الموقّع (PEM)"])?;
+    let cert = pick(["Signer certificate chain (PEM)", "سلسلة شهادة الموقّع (\u{2068}PEM\u{2069})"])?;
     let private = pick([
         "Unencrypted PKCS#8 PEM private key",
-        "المفتاح الخاص غير المشفر (PKCS#8 PEM)",
+        "المفتاح الخاص غير المشفر (\u{2068}PKCS#8 PEM\u{2069})",
     ])?;
     let dest = rfd::FileDialog::new()
         .set_title(

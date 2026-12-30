@@ -202,7 +202,7 @@ fn explain(why: &str, a: usize) -> Option<&'static str> {
             "Revoked" => ["The certificate was revoked.", "أُلغيت الشهادة."],
             "Legacy SHA-1" => [
                 "It uses SHA-1, which is too weak to rely on.",
-                "يستخدم SHA-1، وهي طريقة أضعف من أن يُعتمد عليها.",
+                "يستخدم \u{2068}SHA-1\u{2069}، وهي طريقة أضعف من أن يُعتمد عليها.",
             ],
             "CMS" | "unsupported signature type or subfilter" => [
                 "This kind of signature is not supported.",
@@ -959,10 +959,13 @@ impl Desk {
 fn ask(which: i32, a: usize) -> Option<PathBuf> {
     let title = match which {
         0 => ["Certificates that you trust", "شهادات تثق بها"],
-        1 => ["Signer certificate chain (PEM)", "سلسلة شهادة الموقّع (PEM)"],
+        1 => [
+            "Signer certificate chain (PEM)",
+            "سلسلة شهادة الموقّع (\u{2068}PEM\u{2069})",
+        ],
         _ => [
             "Unencrypted PKCS#8 PEM private key",
-            "المفتاح الخاص غير المشفر (PKCS#8 PEM)",
+            "المفتاح الخاص غير المشفر (\u{2068}PKCS#8 PEM\u{2069})",
         ],
     }[a];
     rfd::FileDialog::new()

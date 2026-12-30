@@ -86,7 +86,7 @@ pub(super) fn extensions<'a>(
             return None;
         }
         seen.push(id);
-        let critical = e.maybe(1)?.is_some_and(|v| v.0 != [0]);
+        let critical = e.default_false_bool(1)?;
         each(id, critical, e.only(4)?)?;
     }
     Some(())
@@ -96,24 +96,34 @@ impl<'a> Cert<'a> {
     pub fn parse(raw: &'a [u8]) -> Option<Self> {
         let mut outer = Reader(raw).only(48)?;
         let tbs = outer.full(48)?;
-        let algorithm = outer.take(48)?.take(6)?.0;
+        let algorithm = outer.full(48)?;
         let signature = outer.bits()?;
         outer.done()?;
         let mut t = Reader(tbs).only(48)?;
-        t.maybe(160)?;
-        let serial = t.take(2)?.0;
-        t.take(48)?;
+        if let Some(mut version) = t.maybe(160)? {
+            if !matches!(version.integer()?, [1 | 2]) {
+                return None;
+            }
+            version.done()?;
+        }
+        let serial = t.integer()?;
+        // The signed part names the algorithm too, so that nobody can swap it.
+        if t.full(48)? != algorithm {
+            return None;
+        }
+        let algorithm = Reader(algorithm).only(48)?.take(6)?.0;
         let issuer = t.full(48)?;
         let mut dates = t.take(48)?;
         let start = date(&mut dates)?;
         let end = date(&mut dates)?;
         dates.done()?;
         let subject = t.full(48)?;
-        let mut key = t.take(48)?;
+        let mut info = t.take(48)?;
         let key = Key {
-            algorithm: key.take(48)?.0,
-            bits: key.bits()?,
+            algorithm: info.take(48)?.0,
+            bits: info.bits()?,
         };
+        info.done()?;
         let mut cert = Self {
             issuer,
             subject,
@@ -138,7 +148,15 @@ impl<'a> Cert<'a> {
             extensions(list.only(48)?, |id, _, value| {
                 match id {
                     [85, 29, 15] => cert.usage = Some(*value.only(3)?.0.get(1)?),
-                    [85, 29, 19] => cert.ca = value.only(48)?.0.starts_with(&[1, 1, 255]),
+                    [85, 29, 19] => {
+                        let mut basic = value.only(48)?;
+                        cert.ca = basic.default_false_bool(1)?;
+                        // How many authorities may follow. Nobody writes less than none.
+                        if basic.peek() == Some(2) && basic.integer()?[0] > 127 {
+                            return None;
+                        }
+                        basic.done()?;
+                    }
                     [85, 29, 14] => cert.key_id = Some(value.only(4)?.0),
                     [85, 29, 31] => cert.points = value.0,
                     [85, 29, 37] => {
@@ -152,7 +170,10 @@ impl<'a> Cert<'a> {
                         }
                         cert.purposes = Some(purposes);
                     }
-                    NO_CHECK => cert.no_check = true,
+                    NO_CHECK => {
+                        value.only(5)?.done()?;
+                        cert.no_check = true;
+                    }
                     _ => {}
                 }
                 Some(())
@@ -221,15 +242,17 @@ fn attributes(raw: &[u8]) -> Option<Vec<(&'static str, String)>> {
         let mut set = dn.take(49)?;
         while !set.0.is_empty() {
             let mut pair = set.take(48)?;
-            let label = match pair.take(6)?.0 {
+            let id = pair.take(6)?.0;
+            let tag = pair.peek()?;
+            let val = pair.take(tag)?.0;
+            pair.done()?;
+            let label = match id {
                 [85, 4, 3] => "CN",
                 [85, 4, 10] => "O",
                 [85, 4, 6] => "C",
                 [85, 4, 11] => "OU",
                 _ => continue,
             };
-            let tag = pair.peek()?;
-            let val = pair.take(tag)?.0;
             // BMPString is the only one that is not close to UTF-8.
             let text = if tag == 30 {
                 let units: Vec<u16> = val

@@ -4,7 +4,7 @@
 //! An answer counts when the issuer, or a responder that the issuer authorized, signed it for
 //! exactly this certificate, and when it covers the instant in question. Everything else
 //! leaves the certificate unknown, which is never the same as good.
-use super::cms::{date, Hash, Reader, SignedData};
+use super::cms::{date, generalized_time, Hash, Reader, SignedData};
 use super::trust::{extensions, Cert, CRL_SIGN, OCSP_SIGNING};
 use super::{DssEvidence, VriEvidence};
 use chrono::{NaiveDateTime, TimeDelta};
@@ -31,6 +31,11 @@ fn extend<'a>(to: &mut Vec<&'a [u8]>, from: impl IntoIterator<Item = &'a [u8]>) 
 }
 
 impl<'a> Evidence<'a> {
+    pub fn add(&mut self, other: &Self) {
+        extend(&mut self.certs, other.certs.iter().copied());
+        extend(&mut self.ocsps, other.ocsps.iter().copied());
+        extend(&mut self.crls, other.crls.iter().copied());
+    }
     pub fn add_cms(&mut self, cms: &SignedData<'a>) {
         extend(&mut self.certs, cms.certs.iter().copied());
         extend(&mut self.ocsps, cms.ocsps.iter().copied());
@@ -120,9 +125,9 @@ fn from_lists(cert: &Cert<'_>, issuer: &Cert<'_>, evidence: &Evidence<'_>, when:
 }
 
 /// The reason in a CRL entry or in an OCSP answer.
-fn reason(mut value: Reader<'_>) -> Option<u8> {
-    match value.take(10)?.0 {
-        [code] => Some(*code),
+fn reason(value: Reader<'_>) -> Option<u8> {
+    match value.only(10)?.0 {
+        [code @ (0..=6 | 8..=10)] => Some(*code),
         _ => None,
     }
 }
@@ -166,7 +171,7 @@ fn from_ocsp(
         return None;
     }
     let responder = data.any()?;
-    let produced = date(&mut data)?;
+    let produced = generalized_time(&mut data)?;
     let mut answers = data.take(48)?;
     if let Some(list) = data.maybe(161)? {
         // Nothing critical is known here.
@@ -179,32 +184,54 @@ fn from_ocsp(
         let mut one = answers.take(48)?;
         let mut id = one.take(48)?;
         let hash = Hash::of(id.algorithm()?)?;
-        let about = id.take(4)?.0 == hash.parts(&[issuer.subject]).as_ref()
-            && id.take(4)?.0 == hash.parts(&[issuer.key.bits]).as_ref()
-            && id.take(2)?.0 == cert.serial;
+        let (name, key, serial) = (id.take(4)?.0, id.take(4)?.0, id.integer()?);
+        id.done()?;
         let status = one.any()?;
-        let from = date(&mut one)?;
+        // Every answer has to be readable, also those about other certificates.
+        let said = match status[0] {
+            128 => {
+                Reader(status).only(128)?.done()?;
+                Standing::Good
+            }
+            161 => {
+                let mut revoked = Reader(status).only(161)?;
+                let at = generalized_time(&mut revoked)?;
+                let why = match revoked.maybe(160)? {
+                    Some(v) => Some(reason(v)?),
+                    None => None,
+                };
+                revoked.done()?;
+                Standing::Revoked { at, reason: why }
+            }
+            130 => {
+                Reader(status).only(130)?.done()?;
+                Standing::Unknown
+            }
+            _ => return None,
+        };
+        let from = generalized_time(&mut one)?;
         let until = match one.maybe(160)? {
-            Some(mut v) => Some(date(&mut v)?),
+            Some(mut v) => {
+                let until = generalized_time(&mut v)?;
+                v.done()?;
+                Some(until)
+            }
             None => None,
         };
         if let Some(list) = one.maybe(161)? {
             extensions(list.only(48)?, |_, critical, _| (!critical).then_some(()))?;
         }
         one.done()?;
-        if !about {
+        if name != hash.parts(&[issuer.subject]).as_ref()
+            || key != hash.parts(&[issuer.key.bits]).as_ref()
+            || serial != cert.serial
+        {
             continue;
         }
-        let answer = match status[0] {
+        let answer = match said {
             // A revocation does not grow stale.
-            161 if from <= when.now + SKEW => {
-                let mut revoked = Reader(status).only(161)?;
-                Standing::Revoked {
-                    at: date(&mut revoked)?,
-                    reason: revoked.maybe(160)?.and_then(reason),
-                }
-            }
-            128 if covers(cert, from, until, when) => Standing::Good,
+            Standing::Revoked { .. } if from <= when.now + SKEW => said,
+            Standing::Good if covers(cert, from, until, when) => said,
             _ => Standing::Unknown,
         };
         found = found.merge(answer);
@@ -253,7 +280,7 @@ fn from_crl(raw: &[u8], cert: &Cert<'_>, issuer: &Cert<'_>, when: When) -> Optio
     let signature = outer.bits()?;
     outer.done()?;
     let mut list = Reader(tbs).only(48)?;
-    if list.maybe(2)?.is_some_and(|v| v.0 != [1]) {
+    if list.peek() == Some(2) && list.integer()? != [1] {
         return None;
     }
     if list.algorithm()? != algorithm
@@ -277,26 +304,31 @@ fn from_crl(raw: &[u8], cert: &Cert<'_>, issuer: &Cert<'_>, when: When) -> Optio
         })?;
     }
     list.done()?;
+    let mut found = None;
     while !entries.0.is_empty() {
         let mut entry = entries.take(48)?;
-        let serial = entry.take(2)?.0;
+        let serial = entry.integer()?;
         let at = date(&mut entry)?;
         let mut why = None;
         if let Some(all) = entry.maybe(48)? {
             extensions(all, |id, critical, value| {
                 if id == [85, 29, 21] {
-                    why = reason(value);
+                    why = Some(reason(value)?);
                     return Some(());
                 }
                 // Among the critical ones is an entry for another issuer.
                 (!critical).then_some(())
             })?;
         }
-        if serial == cert.serial && from <= when.now + SKEW {
-            return Some(Standing::Revoked { at, reason: why });
+        entry.done()?;
+        if serial == cert.serial && found.is_none() {
+            found = Some(Standing::Revoked { at, reason: why });
         }
     }
-    covers(cert, from, until, when).then_some(Standing::Good)
+    match found {
+        Some(_) if from <= when.now + SKEW => found,
+        _ => covers(cert, from, until, when).then_some(Standing::Good),
+    }
 }
 
 /// Whether a list that covers only a part of the certificates covers this one.
@@ -313,9 +345,8 @@ fn in_scope(value: Reader<'_>, cert: &Cert<'_>) -> Option<()> {
             return None;
         }
     }
-    let set = |v: Option<Reader<'_>>| v.is_some_and(|v| v.0 != [0]);
-    let users = set(part.maybe(129)?);
-    let authorities = set(part.maybe(130)?);
+    let users = part.default_false_bool(129)?;
+    let authorities = part.default_false_bool(130)?;
     // Only some reasons, other issuers and attribute certificates are out of scope.
     part.done()?;
     (!(users && cert.ca) && !(authorities && !cert.ca)).then_some(())
