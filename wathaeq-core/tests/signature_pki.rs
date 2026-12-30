@@ -268,6 +268,8 @@ struct Extra<'a> {
     attributes: Option<Vec<Vec<u8>>>,
     /// Leaves the certificate of the signer out.
     bare: bool,
+    /// Names a hash that nobody here knows.
+    unknown_hash: bool,
 }
 
 fn signed_data(
@@ -283,7 +285,13 @@ fn signed_data(
         stamps,
         attributes,
         bare,
+        unknown_hash,
     } = extra;
+    let hash = if unknown_hash {
+        seq(&[&oid("2.16.840.1.101.3.4.2.99"), &der(5, &[])])
+    } else {
+        sha256()
+    };
     let ess = seq(&[&seq(&[&seq(&[&octets(&sha(&id.cert))])])]);
     let mut attributes = attributes.unwrap_or_else(|| vec![attribute(ESS_V2, &ess)]);
     attributes.extend([
@@ -306,7 +314,7 @@ fn signed_data(
     let signer = seq(&[
         &int(1),
         &seq(&[&issuer, &int(id.serial)]),
-        &sha256(),
+        &hash,
         &within(0, &attributes),
         &ecdsa(),
         &octets(&value),
@@ -323,7 +331,7 @@ fn signed_data(
     };
     let body = seq(&[
         &int(if kind == DATA { 1 } else { 3 }),
-        &set(&[sha256()]),
+        &set(&[hash]),
         &seq(&[&oid(kind), &content]),
         &within(0, &certs),
         &crls,
@@ -1216,6 +1224,78 @@ fn tampered_embedded_timestamp_not_masked_by_later_doc_timestamp() {
     }
 }
 
+/// What a token holds, made from what it is about.
+type Content<'a> = &'a dyn Fn(&[u8]) -> Option<Vec<u8>>;
+
+#[test]
+fn malformed_tstinfo_in_unsupported_cms_is_invalid_and_not_masked() {
+    let world = World::new();
+    let info = |signed: &[u8], length: usize, more: &[u8]| {
+        Some(seq(&[
+            &int(1),
+            &oid("1.2.3.4"),
+            &seq(&[&sha256(), &octets(&sha(signed)[..length])]),
+            &int(9),
+            &long_time(SIGNED),
+            more,
+        ]))
+    };
+    let proper: Content<'_> = &|s| info(s, 32, &[]);
+    let garbage: Content<'_> = &|_| Some(seq(&[&int(1)]));
+    let trailing: Content<'_> = &|s| info(s, 32, &[0]);
+    let short: Content<'_> = &|s| info(s, 31, &[]);
+    let missing: Content<'_> = &|_| None;
+    // The envelope is in order both times, without its certificate or with an unknown hash.
+    for unknown_hash in [false, true] {
+        for (what, content, good) in [
+            ("proper", proper, true),
+            ("garbage", garbage, false),
+            ("trailing byte", trailing, false),
+            ("short imprint", short, false),
+            ("no content", missing, false),
+        ] {
+            let said = format!("{what}, unknown hash: {unknown_hash}");
+            let stamp: Stamp<'_> = &|s| {
+                let content = content(s);
+                let content = content.as_deref();
+                let extra = Extra {
+                    bare: !unknown_hash,
+                    unknown_hash,
+                    ..Extra::default()
+                };
+                let digest = sha(content.unwrap_or_default());
+                signed_data(&world.tsa, TST_INFO, content, &digest, extra)
+            };
+            let sign = || Pdf::signed(|digest| cms(&world.signer, digest, &[], &[stamp]));
+            let (s, _) = world.first(&sign());
+            if good {
+                assert_eq!(
+                    s.trusted_time,
+                    Unsupported("Timestamp algorithm".into()),
+                    "{said}"
+                );
+                let mut pdf = sign();
+                pdf.doc_timestamp(|signed| token(&world.tsa, signed, LATER));
+                pdf.evidence(&[&world.root.cert], &[], &[world.clean_list()]);
+                let (s, _) = world.first(&pdf);
+                assert_eq!(s.trusted_time, Valid, "{said}");
+                assert_eq!(s.profile, PadesProfile::BLT, "{said}");
+                continue;
+            }
+            assert!(matches!(s.trusted_time, Invalid(_)), "{said}");
+            let mut pdf = sign();
+            pdf.evidence(&[&world.root.cert], &[], &[world.clean_list()]);
+            pdf.doc_timestamp(|signed| token(&world.tsa, signed, LATER));
+            let (s, _) = world.first(&pdf);
+            assert_eq!(s.crypto_integrity, Valid);
+            assert!(matches!(s.trusted_time, Invalid(_)), "{said}");
+            assert!(matches!(s.status(), Invalid(_)), "{said}");
+            assert!(!s.is_fully_verified());
+            assert_eq!(s.profile, PadesProfile::BB, "{said}");
+        }
+    }
+}
+
 // ---- Strict DER ----------------------------------------------------------------------------
 
 /// Every form below says the same as a proper one to a reader that does not look closely.
@@ -1246,10 +1326,18 @@ fn signed_attributes_are_read_to_their_end() {
     ]);
     let ess = |value: Vec<u8>| attribute(ESS_V2, &value);
     let named = ess(seq(&[&seq(&[&id])]));
+    let one_name = |name: &[u8]| vec![ess(issued(&seq(&[name])))];
+    let qualified = |qualifiers: &[u8]| {
+        let policy = seq(&[&oid("1.2.3"), qualifiers]);
+        vec![ess(seq(&[&seq(&[&id]), &seq(&[&policy])]))]
+    };
+    let address = der(22, b"https://example.invalid");
+    let other_name = [oid("1.2.3"), within(0, &int(1))].concat();
+    let practice = seq(&[&oid("1.3.6.1.5.5.7.2.1"), &address]);
     let other = seq(&[&seq(&[&oid("1.2.3"), &octets(b"x")])]);
     for (attributes, good) in [
         (vec![named.clone()], true),
-        (vec![ess(seq(&[&seq(&[&whole, &id]), &policies]))], true),
+        (vec![ess(seq(&[&seq(&[32, &id]), &policies]))], true),
         (vec![ess(seq(&[&seq(&[&seq(&[&hash, &int(1)])])]))], false),
         (vec![ess(seq(&[&seq(&[&seq(&[&hash, &issuer])])]))], false),
         (vec![ess(seq(&[&seq(&[&id, &int(1)])]))], false),
@@ -1260,6 +1348,24 @@ fn signed_attributes_are_read_to_their_end() {
         (vec![ess(issued(&seq(&[])))], false),
         (vec![ess(issued(&seq(&[&int(1)])))], false),
         (vec![ess(issued(&seq(&[&within(4, &int(1))])))], false),
+        (one_name(&within(0, &other_name)), true),
+        (one_name(&within(0, &int(1))), false),
+        (one_name(&within(0, &oid("1.2.3"))), false),
+        (one_name(&within(4, &seq(&[&int(1)]))), false),
+        (one_name(&within(4, &seq(&[&der(0x31, &[])]))), false),
+        (one_name(&der(0x82, b"example.invalid")), true),
+        (one_name(&der(0x82, &[0xFF])), false),
+        (one_name(&der(0x87, &[127, 0, 0, 1])), true),
+        (one_name(&der(0x87, &[127, 0, 1])), false),
+        (one_name(&der(0x88, &[42, 3])), true),
+        (one_name(&der(0x88, &[])), false),
+        (qualified(&seq(&[&practice])), true),
+        (qualified(&seq(&[])), false),
+        (qualified(&seq(&[&int(1)])), false),
+        (
+            qualified(&seq(&[&seq(&[&oid("1.3.6.1.5.5.7.2.1")])])),
+            false,
+        ),
         (vec![ess(seq(&[&seq(&[&id]), &seq(&[])]))], false),
         (vec![ess(seq(&[&seq(&[&id]), &seq(&[&int(1)])]))], false),
         (
@@ -1322,6 +1428,16 @@ fn timestamps_are_read_to_their_end() {
         ),
         (vec![int(9), at(), within(0, &int(1))], false),
         (vec![int(9), at(), within(0, &within(4, &int(1)))], false),
+        (vec![int(9), at(), within(0, &within(0, &int(1)))], false),
+        (
+            vec![int(9), at(), within(0, &within(4, &seq(&[&int(1)])))],
+            false,
+        ),
+        (vec![int(9), at(), within(0, &der(0x82, &[0xFF]))], false),
+        (
+            vec![int(9), at(), within(0, &der(0x87, &[127, 0, 1]))],
+            false,
+        ),
         (vec![int(9), at(), seq(&[&der(2, &[0xFF])])], false),
         (vec![int(9), at(), octets(&[0])], false),
         (vec![int(9), time(SIGNED)], false),
