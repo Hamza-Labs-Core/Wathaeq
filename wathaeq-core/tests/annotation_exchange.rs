@@ -997,8 +997,8 @@ fn many_comments_that_share_one_long_text_are_bounded() {
         (Limits::attachment(), 256 * 1024, 4 * 1024 * 1024),
         (Limits::standalone(), 2 * 1024 * 1024, 16 * 1024 * 1024),
     ] {
-        let edit = EditSession::open(bytes.clone(), limits).unwrap();
-        let rows = edit.marks().0;
+        let mut edit = EditSession::open(bytes.clone(), limits).unwrap();
+        let (rows, capped) = edit.marks();
         assert_eq!(rows.len(), PAGES * EACH);
         assert_eq!(rows[0].text.len(), 4 * 32_000 + 8);
         let mut pages = [0; PAGES];
@@ -1008,7 +1008,140 @@ fn many_comments_that_share_one_long_text_are_bounded() {
         }
         assert!(pages.iter().all(|sum| *sum <= page), "{pages:?}");
         assert!(pages.iter().sum::<usize>() <= all, "{pages:?}");
+
+        let files = [
+            export_session(&edit, &rows, false),
+            export_session(&edit, &rows, true),
+            export_web_session(&edit, &rows),
+        ];
+        // Only the smaller limits cut something that was not too long on its own.
+        assert_eq!(capped, limits.max_page_text_bytes == 256 * 1024);
+        if capped {
+            assert!(files.iter().all(Result::is_err));
+            assert!(import(&mut edit, file("").as_bytes()).is_err());
+            assert!(!edit.is_dirty());
+        } else {
+            for file in files {
+                let file = file.unwrap();
+                assert_eq!((file.exported, file.skipped), (0, PAGES * EACH));
+            }
+            assert_eq!(import(&mut edit, file("").as_bytes()).unwrap(), 1);
+        }
     }
+}
+
+/// Each of these is short enough, and all of them together are not.
+#[test]
+fn comments_that_are_too_much_together_are_not_exported_in_part() {
+    let build = |pages: usize, each: usize, text: &str| {
+        let kids: String = (0..pages).map(|i| format!("{} 0 R ", i + 3)).collect();
+        let at = pages + 3;
+        let note =
+            format!("<< /Type /Annot /Subtype /Text /Rect [20 20 40 40] /Contents {at} 0 R >> ");
+        // What is hidden or says nothing takes no room.
+        let hidden = note.replace("/Subtype /Text", "/Subtype /Text /F 2");
+        let state = note.replace("/Subtype /Text", "/Subtype /Text /StateModel (Marked)");
+        let empty = note.replace(&format!("{at} 0 R"), "()");
+        let list = [hidden, state, note.repeat(each), empty].concat();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
+        ];
+        for _ in 0..pages {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{list}] >>"
+            ));
+        }
+        objects.push(text.to_owned());
+        let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+        pdf(&objects)
+    };
+    let ascii = format!("({})", "a".repeat(32_000));
+    let arabic = format!("<FEFF{}>", "0639".repeat(32_000));
+    // A page has room for 256 KiB of them, and a document for 4 MiB.
+    for (pages, each, text, whole) in [
+        (1, 8, &ascii, true),
+        (1, 9, &ascii, false),
+        (1, 4, &arabic, true),
+        (1, 5, &arabic, false),
+        (16, 8, &ascii, true),
+        (17, 8, &ascii, false),
+    ] {
+        let bytes = build(pages, each, text);
+        let mut edit = EditSession::open(bytes.clone(), Limits::attachment()).unwrap();
+        let (rows, capped) = edit.marks();
+        assert_eq!(rows.len(), pages * (each + 1));
+        assert_eq!(capped, !whole, "{pages} {each}");
+        let files = [
+            export_session(&edit, &rows, false),
+            export_session(&edit, &rows, true),
+            export_web_session(&edit, &rows),
+        ];
+        for file in files {
+            assert_eq!(file.is_ok(), whole, "{pages} {each}");
+            if let Ok(file) = file {
+                assert_eq!((file.exported, file.skipped), (rows.len(), 0));
+            }
+        }
+        // Not even those that are whole, because nobody would know about the others.
+        let first = export_session(&edit, &rows[..1], false);
+        assert_eq!(first.is_ok(), whole, "{pages} {each}");
+        let added = import(&mut edit, file("").as_bytes());
+        assert_eq!(added.is_ok(), whole, "{pages} {each}");
+
+        // The larger limits have room for all of it.
+        let edit = EditSession::open(bytes, Limits::standalone()).unwrap();
+        let (rows, capped) = edit.marks();
+        assert!(!capped);
+        let file = export_session(&edit, &rows, false).unwrap();
+        assert_eq!((file.exported, file.skipped), (rows.len(), 0));
+    }
+}
+
+/// What an export writes can be imported, so a comment that is too long is left out and counted.
+#[test]
+fn comments_longer_than_an_import_takes_are_left_out() {
+    let note = |more: &str, text: &str| {
+        format!("<< /Type /Annot /Subtype /Text /Rect [20 250 40 270] {more} /Contents ({text}) >>")
+    };
+    let source = open(&pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] \
+         /Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] >>",
+        &note("/NM (keep)", "Keep"),
+        &note("/NM (good) /IRT 4 0 R", "Good"),
+        &note("/NM (long-reply) /IRT 4 0 R", &"r".repeat(32_001)),
+        &note("/NM (long-note)", &"a".repeat(32_001)),
+        &note("/NM (orphan) /IRT 7 0 R", "Orphan"),
+    ]));
+    let (rows, capped) = source.marks();
+    assert_eq!((rows.len(), capped), (5, false));
+    let texts = |edit: &EditSession| -> Vec<String> {
+        let rows = edit.marks().0;
+        rows.into_iter().map(|m| m.text).collect()
+    };
+    for format in FORMATS {
+        let file = share(&source, format);
+        assert_eq!((file.exported, file.skipped), (2, 3), "{format:?}");
+        let mut target = open(&blank());
+        assert_eq!(import(&mut target, &file.bytes).unwrap(), 2, "{format:?}");
+        assert_eq!(import(&mut target, &file.bytes).unwrap(), 0, "{format:?}");
+        assert_eq!(texts(&target), ["Keep", "Good"]);
+    }
+    let doc = source.live_document().unwrap();
+    for bytes in [
+        export(&rows, false).unwrap(),
+        export(&rows, true).unwrap(),
+        export_web(&doc, &rows).unwrap(),
+    ] {
+        let mut target = open(&blank());
+        assert_eq!(import(&mut target, &bytes).unwrap(), 1);
+        assert_eq!(texts(&target), ["Keep"]);
+    }
+    let long: Vec<Mark> = rows.into_iter().filter(|m| m.text.len() > 32_000).collect();
+    assert_eq!(long.len(), 2);
+    assert!(export(&long, false).is_err() && export_web(&doc, &long).is_err());
 }
 
 #[test]
