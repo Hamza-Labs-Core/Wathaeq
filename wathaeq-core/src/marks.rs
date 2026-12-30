@@ -32,6 +32,7 @@ mod proof;
 mod threads;
 mod typed;
 pub use drawing::Drawing;
+use drawing::StoredDrawing;
 pub use measure::{number as measurement_number, Measurement, Unit};
 pub use threads::ReviewState;
 use threads::{taken_along, Decision, Link, Threads};
@@ -39,6 +40,8 @@ pub use typed::{fonts_read, measure_text, typed_text, untypable_letters, TEXT_SI
 
 /// Longest text kept in one note or comment, in characters.
 pub const MAX_MARK_TEXT: usize = 32_000;
+/// Room for a comment of [`MAX_MARK_TEXT`] characters in any encoding, with the mark before it.
+const MAX_CONTENTS_BYTES: usize = 4 * MAX_MARK_TEXT + 8;
 /// Most marks listed for one document. More are still drawn and kept.
 pub const MAX_LISTED_MARKS: usize = 5_000;
 /// Side of a note's icon, in points.
@@ -270,12 +273,27 @@ struct Added {
     art: Option<Arc<SignPicture>>,
     /// Height of the letters of typed text.
     typed: Option<f32>,
-    drawing: Option<Drawing>,
+    drawing: Option<StoredDrawing>,
     measurement: Option<Measurement>,
     /// The comment this is a reply to, or a decision about.
     answers: Option<MarkRef>,
     state: Option<ReviewState>,
     file: Option<attachments::File>,
+    /// The name it had in the file it was imported from, empty when that gave it none. `None` for
+    /// what was made here.
+    name: Option<String>,
+}
+
+impl Added {
+    /// Its name without what tells the tools of this app. Empty when it was imported without one,
+    /// and then a saved file gives it none either.
+    fn plain_name(&self) -> String {
+        match (&self.name, self.typed) {
+            (Some(name), _) => name.clone(),
+            (None, Some(_)) => format!("{}-{}", self.mark.date, self.id),
+            (None, None) => format!("wathaeq-{}-{}", self.mark.date, self.id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -364,7 +382,8 @@ packed!(enum ReviewState {
     0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
 });
 packed!(struct Added {
-    id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state, file since 7
+    id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state, file since 7,
+    name since 9,
 });
 packed!(struct Change { quad, typed since 3, color, text, date, deleted });
 packed!(struct Marks { added, changed, entries, files since 7 });
@@ -533,8 +552,12 @@ fn color_array([r, g, b]: [u8; 3]) -> PdfVal {
 }
 
 fn read_color(dict: &HDict<'_>) -> Option<[u8; 3]> {
+    read_color_at(dict, b"C")
+}
+
+fn read_color_at(dict: &HDict<'_>, key: &[u8]) -> Option<[u8; 3]> {
     let c: Vec<f64> = dict
-        .get::<HArray<'_>>(b"C")?
+        .get::<HArray<'_>>(key)?
         .iter::<f64>()
         .take(5)
         .map(|v| v.clamp(0.0, 1.0))
@@ -550,10 +573,59 @@ fn read_color(dict: &HDict<'_>) -> Option<[u8; 3]> {
 
 fn read_text(dict: &HDict<'_>, key: &[u8], limits: Limits) -> String {
     dict.get::<HString<'_>>(key)
-        .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
+        .map(|s| decode_text(s.as_bytes(), limits.max_string_bytes))
         .unwrap_or_default()
+}
+
+fn decode_text(bytes: &[u8], most: usize) -> String {
+    decode_pdf_string_bounded(bytes, most)
         .replace("\r\n", "\n")
         .replace('\r', "\n")
+}
+
+/// How many bytes of what the comments say are still read. Many of them can share one long string,
+/// so there is a limit for all of them together.
+struct Room {
+    page: usize,
+    document: usize,
+    /// Something did not fit. A comment that is too long on its own does not count.
+    cut: bool,
+}
+
+impl Room {
+    fn new(limits: Limits) -> Self {
+        let most = limits.max_page_text_bytes.saturating_mul(16);
+        Self {
+            page: 0,
+            document: most.clamp(MAX_CONTENTS_BYTES, exchange::MAX_BYTES),
+            cut: false,
+        }
+    }
+
+    fn next_page(&mut self, limits: Limits) {
+        self.page = limits.max_page_text_bytes.max(MAX_CONTENTS_BYTES);
+    }
+
+    /// Take what is read of so many bytes.
+    fn take(&mut self, bytes: usize) -> usize {
+        let left = self.page.min(self.document);
+        self.cut |= bytes > left;
+        let used = bytes.min(left).min(MAX_CONTENTS_BYTES);
+        self.page -= used;
+        self.document -= used;
+        used
+    }
+}
+
+/// What a comment says, as far as there is room for it.
+fn read_contents(dict: &HDict<'_>, room: &mut Room) -> String {
+    let Some(s) = dict.get::<HString<'_>>(b"Contents") else {
+        return String::new();
+    };
+    match room.take(s.as_bytes().len()) {
+        0 => String::new(),
+        used => decode_text(s.as_bytes(), used),
+    }
 }
 
 fn read_quads(dict: &HDict<'_>, kind: MarkKind) -> Vec<Quad> {
@@ -582,7 +654,7 @@ fn read_quads(dict: &HDict<'_>, kind: MarkKind) -> Vec<Quad> {
 }
 
 fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
-    read_page(doc, page).0
+    read_page(doc, page, &mut Room::new(doc.limits())).0
 }
 
 /// What each annotation of a page names. A save keeps or drops all of them, so none is left out.
@@ -618,9 +690,10 @@ pub(crate) fn with_followers(
     taken_along(&read_links(doc, page), deleted)
 }
 
-/// The comments of a page, and the decisions about them.
-fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
+/// The comments of a page, and the decisions about them. What they say is taken from `room`.
+fn read_page(doc: &Document, page: usize, room: &mut Room) -> (Vec<Existing>, Vec<Decision>) {
     let limits = doc.limits();
+    room.next_page(limits);
     let (mut out, mut decisions) = (Vec::new(), Vec::new());
     let Some(raw) = doc.raw_pdf().pages().get(page) else {
         return (out, decisions);
@@ -679,6 +752,10 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
         ) {
             if let Some((size, ink, quad)) = typed::read(&dict, limits) {
                 (typed, color, quads) = (Some(size), Some(ink), vec![quad]);
+            } else if kind == MarkKind::Stamp {
+                // It was written without a font, and only says how its words run.
+                let degrees = dict.get::<i32>(b"Rotate").unwrap_or(0);
+                quads = vec![typed::turned(quads_bounds(&quads), degrees)];
             }
         }
         if let (MarkKind::StrikeOut, Some(id)) = (kind, object) {
@@ -693,7 +770,7 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
             kind,
             quads,
             color,
-            text: read_text(&dict, b"Contents", limits),
+            text: read_contents(&dict, room),
             author: read_text(&dict, b"T", limits),
             date: read_text(&dict, b"M", limits),
             flags,
@@ -787,6 +864,27 @@ fn darker([r, g, b]: [u8; 3]) -> [u8; 3] {
     [r, g, b].map(|c| (u16::from(c) * 45 / 100) as u8)
 }
 
+/// The frame of a stamp whose words cannot be drawn here, for want of a font or a letter.
+fn frame(out: &mut Vec<u8>, q: &Quad, color: [u8; 3]) {
+    let [x0, y0, x1, y1] = quads_bounds(&[*q]);
+    let line = ((x1 - x0).min(y1 - y0) * 0.06).clamp(0.5, 2.0);
+    for c in color {
+        num(out, f64::from(c) / 255.0);
+    }
+    out.extend_from_slice(b"RG\n");
+    num(out, line);
+    out.extend_from_slice(b"w\n");
+    for v in [
+        x0 + line / 2.0,
+        y0 + line / 2.0,
+        (x1 - x0 - line).max(0.0),
+        (y1 - y0 - line).max(0.0),
+    ] {
+        num(out, v);
+    }
+    out.extend_from_slice(b"re S\n");
+}
+
 /// Drawing operators for a mark, in page user space.
 fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
     let mut out = b"q\n/G0 gs\n".to_vec();
@@ -796,6 +894,7 @@ fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
         let line = (h * 0.07).clamp(0.6, 3.0).min(h) / h;
         match kind {
             MarkKind::Underline => patch(&mut out, q, [0.0, 1.0 - line, 1.0, 1.0]),
+            MarkKind::Stamp => frame(&mut out, q, color),
             MarkKind::Squiggly | MarkKind::Caret => proof::paint(&mut out, q, kind, color),
             MarkKind::StrikeOut | MarkKind::ReplaceText => {
                 patch(
@@ -891,6 +990,13 @@ fn new_annotation(
     } else if mark.kind == MarkKind::Caret {
         d.dict_set(b"Sy", PdfVal::name(b"None"));
         d.dict_set(b"Subj", PdfVal::text_str("Insert Text"));
+    } else if mark.kind == MarkKind::Stamp {
+        let turn = mark.quads.first().map_or(0, typed::turn);
+        d.dict_set(
+            b"Name",
+            PdfVal::name(typed::stamp_name(&mark.text).as_bytes()),
+        );
+        d.dict_set(b"Rotate", PdfVal::Int(turn.into()));
     } else {
         if mark.kind == MarkKind::ReplaceText {
             d.dict_set(b"Subj", PdfVal::text_str("Replace Text"));
@@ -909,7 +1015,9 @@ fn new_annotation(
     d.dict_set(b"C", color_array(mark.color));
     d.dict_set(b"F", PdfVal::Int(4));
     d.dict_set(b"P", PdfVal::Ref(page.0, page.1));
-    d.dict_set(b"NM", PdfVal::text_str(&name));
+    if !name.is_empty() {
+        d.dict_set(b"NM", PdfVal::text_str(&name));
+    }
     d.dict_set(b"Contents", PdfVal::text_str(&mark.text));
     if !mark.author.is_empty() {
         d.dict_set(b"T", PdfVal::text_str(&mark.author));
@@ -1162,7 +1270,7 @@ pub(crate) fn apply_to_source(
             }
         }
 
-        let (comments, decisions) = read_page(doc, page);
+        let (comments, decisions) = read_page(doc, page, &mut Room::new(limits));
         let threads = Threads::new(&comments, &decisions, &links);
         let mut written: HashMap<u64, u32> = HashMap::new();
         for added in marks
@@ -1179,7 +1287,10 @@ pub(crate) fn apply_to_source(
                 items.push(Some(PdfVal::obj_ref(id)));
                 continue;
             }
-            let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
+            let name = match &added.name {
+                Some(name) => name.clone(),
+                None => format!("wathaeq-{}-{}", added.mark.date, added.id),
+            };
             let mut dict = if let Some(measurement) = &added.measurement {
                 measurement.annotation(&added.mark, &name, page_ref, &mut builder, &mut writer)?
             } else {
@@ -1189,7 +1300,7 @@ pub(crate) fn apply_to_source(
                         d.dict_set(b"Type", PdfVal::name(b"Annot"));
                         d.dict_set(b"F", PdfVal::Int(4));
                         d.dict_set(b"P", PdfVal::Ref(page_ref.0, page_ref.1));
-                        d.dict_set(b"NM", PdfVal::text_str(&format!("wathaeq-draw-{name}")));
+                        d.dict_set(b"NM", PdfVal::text_str(&format!("{}{name}", drawing::NAME)));
                         d.dict_set(b"T", PdfVal::text_str(&added.mark.author));
                         d.dict_set(b"M", PdfVal::text_str(&added.mark.date));
                         d.dict_set(b"CreationDate", PdfVal::text_str(&added.mark.date));
@@ -1210,9 +1321,18 @@ pub(crate) fn apply_to_source(
                         let name = format!("{SIGNATURE_NAME}{}-{}", added.mark.date, added.id);
                         signature_annotation(&added.mark, art, &name, page_ref, &mut builder)?
                     }
+                    // Its words are not drawn. The name tells that it is a stamp of this app.
+                    _ if added.mark.kind == MarkKind::Stamp => {
+                        let name = format!("{}{name}", typed::NAME);
+                        new_annotation(&added.mark, name, page_ref, &mut builder)?
+                    }
                     _ => new_annotation(&added.mark, name.clone(), page_ref, &mut builder)?,
                 }
             };
+            if let (Some(name), Some(_)) = (&added.name, added.typed) {
+                let name = format!("{}{name}", typed::NAME);
+                dict.dict_set(b"NM", PdfVal::text_str(&name));
+            }
             if let Some(file) = &added.file {
                 dict.dict_set(b"FS", file.write(&mut builder)?);
             }
@@ -1314,18 +1434,26 @@ impl EditSession {
         })
     }
 
-    /// Every comment in the edited document in page order, and whether the list was cut short.
+    /// Every comment in the edited document in page order, and whether the list was cut short: there
+    /// are more comments, or they say more, than is read.
     pub fn marks(&self) -> (Vec<Mark>, bool) {
         let mut out = Vec::new();
         let mut documents = HashMap::new();
+        let mut room = Room::new(self.limits);
         for page in 0..self.current.pages.len() {
-            if out.len() >= MAX_LISTED_MARKS {
+            self.page_marks_into(page, &mut out, &mut documents, &mut room);
+            if out.len() > MAX_LISTED_MARKS {
                 out.truncate(MAX_LISTED_MARKS);
                 return (out, true);
             }
-            self.page_marks_into(page, &mut out, &mut documents);
         }
-        (out, false)
+        (out, room.cut)
+    }
+
+    /// Whether [`Self::marks`] cuts the list short. It asks the list itself, because what counts
+    /// depends on edits and on which annotations are one comment.
+    fn marks_capped(&self) -> bool {
+        self.marks().1
     }
 
     fn page_marks_into(
@@ -1333,6 +1461,7 @@ impl EditSession {
         page: usize,
         out: &mut Vec<Mark>,
         documents: &mut HashMap<usize, Arc<Document>>,
+        room: &mut Room,
     ) {
         let Ok(Some((source, source_page))) = self.mark_target(page) else {
             return;
@@ -1347,7 +1476,7 @@ impl EditSession {
                 e.insert(doc)
             }
         };
-        let (comments, decisions) = read_page(doc, source_page);
+        let (comments, decisions) = read_page(doc, source_page, room);
         let links = read_links(doc, source_page);
         let threads = Threads::new(&comments, &decisions, &links);
         let mut list = Vec::new();
@@ -1415,12 +1544,13 @@ impl EditSession {
                     author: a.mark.author.clone(),
                     date: a.mark.date.clone(),
                     can_recolor: a.mark.kind.drawn_here()
-                        || a.drawing.is_some()
+                        || a.mark.kind.drawing()
                         || a.typed.is_some(),
-                    can_edit_text: !a.mark.kind.dimension(),
+                    can_edit_text: !a.mark.kind.dimension()
+                        && (a.mark.kind != MarkKind::Stamp || a.typed.is_some()),
                     can_delete: true,
                     can_move: a.file.is_some()
-                        || a.drawing.is_some()
+                        || a.mark.kind.drawing()
                         || a.art.is_some()
                         || a.typed.is_some(),
                     size: a.typed,
@@ -1537,13 +1667,18 @@ impl EditSession {
             ids.push(staged.add_mark(index, mark)?);
             staged.discard_history();
         }
+        self.adopt(staged);
+        Ok(ids)
+    }
+
+    /// Take over what was staged in a copy of this session, as one undo step.
+    fn adopt(&mut self, staged: EditSession) {
         self.push_undo_checkpoint();
         self.sources = staged.sources;
         self.base_bytes = staged.base_bytes;
         self.current = staged.current;
         self.next_mark_id = staged.next_mark_id;
         self.repaired = staged.repaired;
-        Ok(ids)
     }
 
     /// Put a picture of a signature on the page at `index` as an undoable edit. `quad` is
@@ -1605,12 +1740,33 @@ impl EditSession {
     fn add_any(
         &mut self,
         index: usize,
-        mut mark: NewMark,
+        mark: NewMark,
         art: Option<Arc<SignPicture>>,
         typed: Option<f32>,
-        drawing: Option<Drawing>,
+        drawing: Option<StoredDrawing>,
         measurement: Option<Measurement>,
     ) -> Result<MarkId> {
+        let added = Added {
+            id: 0,
+            source: 0,
+            page: 0,
+            mark,
+            art,
+            typed,
+            drawing,
+            measurement,
+            answers: None,
+            state: None,
+            file: None,
+            name: None,
+        };
+        self.put(index, added, true)
+    }
+
+    /// Give `added` its number and its place in the page at `index`. Without a step to undo, it
+    /// is for a staged copy of the session.
+    fn put(&mut self, index: usize, mut added: Added, undoable: bool) -> Result<MarkId> {
+        let mark = &mut added.mark;
         if mark.quads.is_empty() || mark.quads.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::InvalidPdf("nothing to mark".into()));
         }
@@ -1622,12 +1778,16 @@ impl EditSession {
         let (source, page) = match self.mark_target(index)? {
             Some(target) => {
                 self.ensure_markable(target.0)?;
-                self.push_undo_checkpoint();
+                if undoable {
+                    self.push_undo_checkpoint();
+                }
                 target
             }
             None => {
                 let doc = self.isolate_page(index)?;
-                self.push_undo_checkpoint();
+                if undoable {
+                    self.push_undo_checkpoint();
+                }
                 self.sources.push(doc);
                 let source = self.sources.len() - 1;
                 let slot = &mut self.current.pages[index];
@@ -1642,19 +1802,8 @@ impl EditSession {
         };
         let id = self.next_mark_id;
         self.next_mark_id += 1;
-        Arc::make_mut(&mut self.current.marks).added.push(Added {
-            id,
-            source,
-            page,
-            mark,
-            art,
-            typed,
-            drawing,
-            measurement,
-            answers: None,
-            state: None,
-            file: None,
-        });
+        (added.id, added.source, added.page) = (id, source, page);
+        Arc::make_mut(&mut self.current.marks).added.push(added);
         Ok(MarkId {
             source,
             page,
@@ -1666,7 +1815,8 @@ impl EditSession {
         let index = (0..self.current.pages.len())
             .find(|&i| self.mark_target(i).ok().flatten() == Some((id.source, id.page)))?;
         let mut found = Vec::new();
-        self.page_marks_into(index, &mut found, &mut HashMap::new());
+        let mut room = Room::new(self.limits);
+        self.page_marks_into(index, &mut found, &mut HashMap::new(), &mut room);
         found.into_iter().find(|m| m.id == id)
     }
 

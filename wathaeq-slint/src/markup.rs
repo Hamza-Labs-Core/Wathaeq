@@ -1794,6 +1794,26 @@ impl Desk {
     }
 }
 
+/// What an export did, with the number of comments that are not in the file.
+pub fn export_notice(exported: usize, skipped: usize, rtl: bool) -> String {
+    match (exported, skipped, rtl) {
+        (_, 0, false) => "Comments saved".into(),
+        (_, 0, true) => "حُفظت التعليقات".into(),
+        (0, _, false) => format!(
+            "No comments were saved. Comments that this export does not support: {skipped}."
+        ),
+        (0, _, true) => {
+            format!("لم يُحفظ أي تعليق. عدد التعليقات التي لا يدعمها هذا التصدير: {skipped}.")
+        }
+        (_, _, false) => format!(
+            "Comments saved: {exported}. Left out because this export does not support them: {skipped}."
+        ),
+        (_, _, true) => format!(
+            "عدد التعليقات المحفوظة: {exported}. عدد التعليقات التي لم تُحفظ لأن هذا التصدير لا يدعمها: {skipped}."
+        ),
+    }
+}
+
 /// Wire the tools, the list and the questions of `win` to its session. Saving goes through
 /// here as well, so a signed file is never written without saying what that does.
 pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
@@ -1863,6 +1883,19 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         }
         let path = std::path::Path::new(path.as_str());
         let rtl = win.get_rtl();
+        // The summary is for reading. The others would pass a part of the list for all of it.
+        if mode != 2 && d.parts.state.borrow().markup.capped {
+            win.set_status("".into());
+            win.set_error_text(
+                if rtl {
+                    "لا يمكن تصدير التعليقات أو استيرادها لأنها أكثر من أن تُقرأ كلها كاملة."
+                } else {
+                    "Comments cannot be exported or imported, because there are too many to read all of them in full."
+                }
+                .into(),
+            );
+            return;
+        }
         if mode == 0 {
             let limits = wathaeq_core::Limits {
                 max_input_bytes: exchange::MAX_BYTES,
@@ -1885,27 +1918,29 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let data = match (mode, ext.as_str()) {
-                (1, "xfdf" | "fdf") => exchange::export(&rows, ext == "fdf").ok(),
-                (1 | 3, "json") => s
-                    .edit
-                    .live_document()
-                    .and_then(|doc| exchange::export_web(&doc, &rows))
-                    .ok(),
-                (2, "html") => Some(summary(&rows, rtl)),
+            let export = match (mode, ext.as_str()) {
+                (1, "xfdf" | "fdf") => exchange::export_session(&s.edit, &rows, ext == "fdf").ok(),
+                (1 | 3, "json") => exchange::export_web_session(&s.edit, &rows).ok(),
+                (2, "html") => Some(exchange::Export {
+                    bytes: summary(&rows, rtl),
+                    exported: rows.len(),
+                    skipped: 0,
+                }),
                 _ => None,
             };
-            if data.is_some_and(|bytes| wathaeq_core::write_atomic(path, &bytes).is_ok()) {
-                win.set_error_text("".into());
-                win.set_status(
-                    if rtl {
-                        "حُفظت التعليقات"
-                    } else {
-                        "Comments saved"
-                    }
-                    .into(),
-                );
-                return;
+            if let Some(export) = export {
+                let notice = export_notice(export.exported, export.skipped, rtl);
+                // A file without any of the comments would only look like a copy of them.
+                if export.exported == 0 && export.skipped > 0 {
+                    win.set_status("".into());
+                    win.set_error_text(notice.into());
+                    return;
+                }
+                if wathaeq_core::write_atomic(path, &export.bytes).is_ok() {
+                    win.set_error_text("".into());
+                    win.set_status(notice.into());
+                    return;
+                }
             }
         }
         win.set_error_text(

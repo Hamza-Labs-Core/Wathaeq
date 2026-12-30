@@ -57,6 +57,8 @@ mod writing;
 pub use close::{file_window_closed, is_closing};
 pub use data::data_folder;
 use exports::ExportFlightGuard;
+/// The words for a comment export, in the window and on the command line.
+pub use markup::export_notice;
 pub mod drives;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};

@@ -4,7 +4,7 @@
 
 use super::{
     clean_text, quads_bounds, read_links, read_page, Added, EditSession, Existing, Mark, MarkId,
-    MarkKind, MarkRef, Marks, NewMark,
+    MarkKind, MarkRef, Marks, NewMark, Room,
 };
 use crate::error::{Error, Result};
 use crate::writer::{PdfBuilder, PdfVal};
@@ -29,7 +29,7 @@ pub enum ReviewState {
 }
 
 impl ReviewState {
-    fn word(self) -> &'static str {
+    pub(super) fn word(self) -> &'static str {
         match self {
             Self::None => "None",
             Self::Accepted => "Accepted",
@@ -39,8 +39,18 @@ impl ReviewState {
         }
     }
 
-    fn from_word(word: &str) -> Self {
+    /// What the note of a decision says.
+    pub(super) fn sentence(self, author: &str) -> String {
+        match author {
+            "" => self.word().to_string(),
+            author => format!("{} set by {author}", self.word()),
+        }
+    }
+
+    /// What a file says, unless no reader knows it.
+    pub(super) fn parse_word(word: &str) -> Option<Self> {
         [
+            Self::None,
             Self::Accepted,
             Self::Rejected,
             Self::Cancelled,
@@ -48,7 +58,6 @@ impl ReviewState {
         ]
         .into_iter()
         .find(|s| s.word() == word)
-        .unwrap_or_default()
     }
 }
 
@@ -59,7 +68,8 @@ const DEEPEST: usize = 256;
 pub(super) struct Decision {
     pub(super) object: Option<u32>,
     pub(super) answers: Option<u32>,
-    /// `None` for the check mark one person gives a comment for themselves.
+    /// `None` for the check mark one person gives a comment for themselves, and for what is not
+    /// known here.
     state: Option<ReviewState>,
     author: String,
 }
@@ -74,7 +84,8 @@ impl Decision {
             object,
             answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
             state: (text(b"StateModel") == "Review")
-                .then(|| ReviewState::from_word(&text(b"State"))),
+                .then(|| ReviewState::parse_word(&text(b"State")))
+                .flatten(),
             author: text(b"T"),
         }
     }
@@ -363,16 +374,16 @@ pub(super) fn annotation(
         (b"F".to_vec(), PdfVal::Int(flags)),
         (b"P".to_vec(), PdfVal::Ref(page.0, page.1)),
         (b"Name".to_vec(), PdfVal::name(b"Comment")),
-        (
-            b"NM".to_vec(),
-            PdfVal::text_str(&format!("wathaeq-{}-{}", mark.date, added.id)),
-        ),
         (b"Contents".to_vec(), PdfVal::text_str(&mark.text)),
         (
             b"AP".to_vec(),
             PdfVal::Dict(vec![(b"N".to_vec(), PdfVal::obj_ref(ap))]),
         ),
     ]);
+    let name = added.plain_name();
+    if !name.is_empty() {
+        d.dict_set(b"NM", PdfVal::text_str(&name));
+    }
     if let Some(state) = added.state {
         d.dict_set(b"StateModel", PdfVal::text_str("Review"));
         d.dict_set(b"State", PdfVal::text_str(state.word()));
@@ -463,11 +474,7 @@ impl EditSession {
         if self.stands(id, state, author) {
             return Ok(false);
         }
-        let text = match author {
-            "" => state.word().to_string(),
-            author => format!("{} set by {author}", state.word()),
-        };
-        self.answer(id, Some(state), text, author, date)?;
+        self.answer(id, Some(state), state.sentence(author), author, date)?;
         // A decision that was never saved is replaced. When that brings the earlier one back,
         // nothing has to be written.
         let new = self.next_mark_id - 1;
@@ -491,7 +498,8 @@ impl EditSession {
 
     /// Whether this is what `author` says about the comment now, and the last word on it.
     fn stands(&self, id: MarkId, state: ReviewState, author: &str) -> bool {
-        let (comments, decisions) = read_page(&self.sources[id.source], id.page);
+        let mut room = Room::new(self.limits);
+        let (comments, decisions) = read_page(&self.sources[id.source], id.page, &mut room);
         let links = read_links(&self.sources[id.source], id.page);
         let decided = Threads::new(&comments, &decisions, &links).decided();
         let new = self.current.marks.added.iter();
@@ -515,24 +523,29 @@ impl EditSession {
         author: &str,
         date: &str,
     ) -> Result<u64> {
-        let [x0, y0, x1, y1] = quads_bounds(&self.discussed(to)?.quads);
+        let rect = quads_bounds(&self.discussed(to)?.quads);
         self.ensure_base_editable("add comments")?;
         self.ensure_markable(to.source)?;
         self.push_undo_checkpoint();
+        let mark = beside(rect, text, author.trim(), date);
+        Ok(self.push_answer(to, state, mark, None))
+    }
+
+    /// Add a reply or a decision without an undo step of its own.
+    pub(super) fn push_answer(
+        &mut self,
+        to: MarkId,
+        state: Option<ReviewState>,
+        mark: NewMark,
+        name: Option<String>,
+    ) -> u64 {
         let id = self.next_mark_id;
         self.next_mark_id += 1;
         Arc::make_mut(&mut self.current.marks).added.push(Added {
             id,
             source: to.source,
             page: to.page,
-            mark: NewMark {
-                kind: MarkKind::Note,
-                quads: vec![[x0, y1, x1, y1, x0, y0, x1, y0]],
-                color: [255, 226, 102],
-                text,
-                author: author.trim().into(),
-                date: date.into(),
-            },
+            mark,
             art: None,
             typed: None,
             drawing: None,
@@ -540,7 +553,25 @@ impl EditSession {
             answers: Some(to.mark),
             file: None,
             state,
+            name,
         });
-        Ok(id)
+        id
+    }
+}
+
+/// The note of a reply or a decision, at the place of the comment it is about.
+pub(super) fn beside(
+    [x0, y0, x1, y1]: [f64; 4],
+    text: String,
+    author: &str,
+    date: &str,
+) -> NewMark {
+    NewMark {
+        kind: MarkKind::Note,
+        quads: vec![[x0, y1, x1, y1, x0, y0, x1, y0]],
+        color: [255, 226, 102],
+        text,
+        author: author.into(),
+        date: date.into(),
     }
 }

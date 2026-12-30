@@ -120,15 +120,15 @@ The editor lists simple, separate text runs and individual picture references. I
 Open **Comments** and use <kbd>Tab</kbd> to reach **Find text or author**. Use @ before a name to search authors only, or enter part of a comment, then choose a kind. Use the arrow keys and <kbd>Enter</kbd> to sort by page, author, kind or newest first. Clear the search and choose **All kinds** to restore the list.
 
 - **Save summary** writes the visible list in its current order to an HTML file. Open it in a browser to print it. Check names and text before sharing.
-- **Export comments** saves visible top-level notes, highlights, straight and wavy underlines and strikethroughs. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Replies, review decisions, text boxes, signatures, drawings, measurements and insertion or replacement groups are not transferred. Use the summary to read replies.
-- Open another copy with the same page order and choose **Import comments**. Clear filters to review the result. Matching comments are skipped. Undo reverses the batch. Save the PDF to keep the changes.
+- **Export comments** saves the visible notes with their replies and the latest review decision, highlights, straight and wavy underlines, strikethroughs, insertion marks, pen drawings, lines, arrows, rectangles, ovals, polygons and stamps with words. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Text boxes, callouts, signatures, measurements, replacements, attached files and stamps that are only a picture are not transferred, nor are replies to them. The status bar says how many comments were left out. Use the summary to read those.
+- Open another copy with the same page order and choose **Import comments**. Clear filters to review the result. Matching comments are skipped, and a reply joins the comment it answers. A review decision arrives only where a comment has none yet. Undo reverses the batch. Save the PDF to keep the changes.
 
-The list shows up to 5,000 comments. Import accepts files up to 16 MiB.
+The list shows up to 5,000 comments. If they are too many or too long to show in full, the list says so and they cannot be exported or imported. Import accepts files up to 16 MiB.
 
 ## Share W3C Web Annotations
 
-In **Comments**, choose **Export W3C Web Annotations** to save the visible notes and text markup in `comments.annot.json`. Choose **Export comments** for XFDF. The file includes comment text, author names and locations. Review it before sharing.
+In **Comments**, choose **Export W3C Web Annotations** to save the same kinds of comments in `comments.annot.json`. Choose **Export comments** for XFDF. The file includes comment text, author names and locations. Review it before sharing.
 
 Open the matching document and choose **Import comments** for either format. Keep the same page sizes and order. Web annotations use page numbers starting at 1 and rectangles measured from the top left. Other readers may show one bounding box for several highlighted lines.
 
-From a terminal, use `wathaeq export-comments -o review.annot.json book.pdf` and `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. Use `review.xfdf` for XFDF.
+From a terminal, use `wathaeq export-comments -o review.annot.json book.pdf` and `wathaeq import-comments -o reviewed.pdf book.pdf review.annot.json`. Use `review.xfdf` for XFDF. The command says how many comments were left out. Add `--lang=ar` to read its messages in Arabic.

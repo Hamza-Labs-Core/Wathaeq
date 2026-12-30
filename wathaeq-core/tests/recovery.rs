@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Copies of unsaved changes: everything is in them, and what was locked stays locked.
 use std::sync::Arc;
+use wathaeq_core::marks::{
+    exchange::{export_session, import},
+    Drawing,
+};
 use wathaeq_core::{
     encode_png, Allowed, BatesConfig, CropSpec, Document, EditSession, Error, HeaderFooterConfig,
     Limits, MarkKind, NewMark, OverlayLayer, PageLabelRange, PageLabelStyle, PageSize,
@@ -310,10 +314,138 @@ const PARTS: [usize; 3] = [16, 20, 52];
 /// What version 8 added at the end of a copy without marks: five empty lists and two answers.
 const ADDED: usize = 5 * 8 + 2;
 
+/// Version 9 added the name of a comment, at the end of it. The one that [`mark`] makes has
+/// none: a single zero among those for all that it lacks, which come after its colour.
+fn without_name(mut copy: Vec<u8>) -> Vec<u8> {
+    let color = [[255u8, 220, 0].as_slice(), &[0; 32]].concat();
+    let at = copy.windows(color.len()).rposition(|w| w == color).unwrap();
+    copy.remove(at + 3);
+    copy
+}
+
+/// It also added where the strokes of a drawing begin, and whether its path is closed. This one
+/// has a single open stroke: no starts, and a zero. The place is known by its style.
+fn without_strokes(copy: &mut Vec<u8>, drawing: &Drawing) {
+    let mut style = drawing.width.to_le_bytes().to_vec();
+    style.extend(drawing.opacity.to_le_bytes());
+    match drawing.fill {
+        Some(color) => style.extend([1, color[0], color[1], color[2]]),
+        None => style.push(0),
+    }
+    // After the starts and the answer come five things that the mark lacks, the last its name.
+    let end = style.len();
+    style.extend([0; 8 + 1 + 5]);
+    let mut places = copy.windows(style.len()).enumerate();
+    let (at, _) = places.find(|(_, w)| **w == style[..]).unwrap();
+    assert!(!places.any(|(_, w)| *w == style[..]));
+    copy.drain(at + end..at + end + 8 + 1 + 1);
+}
+
+/// A copy as version 8 made it.
+fn from_version_8(edit: &EditSession, drawings: &[Drawing]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut copy = without_name(edit.recovery_bytes(None).unwrap());
+    for drawing in drawings {
+        without_strokes(&mut copy, drawing);
+    }
+    let [number, sum, body] = PARTS;
+    copy[number..sum].copy_from_slice(&8u32.to_le_bytes());
+    let new = Sha256::new()
+        .chain_update(8u32.to_le_bytes())
+        .chain_update(&copy[body..])
+        .finalize();
+    copy[sum..body].copy_from_slice(&new);
+    copy
+}
+
+#[test]
+fn a_copy_from_before_the_names_of_comments_comes_back() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let pen = Drawing {
+        points: vec![[60.0, 300.0], [90.0, 340.5], [120.0, 310.0]],
+        width: 2.25,
+        opacity: 0.625,
+        fill: None,
+    };
+    let frame = Drawing {
+        points: vec![[200.0, 300.0], [260.0, 350.0]],
+        width: 3.5,
+        opacity: 0.375,
+        fill: Some([30, 200, 255]),
+    };
+    for (kind, drawing) in [(MarkKind::Ink, &pen), (MarkKind::Rectangle, &frame)] {
+        edit.add_drawing(0, drawn(kind), drawing.clone()).unwrap();
+    }
+    let old = from_version_8(&edit, &[pen, frame]);
+    assert_eq!(edit.recovery_bytes(None).unwrap().len() - old.len(), 21);
+    let new = back(&old, None).unwrap();
+    assert!(new.is_dirty());
+    assert_eq!(new.marks(), edit.marks());
+    let text = same_file(&new, &edit);
+    assert_eq!(text.matches("<gesture>").count(), 1, "{text}");
+    assert!(
+        text.contains("<square") && !text.contains("<poly"),
+        "{text}"
+    );
+    for mode in [SaveMode::Incremental, SaveMode::Compact] {
+        let saved = session(new.save_bytes(mode).unwrap(), None);
+        assert_eq!(saved.marks().0.len(), edit.marks().0.len());
+    }
+    // From here on it is kept as it is now.
+    let again = back(&new.recovery_bytes(None).unwrap(), None).unwrap();
+    assert_eq!(again.marks(), edit.marks());
+}
+
+fn drawn(kind: MarkKind) -> NewMark {
+    NewMark {
+        kind,
+        quads: Vec::new(),
+        color: [10, 20, 30],
+        text: String::new(),
+        author: String::new(),
+        date: String::new(),
+    }
+}
+
+/// The comments of both as they are exported, which has to be the same.
+fn same_file(a: &EditSession, b: &EditSession) -> String {
+    let [a, b] = [a, b].map(|edit| {
+        let file = export_session(edit, &edit.marks().0, false).unwrap();
+        String::from_utf8(file.bytes).unwrap()
+    });
+    assert_eq!(a, b);
+    a
+}
+
+#[test]
+fn names_strokes_and_polygons_come_back() {
+    let mut edit = session(sample(), None);
+    let xfdf = br##"<xfdf><annots><ink page="0" rect="0,0,9,9" name="mine"><inklist><gesture>1,1;5,5</gesture><gesture>6,6;8,8</gesture></inklist></ink><polygon page="0" rect="0,0,99,99" name="closed" interior-color="#10FF20"><vertices>50,50;90,50;70,90</vertices></polygon><polyline page="0" rect="0,0,99,99" name="open"><vertices>20,50;40,50;30,90</vertices></polyline><text page="0" rect="20,20,40,40" name="note"><contents>One</contents></text><text name="reply" inreplyto="note"><contents>Two</contents></text></annots></xfdf>"##;
+    assert_eq!(import(&mut edit, xfdf).unwrap(), 5);
+    let new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    assert_eq!(new.marks(), edit.marks());
+    let text = same_file(&new, &edit);
+    for name in ["mine", "closed", "open", "note", "reply"] {
+        assert!(text.contains(&format!(r#" name="{name}""#)), "{text}");
+    }
+    assert_eq!(text.matches("<polygon").count(), 1, "{text}");
+    assert_eq!(text.matches("<polyline").count(), 1, "{text}");
+    assert_eq!(text.matches("<gesture>").count(), 2, "{text}");
+
+    // One that came without a name still has none, and is known when it gets one.
+    let xfdf = r#"<xfdf><annots><text page="0" rect="20,20,40,40" name="note"><contents>One</contents></text></annots></xfdf>"#;
+    let plain = xfdf.replace(r#" name="note""#, "");
+    let mut edit = session(sample(), None);
+    assert_eq!(import(&mut edit, plain.as_bytes()).unwrap(), 1);
+    let mut new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    assert_eq!(import(&mut new, xfdf.as_bytes()).unwrap(), 0);
+}
+
 /// A copy as version 7 made it, which had no marks and did not check its number.
 fn from_version_7(edit: &EditSession) -> Vec<u8> {
     use sha2::{Digest, Sha256};
-    let mut copy = edit.recovery_bytes(None).unwrap();
+    let mut copy = without_name(edit.recovery_bytes(None).unwrap());
     let end = copy.len() - ADDED;
     assert!(copy[end..].iter().all(|byte| *byte == 0));
     copy.truncate(end);

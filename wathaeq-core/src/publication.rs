@@ -12,13 +12,20 @@ pub(crate) fn limit() -> Error {
     Error::BudgetExceeded("publication exceeds reading limits".into())
 }
 
-/// Bound the work of roxmltree's duplicate attribute and namespace checks
+/// Deepest nesting of elements that is read.
+const MAX_XML_DEPTH: usize = 256;
+
+/// Bound the nesting of elements and the work of roxmltree's duplicate attribute and namespace checks
 /// before it builds the tree. Leave XML grammar and name validation to it.
 fn check_attributes(mut input: &str) -> Result<()> {
+    let mut depth = 0usize;
     'tags: while let Some((_, mut tag)) = input.split_once('<') {
         for (prefix, end) in [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>"), ("/", ">")] {
             if let Some(body) = tag.strip_prefix(prefix) {
                 input = body.split_once(end).ok_or_else(invalid)?.1;
+                if prefix == "/" {
+                    depth = depth.saturating_sub(1);
+                }
                 continue 'tags;
             }
         }
@@ -30,6 +37,12 @@ fn check_attributes(mut input: &str) -> Result<()> {
         loop {
             let end = tag.find(['=', '>']).ok_or_else(invalid)?;
             if tag.as_bytes()[end] == b'>' {
+                if !tag[..end].ends_with('/') {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(limit());
+                    }
+                }
                 input = &tag[end + 1..];
                 break;
             }
