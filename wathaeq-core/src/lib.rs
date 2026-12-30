@@ -95,7 +95,7 @@ pub use export::{
 };
 pub use forms::{
     read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldTool, FieldValue,
-    Form, FormField, FormWidget, MAX_FIELD_TEXT,
+    Form, FormField, FormWidget, SignatureSlot, MAX_FIELD_TEXT,
 };
 pub use image_io::{
     decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,
@@ -138,8 +138,13 @@ pub use sign_picture::{stroke_commands, SignPicture};
 pub use signature::{
     inspect_signatures, verify_signatures, ChangeClassification, CryptoCheckOutcome,
     DocumentVerificationReport, DssEvidence, EvidenceVerifier, PadesProfile,
-    RevisionSignatureReport, SignatureKind, SignedSlices, TrustPolicy, TrustStatus,
-    VerificationStatus, VriEvidence,
+    RevisionSignatureReport, SignatureClaims, SignatureKind, SignatureStatement, SignedSlices,
+    TrustPolicy, TrustStatus, VerificationStatus, VriEvidence,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use signature::{
+    verify_offline, CertificateChainNode, ChainRole, OfflineVerifier, SignatureDetails,
+    StructuredVerificationReport,
 };
 pub use text::{covers, Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]

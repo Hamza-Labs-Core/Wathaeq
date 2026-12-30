@@ -7,11 +7,11 @@ use super::{
     history::{Entry, History, Index},
     invalid,
     locks::{array, name, named, same_widget_value},
-    report::Candidate,
+    report::{Candidate, SignatureClaims},
     ChangeClassification as Change, DssEvidence, SignatureKind as Kind,
 };
 use crate::{
-    security::{BaseXrefInfo, XrefRevision, XrefRow},
+    security::{decode_pdf_string_bounded, BaseXrefInfo, XrefRevision, XrefRow},
     Limits, PdfVal as V, Result,
 };
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,10 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Analysis {
     pub candidates: Vec<Candidate>,
     pub dss_history: Vec<(usize, DssEvidence)>,
+    /// Fields that a signature has settled.
+    pub locked: HashSet<String>,
+    /// No further approval is permitted, or nothing is known about what is.
+    pub sealed: bool,
 }
 
 struct Field {
@@ -473,6 +477,11 @@ fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
                 || (page && k == b"Annots")
             {
                 collect_container_edge(v, &snap.fields, &mut arrays, &mut refs);
+            } else if snap.fields.contains_key(&id)
+                && k == b"Parent"
+                && v.as_ref_num().is_some_and(|n| snap.fields.contains_key(&n))
+            {
+                // A widget that is apart from its field points back to it.
             } else {
                 references(v, &mut refs);
             }
@@ -536,6 +545,70 @@ fn fresh_graph(
     Ok(())
 }
 
+/// Accepts a new appearance on the widget of the slot that is being signed. A placeholder that
+/// the author drew may give way to it, but neither may it vanish nor its objects change.
+fn signed_appearance(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    before: &V,
+    after: &V,
+    allowed: &mut HashSet<u32>,
+) -> Result<()> {
+    let Some(ap) = after.dict_get(b"AP") else {
+        return if before.dict_get(b"AP").is_none() {
+            Ok(())
+        } else {
+            Err(invalid("signature appearance removed"))
+        };
+    };
+    if before
+        .dict_get(b"AP")
+        .is_some_and(|prior| same_widget_value(prior, ap))
+    {
+        return Ok(());
+    }
+    let normal = ap
+        .dict_get(b"N")
+        .ok_or_else(|| invalid("missing normal appearance"))?;
+    let xobject = new.entry(
+        normal
+            .as_ref_num()
+            .ok_or_else(|| invalid("indirect appearance required"))?,
+    )?;
+    if ap.dict_entries().is_none_or(|d| d.len() != 1)
+        || xobject.stream.is_none()
+        || !named(&xobject.value, b"Subtype", b"Form")
+    {
+        return Err(invalid("unsupported appearance"));
+    }
+    fresh_graph(old, new, ap, allowed)
+}
+
+/// Whether this is the widget of the field that `sig` signs, apart from the field itself.
+fn separate_widget(old: &Snapshot<'_>, new: &Snapshot<'_>, id: u32, sig: u32) -> Result<bool> {
+    let widget = &old.entry(id)?.value;
+    let Some(parent) = widget.dict_get(b"Parent").and_then(V::as_ref_num) else {
+        return Ok(false);
+    };
+    let field = &old.entry(parent)?.value;
+    let Some(kids) = field.dict_get(b"Kids") else {
+        return Ok(false);
+    };
+    let kids = array(Some(old.resolve(kids)?))?;
+    let signed = &new.entry(parent)?.value;
+    Ok(kids.len() == 1
+        && kids[0].as_ref_num() == Some(id)
+        && named(widget, b"Subtype", b"Widget")
+        && widget.dict_get(b"T").is_none()
+        && widget.dict_get(b"V").is_none()
+        && field.dict_get(b"V").is_none()
+        && signed.dict_get(b"V").and_then(V::as_ref_num) == Some(sig)
+        && old
+            .fields
+            .get(&parent)
+            .is_some_and(|f| f.name == old.fields[&id].name))
+}
+
 fn field_edit(
     old: &Snapshot<'_>,
     new: &Snapshot<'_>,
@@ -549,6 +622,15 @@ fn field_edit(
     if new.entry(id)?.stream.is_some() || !passive(after) || field.flags & 1 != 0 {
         return Err(invalid("active or read-only field"));
     }
+    if let Some((sig, Kind::Approval)) = signature.filter(|_| field.kind == b"Sig") {
+        if separate_widget(old, new, id, sig)? {
+            if !same_except(before, after, &[b"AP"]) {
+                return Err(invalid("signature widget changed"));
+            }
+            signed_appearance(old, new, before, after, allowed)?;
+            return Ok(false);
+        }
+    }
     let value = after
         .dict_get(b"V")
         .ok_or_else(|| invalid("missing form value"))?;
@@ -556,9 +638,9 @@ fn field_edit(
         let (sig, kind) = signature.ok_or_else(|| invalid("missing new signature"))?;
         if value.as_ref_num() != Some(sig)
             || before.dict_get(b"V").is_some()
-            || before.dict_get(b"AP").is_some()
             || before.dict_get(b"SV").is_some()
-            || (kind == Kind::DocTimeStamp && after.dict_get(b"AP").is_some())
+            || (kind == Kind::DocTimeStamp
+                && (before.dict_get(b"AP").is_some() || after.dict_get(b"AP").is_some()))
             || !same_except(before, after, &[b"V", b"AP", b"Lock"])
             || before
                 .dict_get(b"Lock")
@@ -566,23 +648,7 @@ fn field_edit(
         {
             return Err(invalid("signature slot changed"));
         }
-        if let Some(ap) = after.dict_get(b"AP") {
-            let normal = ap
-                .dict_get(b"N")
-                .ok_or_else(|| invalid("missing normal appearance"))?;
-            let xobject = new.entry(
-                normal
-                    .as_ref_num()
-                    .ok_or_else(|| invalid("indirect appearance required"))?,
-            )?;
-            if ap.dict_entries().is_none_or(|d| d.len() != 1)
-                || xobject.stream.is_none()
-                || !named(&xobject.value, b"Subtype", b"Form")
-            {
-                return Err(invalid("unsupported appearance"));
-            }
-            fresh_graph(old, new, ap, allowed)?;
-        }
+        signed_appearance(old, new, before, after, allowed)?;
         allowed.insert(sig);
         Ok(kind == Kind::DocTimeStamp)
     } else if matches!(field.kind.as_slice(), b"Tx" | b"Ch")
@@ -798,6 +864,35 @@ fn compare(
     })
 }
 
+/// What a signature dictionary says about itself.
+fn claims(snap: &Snapshot<'_>, sig: &V, limits: Limits) -> SignatureClaims {
+    let value = |key: &[u8]| {
+        // The snapshot outlives the dictionary only when the value is indirect.
+        match sig.dict_get(key)? {
+            V::Ref(id, _) => Some(snap.entry(*id).ok()?.value.clone()),
+            v => Some(v.clone()),
+        }
+    };
+    let text = |key: &[u8]| match value(key)? {
+        V::Str(raw) => {
+            let text = decode_pdf_string_bounded(&raw, limits.max_string_bytes.min(4096));
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            (!text.trim().is_empty()).then_some(text)
+        }
+        _ => None,
+    };
+    SignatureClaims {
+        sub_filter: match value(b"SubFilter") {
+            Some(V::Name(n)) if n.len() <= 128 => Some(String::from_utf8_lossy(&n).into_owned()),
+            _ => None,
+        },
+        name: text(b"Name"),
+        reason: text(b"Reason"),
+        location: text(b"Location"),
+        time: text(b"M"),
+    }
+}
+
 fn signature_in(
     rev: &XrefRevision,
     history: &History,
@@ -899,6 +994,7 @@ pub(super) fn analyze(
                 },
                 kind,
                 field_name,
+                claims: claims(&current, sig, limits),
                 changes,
                 supported,
             });
@@ -909,5 +1005,7 @@ pub(super) fn analyze(
     Ok(Analysis {
         candidates,
         dss_history,
+        sealed: policy.frozen || policy.archival_only,
+        locked: policy.locked,
     })
 }

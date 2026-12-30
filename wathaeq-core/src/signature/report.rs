@@ -2,7 +2,7 @@
 //! PDF structure is checked locally. All cryptographic decisions belong to the caller.
 use super::{budget, diff, history, invalid, prepare::der_length, sha256::hash_parts};
 use crate::{
-    security::{decode_pdf_hex_gap, inspect_base_xref, signature_range, signed_end},
+    security::{decode_pdf_hex_gap, inspect_base_xref, signature_range, signed_end, BaseXrefInfo},
     Error, Limits, Result,
 };
 use hayro_syntax::{
@@ -10,7 +10,7 @@ use hayro_syntax::{
     reader::{Reader, ReaderExt},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
@@ -65,7 +65,7 @@ pub enum VerificationStatus {
 }
 
 impl VerificationStatus {
-    fn severity(&self) -> u8 {
+    pub(super) fn severity(&self) -> u8 {
         match self {
             Self::Valid => 0,
             Self::NotChecked => 1,
@@ -93,6 +93,19 @@ pub enum PadesProfile {
     BLT,
     BLTA,
     Unknown,
+}
+
+impl PadesProfile {
+    /// The name of the level, or `None` when the signature reaches none.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::BB => Some("PAdES-B-B"),
+            Self::BT => Some("PAdES-B-T"),
+            Self::BLT => Some("PAdES-B-LT"),
+            Self::BLTA => Some("PAdES-B-LTA"),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// Certificate path validation at one instant, as assessed by the backend.
@@ -149,6 +162,7 @@ impl std::fmt::Debug for DssEvidence {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct SignedSlices<'a> {
     pub before: &'a [u8],
     pub after: &'a [u8],
@@ -157,6 +171,8 @@ pub struct SignedSlices<'a> {
     pub byte_range: [usize; 4],
     pub revision_index: usize,
     pub kind: SignatureKind,
+    /// The exact /SubFilter, which limits what the signature can claim to be.
+    pub sub_filter: &'a str,
     /// Snapshot in the revision covered by these signed slices.
     pub signed_dss: Option<&'a DssEvidence>,
     /// Matching hint from the latest DSS. Its contents require independent validation.
@@ -167,6 +183,12 @@ pub struct SignedSlices<'a> {
 
 pub trait EvidenceVerifier {
     fn verify(&self, slices: SignedSlices<'_>) -> CryptoCheckOutcome;
+
+    /// Checks all signatures of a document together, oldest first, with one outcome for each.
+    /// Only so can a later document timestamp vouch for what an earlier signature covers.
+    fn verify_document(&self, slices: &[SignedSlices<'_>]) -> Vec<CryptoCheckOutcome> {
+        slices.iter().map(|s| self.verify(*s)).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,9 +205,21 @@ pub struct CryptoCheckOutcome {
     pub reason: Option<String>,
 }
 
+/// What the signature dictionary says about itself. None of it is proven.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureClaims {
+    pub sub_filter: Option<String>,
+    pub name: Option<String>,
+    pub reason: Option<String>,
+    pub location: Option<String>,
+    /// The PDF date in /M, as it was written.
+    pub time: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionSignatureReport {
     pub field_name: Option<String>,
+    pub claims: SignatureClaims,
     pub kind: SignatureKind,
     /// Zero-based chronological index, including unsigned revisions.
     pub revision_index: usize,
@@ -216,7 +250,9 @@ impl RevisionSignatureReport {
         self.status() == VerificationStatus::Valid
     }
 
-    fn status(&self) -> VerificationStatus {
+    /// The one verdict on this signature. Whatever is shown about it has to come from here:
+    /// it is valid only when every check passed, and unknown is not passed.
+    pub fn status(&self) -> VerificationStatus {
         use VerificationStatus::*;
         let changes = match &self.later_changes {
             ChangeClassification::DisallowedModification(s) => Invalid(s.clone()),
@@ -297,25 +333,79 @@ fn run(
         .filter(|(i, _)| *i + 1 == info.revisions.len())
         .map(|(_, d)| d.clone());
     let mut work = limits.max_input_bytes.saturating_mul(8);
-    let signatures = analysis
+    let mut checked = analysis
         .candidates
         .into_iter()
         .map(|candidate| {
-            let signed_dss = analysis
-                .dss_history
-                .iter()
-                .find(|(index, _)| *index == candidate.revision)
-                .map(|(_, snapshot)| snapshot);
             check(
                 bytes,
                 candidate,
-                signed_dss,
                 dss.as_ref(),
-                verifier,
+                verifier.is_some(),
                 &mut work,
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    if let Some(backend) = verifier {
+        let ready: Vec<usize> = (0..checked.len())
+            .filter(|&i| checked[i].1.is_some())
+            .collect();
+        let slices: Vec<_> = ready
+            .iter()
+            .filter_map(|&i| {
+                let (report, der) = &checked[i];
+                let [_, a, b, c] = report.byte_range;
+                Some(SignedSlices {
+                    before: &bytes[..a],
+                    after: &bytes[b..b + c],
+                    range_digest: report.range_digest,
+                    cms_der: der.as_deref()?,
+                    byte_range: report.byte_range,
+                    revision_index: report.revision_index,
+                    kind: report.kind,
+                    sub_filter: report.claims.sub_filter.as_deref().unwrap_or_default(),
+                    signed_dss: analysis
+                        .dss_history
+                        .iter()
+                        .find(|(index, _)| *index == report.revision_index)
+                        .map(|(_, snapshot)| snapshot),
+                    vri: report.vri.as_deref(),
+                    dss: dss.as_ref(),
+                })
+            })
+            .collect();
+        let outcomes = backend.verify_document(&slices);
+        if outcomes.len() != ready.len() {
+            return Err(invalid("incomplete signature verification"));
+        }
+        for (i, outcome) in ready.into_iter().zip(outcomes) {
+            let report = &mut checked[i].0;
+            report.crypto_integrity = outcome.integrity;
+            report.current_trust = outcome.current_trust;
+            report.historical_trust = outcome.historical_trust;
+            report.trust_policy = outcome.trust_policy;
+            report.trusted_time = outcome.trusted_time;
+            report.revocation = outcome.revocation;
+            report.profile = outcome.profile;
+            report.reason = outcome.reason;
+        }
+    }
+    let signatures: Vec<_> = checked.into_iter().map(|(report, _)| report).collect();
+    // Names, reasons, places and certificates are private and stay out of the log.
+    for s in &signatures {
+        tracing::info!(
+            revision = s.revision_index,
+            kind = ?s.kind,
+            covers_whole_document = s.covers_whole_document,
+            change_class = s.later_changes.label(),
+            integrity = s.crypto_integrity.label(),
+            trusted_time = s.trusted_time.label(),
+            revocation = s.revocation.label(),
+            profile = ?s.profile,
+            outcome = s.status().label(),
+            "signature checked"
+        );
+    }
     let overall = signatures
         .iter()
         .map(RevisionSignatureReport::status)
@@ -329,6 +419,34 @@ fn run(
     })
 }
 
+/// The fields that earlier signatures lock, once each of them is known to cover its revision
+/// and only permitted changes came after it. Any doubt is an error.
+pub(super) fn settled(
+    bytes: &[u8],
+    info: &BaseXrefInfo,
+    limits: Limits,
+) -> Result<HashSet<String>> {
+    let (history, index) = history::index(bytes, info, limits)?;
+    let analysis = diff::analyze(bytes, info, &history, &index, limits)?;
+    if analysis.sealed {
+        return Err(invalid("the certification permits no further signatures"));
+    }
+    let mut work = limits.max_input_bytes.saturating_mul(8);
+    for candidate in analysis.candidates {
+        let (report, _) = check(bytes, candidate, None, false, &mut work)?;
+        if report.structural_integrity != VerificationStatus::Valid
+            || matches!(
+                report.later_changes,
+                ChangeClassification::DisallowedModification(_)
+                    | ChangeClassification::Unverifiable(_)
+            )
+        {
+            return Err(invalid("incompatible signature history"));
+        }
+    }
+    Ok(analysis.locked)
+}
+
 pub(super) struct Candidate {
     pub revision: usize,
     pub token: Range<usize>,
@@ -336,6 +454,7 @@ pub(super) struct Candidate {
     pub end: RangeInclusive<usize>,
     pub kind: SignatureKind,
     pub field_name: Option<String>,
+    pub claims: SignatureClaims,
     pub changes: ChangeClassification,
     pub supported: bool,
     pub legacy: bool,
@@ -367,15 +486,14 @@ fn cms(gap: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-#[tracing::instrument(name="verify.revision",skip_all,fields(revision=candidate.revision,kind=?candidate.kind,covers_whole_document=tracing::field::Empty,change_class=candidate.changes.label(),outcome=tracing::field::Empty))]
+/// Checks the structure, and returns the CMS if a backend can be asked about it.
 fn check(
     bytes: &[u8],
     candidate: Candidate,
-    signed_dss: Option<&DssEvidence>,
     dss: Option<&DssEvidence>,
-    verifier: Option<&dyn EvidenceVerifier>,
+    verifying: bool,
     work: &mut usize,
-) -> Result<RevisionSignatureReport> {
+) -> Result<(RevisionSignatureReport, Option<Vec<u8>>)> {
     use VerificationStatus::*;
     let dict = Reader::new(&bytes[candidate.token])
         .read_without_context::<Dict<'_>>()
@@ -386,6 +504,7 @@ fn check(
     let covers_whole_document = end == Some(bytes.len());
     let mut report = RevisionSignatureReport {
         field_name: candidate.field_name,
+        claims: candidate.claims,
         kind: candidate.kind,
         revision_index: candidate.revision,
         byte_range,
@@ -403,6 +522,7 @@ fn check(
         profile: PadesProfile::Unknown,
         reason: None,
     };
+    let mut ready = None;
     if let Some(end) = end {
         *work = work
             .checked_sub(a + c)
@@ -416,39 +536,17 @@ fn check(
                 .cloned();
             if candidate.legacy {
                 report.crypto_integrity = Unsupported("Legacy SHA-1".into());
-            } else if verifier.is_some() && !candidate.supported {
+            } else if verifying && !candidate.supported {
                 report.crypto_integrity =
                     Unsupported("unsupported signature type or subfilter".into());
-            } else if let Some(backend) = verifier {
-                let outcome = backend.verify(SignedSlices {
-                    before,
-                    after,
-                    range_digest: report.range_digest,
-                    cms_der: &der,
-                    byte_range,
-                    revision_index: candidate.revision,
-                    kind: candidate.kind,
-                    signed_dss,
-                    vri: report.vri.as_deref(),
-                    dss,
-                });
-                report.crypto_integrity = outcome.integrity;
-                report.current_trust = outcome.current_trust;
-                report.historical_trust = outcome.historical_trust;
-                report.trust_policy = outcome.trust_policy;
-                report.trusted_time = outcome.trusted_time;
-                report.revocation = outcome.revocation;
-                report.profile = outcome.profile;
-                report.reason = outcome.reason;
+            } else if verifying {
+                ready = Some(der);
             }
         } else {
             report.structural_integrity = Invalid("invalid DER envelope or nonzero padding".into());
         }
     }
-    tracing::Span::current()
-        .record("covers_whole_document", covers_whole_document)
-        .record("outcome", report.status().label());
-    Ok(report)
+    Ok((report, ready))
 }
 
 #[cfg(test)]

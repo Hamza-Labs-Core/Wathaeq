@@ -8,6 +8,7 @@
 mod calculate;
 pub(crate) mod design;
 pub mod exchange;
+mod slots;
 use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
@@ -25,6 +26,7 @@ use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Stream as HStream, String as HString,
 };
+pub use slots::SignatureSlot;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -360,7 +362,10 @@ impl Reader {
 
     fn read_choices(&self, list: &HArray<'_>) -> Option<Choices> {
         let text = |s: HString<'_>| {
-            Some((PdfVal::Str(s.as_bytes().to_vec()), self.decode(s.as_bytes())?))
+            Some((
+                PdfVal::Str(s.as_bytes().to_vec()),
+                self.decode(s.as_bytes())?,
+            ))
         };
         list.iter::<HObject<'_>>()
             .take(MAX_OPTIONS)
@@ -478,8 +483,20 @@ fn sole_call(js: &str, name: &str) -> Option<Vec<String>> {
 
 fn known_format(js: &str) -> Option<FieldFormat> {
     const DATES: [&str; 14] = [
-        "m/d", "m/d/yy", "mm/dd/yy", "mm/yy", "d-mmm", "d-mmm-yy", "dd-mmm-yy", "yy-mm-dd",
-        "mmm-yy", "mmmm-yy", "mmm d, yyyy", "mmmm d, yyyy", "m/d/yy h:MM tt", "m/d/yy HH:MM",
+        "m/d",
+        "m/d/yy",
+        "mm/dd/yy",
+        "mm/yy",
+        "d-mmm",
+        "d-mmm-yy",
+        "dd-mmm-yy",
+        "yy-mm-dd",
+        "mmm-yy",
+        "mmmm-yy",
+        "mmm d, yyyy",
+        "mmmm d, yyyy",
+        "m/d/yy h:MM tt",
+        "m/d/yy HH:MM",
     ];
     let int = |args: &[String], i: usize| args.get(i).and_then(|a| a.parse::<usize>().ok());
     let date = |p: &str| date_parts(p).map(|_| FieldFormat::Date(p.to_string()));
@@ -531,7 +548,10 @@ fn known_format(js: &str) -> Option<FieldFormat> {
 /// Format settings, and whether the field depends on a script beyond them.
 fn read_format(reader: &Reader, chain: &[HDict<'_>]) -> (FieldFormat, bool) {
     let Some(aa) = chain.iter().find_map(|d| d.get::<HDict<'_>>(b"AA")) else {
-        if chain.iter().any(|d| d.get::<bool>(b"WathaeqISODate") == Some(true)) {
+        if chain
+            .iter()
+            .any(|d| d.get::<bool>(b"WathaeqISODate") == Some(true))
+        {
             return (FieldFormat::Date("yyyy-mm-dd".into()), false);
         }
         return (FieldFormat::Plain, false);
@@ -553,9 +573,7 @@ fn read_format(reader: &Reader, chain: &[HDict<'_>]) -> (FieldFormat, bool) {
 
 /// The name of the state that switches a box on.
 fn on_state(widget: &HDict<'_>) -> Option<Vec<u8>> {
-    let normal = widget
-        .get::<HDict<'_>>(b"AP")?
-        .get::<HDict<'_>>(b"N")?;
+    let normal = widget.get::<HDict<'_>>(b"AP")?.get::<HDict<'_>>(b"N")?;
     let found = normal
         .keys()
         .map(|k| k.as_ref().to_vec())
@@ -637,10 +655,8 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 r.x0.max(r.x1),
                 r.y0.max(r.y1),
             ];
-            let mut names: Vec<String> = chain
-                .iter()
-                .filter_map(|d| reader.text(d, b"T"))
-                .collect();
+            let mut names: Vec<String> =
+                chain.iter().filter_map(|d| reader.text(d, b"T")).collect();
             if reader.spent() {
                 return fields;
             }
@@ -777,8 +793,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                     field.value = FieldValue::On(Some(place));
                 }
                 let start = chain.iter().find_map(|d| d.get::<HName<'_>>(b"DV"));
-                if start.is_some_and(|s| s.as_ref() == on)
-                    && field.default == FieldValue::On(None)
+                if start.is_some_and(|s| s.as_ref() == on) && field.default == FieldValue::On(None)
                 {
                     field.default = FieldValue::On(Some(place));
                 }
@@ -930,10 +945,17 @@ pub fn read_date(pattern: &str, text: &str) -> Option<(i32, u32, u32)> {
 }
 
 /// The value to store and the text to draw for what was typed.
-fn accept(format: &FieldFormat, typed: &str) -> std::result::Result<(String, String), FieldProblem> {
+fn accept(
+    format: &FieldFormat,
+    typed: &str,
+) -> std::result::Result<(String, String), FieldProblem> {
     let trimmed = typed.trim();
     if trimmed.is_empty() || *format == FieldFormat::Plain {
-        let text = if *format == FieldFormat::Plain { typed } else { "" };
+        let text = if *format == FieldFormat::Plain {
+            typed
+        } else {
+            ""
+        };
         return Ok((text.into(), text.into()));
     }
     let digits_only = |text: &str| -> String {
@@ -979,7 +1001,10 @@ fn accept(format: &FieldFormat, typed: &str) -> std::result::Result<(String, Str
 
 /// The same for a value from the file or an earlier entry, where a number is always written
 /// with a point.
-fn settled(format: &FieldFormat, stored: &str) -> std::result::Result<(String, String), FieldProblem> {
+fn settled(
+    format: &FieldFormat,
+    stored: &str,
+) -> std::result::Result<(String, String), FieldProblem> {
     let text = stored.trim();
     let digits = text.strip_prefix('-').unwrap_or(text);
     let plain = digits.contains(|c: char| c.is_ascii_digit())
@@ -1059,7 +1084,9 @@ fn read_number(format: &FieldFormat, text: &str) -> Option<String> {
         .filter(|c| !matches!(c, '\'' | '\u{2019}' | ' ' | '\u{A0}' | '\u{202F}'))
         .collect();
     if !body.contains(|c: char| c.is_ascii_digit())
-        || !body.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
     {
         return None;
     }
@@ -1074,7 +1101,10 @@ fn read_number(format: &FieldFormat, text: &str) -> Option<String> {
         fits.then(|| text.replace(sep, ""))
     };
     let count = |sep: char| body.matches(sep).count();
-    let split = |sep: char| body.split_once(sep).map(|(w, p)| (w.to_string(), p.to_string()));
+    let split = |sep: char| {
+        body.split_once(sep)
+            .map(|(w, p)| (w.to_string(), p.to_string()))
+    };
     let (whole, part) = match (count(mark), count(group)) {
         (0, 0) => (body.clone(), String::new()),
         (1, 0) => split(mark)?,
@@ -1089,7 +1119,11 @@ fn read_number(format: &FieldFormat, text: &str) -> Option<String> {
         _ => {
             let at = body.rfind([',', '.'])?;
             let (whole, part) = (&body[..at], &body[at + 1..]);
-            let sep = if body[at..].starts_with(',') { '.' } else { ',' };
+            let sep = if body[at..].starts_with(',') {
+                '.'
+            } else {
+                ','
+            };
             (whole_of(whole, sep)?, part.to_string())
         }
     };
@@ -1119,7 +1153,11 @@ fn show_number(format: &FieldFormat, value: &str) -> String {
         None => (false, value),
     };
     let (whole, part) = body.split_once('.').unwrap_or((body, ""));
-    let mut digits: Vec<u8> = whole.bytes().chain(part.bytes()).map(|b| b - b'0').collect();
+    let mut digits: Vec<u8> = whole
+        .bytes()
+        .chain(part.bytes())
+        .map(|b| b - b'0')
+        .collect();
     let mut point = whole.len();
     if *percent {
         point += 2;
@@ -1202,11 +1240,33 @@ const TIMES: [u16; 95] = [
 /// The Windows Latin code of a letter.
 fn latin_code(c: char) -> Option<u8> {
     const HIGH: [(char, u8); 27] = [
-        ('€', 0x80), ('‚', 0x82), ('ƒ', 0x83), ('„', 0x84), ('…', 0x85), ('†', 0x86),
-        ('‡', 0x87), ('ˆ', 0x88), ('‰', 0x89), ('Š', 0x8A), ('‹', 0x8B), ('Œ', 0x8C),
-        ('Ž', 0x8E), ('‘', 0x91), ('’', 0x92), ('“', 0x93), ('”', 0x94), ('•', 0x95),
-        ('–', 0x96), ('—', 0x97), ('˜', 0x98), ('™', 0x99), ('š', 0x9A), ('›', 0x9B),
-        ('œ', 0x9C), ('ž', 0x9E), ('Ÿ', 0x9F),
+        ('€', 0x80),
+        ('‚', 0x82),
+        ('ƒ', 0x83),
+        ('„', 0x84),
+        ('…', 0x85),
+        ('†', 0x86),
+        ('‡', 0x87),
+        ('ˆ', 0x88),
+        ('‰', 0x89),
+        ('Š', 0x8A),
+        ('‹', 0x8B),
+        ('Œ', 0x8C),
+        ('Ž', 0x8E),
+        ('‘', 0x91),
+        ('’', 0x92),
+        ('“', 0x93),
+        ('”', 0x94),
+        ('•', 0x95),
+        ('–', 0x96),
+        ('—', 0x97),
+        ('˜', 0x98),
+        ('™', 0x99),
+        ('š', 0x9A),
+        ('›', 0x9B),
+        ('œ', 0x9C),
+        ('ž', 0x9E),
+        ('Ÿ', 0x9F),
     ];
     match c as u32 {
         n @ (0x20..=0x7E | 0xA0..=0xFF) => Some(n as u8),
@@ -1354,9 +1414,9 @@ impl<'a> Fonts<'a> {
 
     fn face(&mut self, style: &Style, text: &str, builder: &mut PdfBuilder) -> Result<Face> {
         let fits = |s: &Simple| {
-            text.chars().filter(|c| *c != '\n').all(|c| {
-                latin_code(c).is_some_and(|b| s.widths[usize::from(b) - 32] > 0)
-            })
+            text.chars()
+                .filter(|c| *c != '\n')
+                .all(|c| latin_code(c).is_some_and(|b| s.widths[usize::from(b) - 32] > 0))
         };
         if let Some(own) = self.own(&style.font).filter(fits) {
             return Ok(Face::Simple(own));
@@ -2476,7 +2536,8 @@ fn clean_value(
         }
         FieldValue::On(on) => {
             let on = on.filter(|i| *i < field.widgets.len());
-            if !buttons || on.is_none() && field.kind == FieldKind::Radio && field.flags & NO_OFF != 0
+            if !buttons
+                || on.is_none() && field.kind == FieldKind::Radio && field.flags & NO_OFF != 0
             {
                 return Err(FieldProblem::ReadOnly);
             }
@@ -2521,14 +2582,24 @@ mod tests {
         );
         assert_eq!(known_format("AFDate_FormatEx(\"HH:MM\")"), None);
         assert_eq!(known_format("AFNumber_Format(2,0,0,0,\"\",f());"), None);
-        assert_eq!(known_format("app.alert(1);AFDate_FormatEx(\"dd/mm/yyyy\")"), None);
-        assert_eq!(known_format("AFSpecial_Format(2)"), Some(FieldFormat::Digits(2)));
+        assert_eq!(
+            known_format("app.alert(1);AFDate_FormatEx(\"dd/mm/yyyy\")"),
+            None
+        );
+        assert_eq!(
+            known_format("AFSpecial_Format(2)"),
+            Some(FieldFormat::Digits(2))
+        );
     }
 
     #[test]
     fn dates_are_understood_however_they_are_typed() {
         for typed in ["5/3/2027", "05-03-2027", "5 3 27", "2027-03-05", "٥/٣/٢٠٢٧"] {
-            assert_eq!(read_date("dd/mm/yyyy", typed), Some((2027, 3, 5)), "{typed}");
+            assert_eq!(
+                read_date("dd/mm/yyyy", typed),
+                Some((2027, 3, 5)),
+                "{typed}"
+            );
         }
         assert_eq!(read_date("mmm d, yyyy", "march 5 2027"), Some((2027, 3, 5)));
         for wrong in ["31/2/2027", "1/13/2027", "today", "", "1/1"] {
@@ -2546,14 +2617,29 @@ mod tests {
             Ok(("1234567.005".into(), "$1,234,567.01".into()))
         );
         assert_eq!(accept(&money, "-٣٫٥"), Ok(("-3.5".into(), "-$3.50".into())));
-        assert_eq!(accept(&money, "$1,000"), Ok(("1000".into(), "$1,000.00".into())));
-        assert_eq!(accept(&money, "9.999"), Ok(("9.999".into(), "$10.00".into())));
-        assert_eq!(accept(&money, "-0.001"), Ok(("-0.001".into(), "$0.00".into())));
+        assert_eq!(
+            accept(&money, "$1,000"),
+            Ok(("1000".into(), "$1,000.00".into()))
+        );
+        assert_eq!(
+            accept(&money, "9.999"),
+            Ok(("9.999".into(), "$10.00".into()))
+        );
+        assert_eq!(
+            accept(&money, "-0.001"),
+            Ok(("-0.001".into(), "$0.00".into()))
+        );
         assert_eq!(accept(&money, "ten"), Err(FieldProblem::Number));
         let comma = number("AFNumber_Format(1, 2, 2, 0, \"\", true)");
-        assert_eq!(accept(&comma, "-1.234,56"), Ok(("-1234.56".into(), "(1.234,6)".into())));
+        assert_eq!(
+            accept(&comma, "-1.234,56"),
+            Ok(("-1234.56".into(), "(1.234,6)".into()))
+        );
         // Reading back what was stored gives the same value.
-        assert_eq!(accept(&comma, "-1234.56"), Ok(("-1234.56".into(), "(1.234,6)".into())));
+        assert_eq!(
+            accept(&comma, "-1234.56"),
+            Ok(("-1234.56".into(), "(1.234,6)".into()))
+        );
         // A sign the field does not use for this is read the only way it makes sense.
         let stored = |format: &FieldFormat, typed: &str| accept(format, typed).map(|p| p.0).ok();
         assert_eq!(stored(&money, "1,5").as_deref(), Some("1.5"));
@@ -2570,8 +2656,14 @@ mod tests {
         assert_eq!(as_typed(&comma, "1.234".into()), "1,234");
         assert_eq!(stored(&comma, "1,234").as_deref(), Some("1.234"));
         let percent = number("AFPercent_Format(1, 0)");
-        assert_eq!(accept(&percent, "25.5%"), Ok(("0.255".into(), "25.5%".into())));
-        assert_eq!(accept(&percent, "0.255"), Ok(("0.255".into(), "25.5%".into())));
+        assert_eq!(
+            accept(&percent, "25.5%"),
+            Ok(("0.255".into(), "25.5%".into()))
+        );
+        assert_eq!(
+            accept(&percent, "0.255"),
+            Ok(("0.255".into(), "25.5%".into()))
+        );
         assert_eq!(accept(&percent, "2"), Ok(("2".into(), "200.0%".into())));
     }
 
@@ -2581,21 +2673,43 @@ mod tests {
             accept(&FieldFormat::Digits(2), "555 123 4567"),
             Ok(("(555) 123-4567".into(), "(555) 123-4567".into()))
         );
-        assert_eq!(accept(&FieldFormat::Digits(0), "123"), Err(FieldProblem::Digits(5)));
-        assert_eq!(accept(&FieldFormat::Digits(0), "x12345"), Err(FieldProblem::Digits(5)));
+        assert_eq!(
+            accept(&FieldFormat::Digits(0), "123"),
+            Err(FieldProblem::Digits(5))
+        );
+        assert_eq!(
+            accept(&FieldFormat::Digits(0), "x12345"),
+            Err(FieldProblem::Digits(5))
+        );
     }
 
     #[test]
     fn default_appearances_give_font_size_and_colour() {
         let s = read_style(b"0.2 0 1 rg/F1 9.5 Tf");
-        assert_eq!((s.font.as_slice(), s.size, s.color.as_str()), (&b"F1"[..], 9.5, "0.2 0 1 rg"));
+        assert_eq!(
+            (s.font.as_slice(), s.size, s.color.as_str()),
+            (&b"F1"[..], 9.5, "0.2 0 1 rg")
+        );
         let s = read_style(b"nonsense Tf rg");
-        assert_eq!((s.font.as_slice(), s.size, s.color.as_str()), (&b"Helv"[..], 0.0, "0 g"));
+        assert_eq!(
+            (s.font.as_slice(), s.size, s.color.as_str()),
+            (&b"Helv"[..], 0.0, "0 g")
+        );
     }
 
     #[test]
     fn rows_run_from_the_side_the_document_starts_at() {
-        let at = |i, x, y| ((i, 0), Rect { x, y, w: 50.0, h: 12.0 });
+        let at = |i, x, y| {
+            (
+                (i, 0),
+                Rect {
+                    x,
+                    y,
+                    w: 50.0,
+                    h: 12.0,
+                },
+            )
+        };
         let mut boxes = [at(0, 200.0, 12.0), at(1, 10.0, 10.0), at(2, 10.0, 40.0)];
         by_rows(&mut boxes, false);
         assert_eq!(boxes.map(|b| b.0 .0), [1, 0, 2]);

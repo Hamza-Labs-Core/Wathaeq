@@ -141,7 +141,9 @@ The shield in the toolbar shows what Wathaeq found in the file. Click it for the
 
 - **Protected · No scripts.** Wathaeq found no scripts, no signatures and no weak encryption.
 - **N active items blocked.** The file holds scripts or actions. Wathaeq does not run them.
-- **Unverified signatures (N).** The file is signed, and Wathaeq has not verified the signatures. This does not mean that they are false. See **Signatures** in the side pane.
+- **Valid signatures (N).** The file is signed, and everything about the signatures was confirmed.
+- **Unverified signatures (N).** The file is signed, and not everything about the signatures could be confirmed. This does not mean that they are false. [See whether a signature holds](15-sign-with-a-picture.md#see-whether-a-signature-holds) says why.
+- **Signatures that are not valid (N).** The file was changed after signing, or a signature does not hold.
 - **Legacy weak encryption.** The file uses old, weak encryption.
 - **Scan incomplete.** The file was too large or too complex to check in full.
 
@@ -156,7 +158,7 @@ The page and thumbnails change immediately. These choices last only in this tab.
 ## Attached files and signatures
 
 - **Attached files** lists the files inside the PDF. A warning marks one that may be unsafe. You can save them, as described below.
-- **Signatures** lists the signatures of the file and whether each one was verified.
+- **Signatures** lists the signatures of the file and the result of checking each one. Click one for its details.
 
 ## Add or remove a file
 

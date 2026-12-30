@@ -47,6 +47,8 @@ mod save_as;
 mod selection;
 mod shared;
 mod sign;
+#[cfg(not(target_arch = "wasm32"))]
+mod signatures;
 mod smaller;
 mod speech;
 mod tabs;
@@ -512,6 +514,11 @@ pub struct Session {
     projected_titles: bool,
     /// What waits in the panels for this file, while another tab shows.
     aside: aside::Aside,
+    #[cfg(not(target_arch = "wasm32"))]
+    signs: signatures::SignState,
+    /// The boxes for signatures by page, in the turned view.
+    #[cfg(not(target_arch = "wasm32"))]
+    sign_boxes: signatures::Boxes,
 }
 
 impl Session {
@@ -621,6 +628,10 @@ impl Session {
             title_view: None,
             projected_titles: false,
             aside: aside::Aside::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            signs: signatures::SignState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sign_boxes: signatures::Boxes::default(),
         };
         session.refresh_layers();
         session.note_opened();
@@ -1890,12 +1901,23 @@ impl Session {
     /// Security visual state for the toolbar shield:
     /// - `0`: Clean / complete inspection / no scripts / no unverified signatures (green ✓)
     /// - `1`: Unverified signatures present OR incomplete/truncated inspection (amber ○ — NEVER green ✓)
-    /// - `2`: Alert (neutralized active content, weak cipher, or partial signature range — coral ⚠)
+    /// - `2`: Alert (neutralized active content, weak cipher, a signature that does not hold, or
+    ///   one with a partial range that was not checked — coral ⚠)
     pub fn security_state(&self) -> i32 {
         let r = self.doc.security_report();
-        let any_partial_sig = r.signatures.iter().any(|s| !s.covers_whole_document);
-        let any_unverified_sig = r.signatures.iter().any(|s| !s.verified);
-        if r.has_neutralized_active_content() || r.encryption.weak_cipher || any_partial_sig {
+        // A signature on an earlier version covers only a part of the file and can still hold.
+        #[cfg(not(target_arch = "wasm32"))]
+        let checked = self.signature_tally();
+        #[cfg(target_arch = "wasm32")]
+        let checked: Option<Tally> = None;
+        let (bad_sig, any_unverified_sig) = match checked {
+            Some(t) => (t.invalid > 0, t.valid < t.total),
+            None => (
+                r.signatures.iter().any(|s| !s.covers_whole_document),
+                r.signatures.iter().any(|s| !s.verified),
+            ),
+        };
+        if r.has_neutralized_active_content() || r.encryption.weak_cipher || bad_sig {
             2
         } else if any_unverified_sig || r.truncated {
             1
@@ -1911,6 +1933,10 @@ impl Session {
         let r = self.doc.security_report();
         let state = self.security_state();
         let alert = state == 2;
+        #[cfg(not(target_arch = "wasm32"))]
+        let checked = self.signature_tally();
+        #[cfg(target_arch = "wasm32")]
+        let checked: Option<Tally> = None;
         let label = if r.has_neutralized_active_content() {
             let count = r.javascript_count.max(r.blocked_actions.len());
             crate::plural::format_blocked_actions(count, rtl)
@@ -1919,6 +1945,21 @@ impl Session {
                 "تشفير قديم ضعيف".to_string()
             } else {
                 "Legacy weak encryption".to_string()
+            }
+        } else if let Some(t) = checked.as_ref().filter(|t| t.invalid > 0) {
+            if rtl {
+                format!("توقيعات غير صالحة ({})", t.invalid)
+            } else {
+                format!("Signatures that are not valid ({})", t.invalid)
+            }
+        } else if let Some(t) = checked
+            .as_ref()
+            .filter(|t| t.valid == t.total && !r.truncated)
+        {
+            if rtl {
+                format!("توقيعات صالحة ({})", t.valid)
+            } else {
+                format!("Valid signatures ({})", t.valid)
             }
         } else if !r.signatures.is_empty() {
             if rtl {
@@ -1949,22 +1990,33 @@ impl Session {
             String::new()
         };
 
+        let signatures = match (&checked, rtl) {
+            (Some(t), true) => format!(
+                "التوقيعات: {}، منها صالحة: {}، وغير صالحة: {}",
+                t.total, t.valid, t.invalid
+            ),
+            (Some(t), false) => format!(
+                "Signatures: {}, valid: {}, not valid: {}",
+                t.total, t.valid, t.invalid
+            ),
+            (None, true) => format!("توقيعات غير متحققة: {}", r.signatures.len()),
+            (None, false) => format!("Unverified signatures: {}", r.signatures.len()),
+        };
+
         let summary = if rtl {
             format!(
-                "إصدار PDF {}{enc_line}\nنصوص جافاسكربت محظورة: {}\nإجراءات محظورة: {}\nتوقيعات غير متحققة: {}\nالمرفقات: {}",
+                "إصدار PDF {}{enc_line}\nنصوص جافاسكربت محظورة: {}\nإجراءات محظورة: {}\n{signatures}\nالمرفقات: {}",
                 self.doc.metadata().pdf_version,
                 r.javascript_count,
                 r.blocked_actions.len(),
-                r.signatures.len(),
                 r.embedded_files
             )
         } else {
             format!(
-                "PDF {}{enc_line}\nJavaScript blocked: {}\nBlocked actions: {}\nUnverified signatures: {}\nEmbedded files: {}",
+                "PDF {}{enc_line}\nJavaScript blocked: {}\nBlocked actions: {}\n{signatures}\nEmbedded files: {}",
                 self.doc.metadata().pdf_version,
                 r.javascript_count,
                 r.blocked_actions.len(),
-                r.signatures.len(),
                 r.embedded_files
             )
         };
@@ -3317,12 +3369,7 @@ fn certificate_action(
             .pick_file()
     };
     if action != 2 {
-        let ca = if action == 1 {
-            Some(pick(["Trusted CA bundle", "شهادات الجذور الموثوقة"])?)
-        } else {
-            None
-        };
-        return Some(certificate::check(&pdf, ca.as_deref(), ar));
+        return Some(certificate::check(&pdf, None, ar));
     }
     let cert = pick(["Signer certificate chain (PEM)", "سلسلة شهادة الموقّع (PEM)"])?;
     let private = pick([
@@ -3405,28 +3452,6 @@ fn bind_session(
     win.global::<Attached>()
         .set_more(session.document().has_more_embedded_files());
 
-    let sig_entries: Vec<SignatureEntry> = session
-        .document()
-        .security_report()
-        .signatures
-        .iter()
-        .map(|s| SignatureEntry {
-            signer: s
-                .signer_name
-                .clone()
-                .unwrap_or_else(|| s.field_name.clone())
-                .into(),
-            detail: s
-                .signing_time
-                .clone()
-                .or_else(|| s.sub_filter.clone())
-                .unwrap_or_default()
-                .into(),
-            whole_doc: s.covers_whole_document,
-            verified: s.verified,
-        })
-        .collect();
-    win.set_signatures(Rc::new(VecModel::from(sig_entries)).into());
     #[cfg(not(target_arch = "wasm32"))]
     {
         win.set_certificate_enabled(true);
@@ -3461,11 +3486,9 @@ fn bind_session(
         });
     }
 
-    let (sec_alert, sec_label, sec_summary) = session.security_display(rtl);
-    win.set_security_alert(sec_alert);
-    win.set_security_state(session.security_state());
-    win.set_security_label(sec_label.into());
-    win.set_security_summary(sec_summary.into());
+    show_security(win, &session);
+    #[cfg(not(target_arch = "wasm32"))]
+    signatures::bind(win, &state);
     win.set_truncation_notice(session.truncation_notice(rtl).into());
     win.set_footer_meta(session.footer_meta(rtl).into());
     let encrypted = session.edit_session().requires_decrypt_consent();
@@ -4283,16 +4306,13 @@ fn bind_session(
         let weak = win.as_weak();
         win.on_rtl_changed(move |rtl_now| {
             let s = state.borrow();
-            let (sec_alert, sec_label, sec_summary) = s.security_display(rtl_now);
-            let sec_state = s.security_state();
             let trunc = s.truncation_notice(rtl_now);
             let footer = s.footer_meta(rtl_now);
             let status = s.format_search_status(rtl_now);
             if let Some(w) = weak.upgrade() {
-                w.set_security_alert(sec_alert);
-                w.set_security_state(sec_state);
-                w.set_security_label(sec_label.into());
-                w.set_security_summary(sec_summary.into());
+                show_security(&w, &s);
+                #[cfg(not(target_arch = "wasm32"))]
+                signatures::sync(&w, &s);
                 w.set_truncation_notice(trunc.into());
                 w.set_footer_meta(footer.into());
                 w.set_status(status.into());
@@ -4324,6 +4344,8 @@ fn bind_session(
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
+                #[cfg(not(target_arch = "wasm32"))]
+                signatures::sync(&w, &s);
                 drop(s);
                 w.global::<Writing>().invoke_turned(from);
             }
@@ -5590,7 +5612,25 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     sanitize::sync(win, session);
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
+    #[cfg(not(target_arch = "wasm32"))]
+    signatures::sync(win, session);
     TabSet::changed(win);
+}
+
+/// How many signatures were checked, and how many of them hold or do not hold.
+struct Tally {
+    total: usize,
+    valid: usize,
+    invalid: usize,
+}
+
+/// What the shield says.
+fn show_security(win: &ViewerWindow, session: &Session) {
+    let (alert, label, summary) = session.security_display(win.get_rtl());
+    win.set_security_alert(alert);
+    win.set_security_state(session.security_state());
+    win.set_security_label(label.into());
+    win.set_security_summary(summary.into());
 }
 
 #[cfg(test)]

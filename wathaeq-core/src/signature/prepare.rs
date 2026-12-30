@@ -3,12 +3,12 @@ use super::{
     appearance, budget, history, invalid,
     locks::{self, Forms},
     sha256::{hash_parts, sha256},
-    FieldPlan, HexCapacity,
+    Appearance, FieldPlan, FieldSlot, HexCapacity,
 };
 use crate::{
     security::{inspect_base_xref, BaseXrefInfo},
     writer::{IncrementalWriter, SignatureSlots},
-    Document, Error, Limits, PdfBuilder, PdfVal as V, Result,
+    Document, Error, Limits, PdfBuilder, PdfVal as V, Result, SignatureSlot,
 };
 
 /// Immutable structurally checked input. No CMS or trust validation is performed.
@@ -178,6 +178,14 @@ fn valid_time(s: &str) -> bool {
         && number(12, 14) < 60
 }
 
+/// What the signer states about the signature. An empty part is left out of the file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SignatureStatement<'a> {
+    pub name: &'a str,
+    pub reason: &'a str,
+    pub location: &'a str,
+}
+
 /// Append one uncompressed signature dictionary and freeze the two hashed ranges.
 #[tracing::instrument(name="pdf.prepare",skip_all,fields(xref_stream=base.info.uses_xref_stream,revision=base.info.revisions.len(),reservation=capacity.hex_bytes(),outcome=tracing::field::Empty))]
 pub fn prepare(
@@ -185,14 +193,44 @@ pub fn prepare(
     plan: &FieldPlan,
     capacity: HexCapacity,
 ) -> Result<PreparedRevision> {
-    prepare_metadata(base, plan, capacity, None)
+    prepare_stated(base, plan, capacity, SignatureStatement::default(), false)
 }
 
-pub(super) fn prepare_metadata(
+/// Prepare a signature in a slot that the author of the document placed. The slot has to be
+/// the one that [Document::signature_slots] finds in `base` now, and it keeps its rectangle.
+pub fn prepare_slot(
+    base: &VerifiedBase,
+    slot: &SignatureSlot,
+    signing_time_utc: &str,
+    appearance: Appearance,
+    statement: SignatureStatement<'_>,
+    capacity: HexCapacity,
+) -> Result<PreparedRevision> {
+    if !base.doc.signature_slots().contains(slot) {
+        return Err(invalid("the signature field is no longer there"));
+    }
+    if !slot.is_open() {
+        return Err(invalid("field already signed or locked"));
+    }
+    let mut plan = FieldPlan::new(
+        FieldSlot {
+            name: slot.name.clone(),
+            page: slot.page,
+            rect: slot.rect,
+        },
+        signing_time_utc,
+    );
+    plan.appearance = appearance;
+    prepare_stated(base, &plan, capacity, statement, true)
+}
+
+/// With `exact`, the slot exists and its own rectangle decides, not the one in the plan.
+pub(super) fn prepare_stated(
     base: &VerifiedBase,
     plan: &FieldPlan,
     capacity: HexCapacity,
-    metadata: Option<(&str, &str)>,
+    statement: SignatureStatement<'_>,
+    exact: bool,
 ) -> Result<PreparedRevision> {
     if !valid_time(&plan.signing_time_utc) {
         return Err(invalid("invalid UTC signing time"));
@@ -204,10 +242,10 @@ pub(super) fn prepare_metadata(
     let bytes = base.doc.raw_pdf().data().as_ref();
     let mut builder = PdfBuilder::try_with_start_after(info.max_obj_id)?;
     let sig = builder.try_alloc_id()?;
-    let (widget, place, transforms) = base.forms.apply(base, &mut builder, plan, sig)?;
-    let ap = appearance::form(&mut builder, place, &plan.appearance, base.limits)?;
+    let applied = base.forms.apply(base, &mut builder, plan, sig, exact)?;
+    let ap = appearance::form(&mut builder, applied.place, &plan.appearance, base.limits)?;
     builder
-        .get_object_mut(widget)
+        .get_object_mut(applied.widget)
         .unwrap()
         .dict_set(b"AP", V::Dict(vec![(b"N".to_vec(), V::obj_ref(ap))]));
     builder.set_object(
@@ -220,14 +258,18 @@ pub(super) fn prepare_metadata(
                 b"M".to_vec(),
                 V::text_str(&format!("D:{}", plan.signing_time_utc)),
             ),
-            (b"Reference".to_vec(), transforms),
+            (b"Reference".to_vec(), applied.transforms),
         ]),
     );
-    if let Some((reason, location)) = metadata {
-        let dict = builder.get_object_mut(sig).unwrap();
-        dict.dict_set(b"SubFilter", V::name(b"adbe.pkcs7.detached"));
-        dict.dict_set(b"Reason", V::text_str(reason));
-        dict.dict_set(b"Location", V::text_str(location));
+    let dict = builder.get_object_mut(sig).unwrap();
+    for (key, text) in [
+        (b"Name".as_slice(), statement.name),
+        (b"Reason".as_slice(), statement.reason),
+        (b"Location".as_slice(), statement.location),
+    ] {
+        if !text.trim().is_empty() {
+            dict.dict_set(key, V::text_str(text.trim()));
+        }
     }
     if builder.next_id() as usize + usize::from(info.uses_xref_stream) > base.limits.max_objects {
         return Err(budget("signature exceeds object budget"));
@@ -273,7 +315,12 @@ pub(super) fn prepare_metadata(
     if candidate.truncated() || candidate.security_report().truncated {
         return Err(budget("signed document exceeded inspection budget"));
     }
-    locks::check_serialized_revision(&candidate, info, widget, sig)?;
+    let changed = if applied.field == applied.widget {
+        vec![applied.field]
+    } else {
+        vec![applied.field, applied.widget]
+    };
+    locks::check_serialized_revision(&candidate, info, &changed, sig)?;
     let page = candidate
         .raw_pdf()
         .pages()
