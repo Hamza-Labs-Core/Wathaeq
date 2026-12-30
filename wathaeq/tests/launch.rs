@@ -290,3 +290,112 @@ fn archive_command_never_publishes_without_local_validation() {
     assert!(!archive.exists());
     assert!(String::from_utf8_lossy(&result.stderr).contains("PDF/A-2b"));
 }
+
+#[test]
+fn a_comment_export_says_in_both_languages_what_is_not_in_the_file() {
+    use wathaeq_core::{create, EditSession, Limits, MarkKind, NewMark, PageSize, SaveMode};
+
+    let profile = Profile::new();
+    let path = |name: &str| profile.0.join(name).to_str().unwrap().to_owned();
+    let quad = [60., 700., 160., 700., 60., 680., 160., 680.];
+    let date = "D:20261230101500Z";
+    let make = |name: &str, note: bool, typed: bool| {
+        let blank = create::blank(1, PageSize::Letter, Limits::standalone()).unwrap();
+        let mut edit = EditSession::open(blank.clone(), Limits::standalone()).unwrap();
+        if note {
+            let mark = NewMark {
+                kind: MarkKind::Note,
+                quads: vec![quad],
+                color: [255, 226, 102],
+                text: "Review".into(),
+                author: String::new(),
+                date: date.into(),
+            };
+            edit.add_mark(0, mark).unwrap();
+        }
+        if typed {
+            edit.add_text(0, quad, "Typed", 12., [0; 3], "", date)
+                .unwrap();
+        }
+        let bytes = if note || typed {
+            edit.save_bytes(SaveMode::Incremental).unwrap()
+        } else {
+            blank
+        };
+        let path = path(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let empty = make("empty.pdf", false, false);
+    let unsupported = make("typed.pdf", false, true);
+    let mixed = make("mixed.pdf", true, true);
+    let whole = make("whole.pdf", true, false);
+
+    let export = |input: &str, out: &str, lang: &[&str]| {
+        let mut args = vec!["export-comments", "-o", out];
+        args.extend(lang);
+        args.push(input);
+        let result = run_in(&profile, args);
+        let said = String::from_utf8(result.stdout.clone()).unwrap();
+        (result.status.code(), said, stderr(&result))
+    };
+    let languages: [&[&str]; 4] = [&[], &["--lang=en"], &["--lang=ar"], &["--lang", "ar"]];
+    for (i, lang) in languages.into_iter().enumerate() {
+        let arabic = i > 1;
+        let say = |en: &'static str, ar: &'static str| if arabic { ar } else { en };
+        for (input, reason) in [
+            (
+                &empty,
+                say("No comments to export.", "لا توجد تعليقات للتصدير."),
+            ),
+            (
+                &unsupported,
+                say(
+                    "No comments were saved. Comments that this export does not support: 1.",
+                    "لم يُحفظ أي تعليق. عدد التعليقات التي لا يدعمها هذا التصدير: 1.",
+                ),
+            ),
+        ] {
+            for ending in ["xfdf", "fdf", "annot.json"] {
+                let out = path(&format!("none-{i}.{ending}"));
+                let (code, _, errors) = export(input, &out, lang);
+                assert_eq!(code, Some(1), "{errors}");
+                assert!(errors.contains(reason), "{errors}");
+                assert!(!std::path::Path::new(&out).exists());
+            }
+        }
+
+        let out = path(&format!("mixed-{i}.fdf"));
+        let (code, said, errors) = export(&mixed, &out, lang);
+        assert_eq!(code, Some(0), "{errors}");
+        let status = say(
+            "Comments saved: 1. Left out because this export does not support them: 1.",
+            "عدد التعليقات المحفوظة: 1. عدد التعليقات التي لم تُحفظ لأن هذا التصدير لا يدعمها: 1.",
+        );
+        assert!(said.contains(status), "{said}");
+        let warning = say(
+            "Warning: 1 comments were left out of the export",
+            "تحذير: لم يُحفظ 1 تعليقًا في التصدير",
+        );
+        assert!(errors.contains(warning), "{errors}");
+        assert!(std::path::Path::new(&out).exists());
+
+        let out = path(&format!("whole-{i}.xfdf"));
+        let (code, said, errors) = export(&whole, &out, lang);
+        assert_eq!(code, Some(0), "{errors}");
+        assert!(
+            said.contains(say("Comments saved", "حُفظت التعليقات")),
+            "{said}"
+        );
+        assert!(!errors.contains(say("Warning", "تحذير")), "{errors}");
+    }
+
+    let (code, ..) = export(&whole, &path("other.xfdf"), &["--lang=fr"]);
+    assert_eq!(code, Some(1));
+    // The other commands have no words in Arabic yet, and do not act as if they had.
+    let result = run_in(
+        &profile,
+        ["export-pdf", "--lang=ar", "-o", &path("a.pdf"), &whole],
+    );
+    assert_eq!(result.status.code(), Some(1));
+}

@@ -5,10 +5,12 @@
 
 use std::collections::BTreeSet;
 use wathaeq_core::marks::{
-    exchange::{export, export_web, import, Export},
+    exchange::{export, export_session, export_web, export_web_session, import, Export},
     Drawing, Mark, MarkId, Measurement, Unit,
 };
-use wathaeq_core::{EditSession, Limits, MarkKind, NewMark, Quad, ReviewState, SaveMode};
+use wathaeq_core::{
+    untypable_letters, EditSession, Limits, MarkKind, NewMark, Quad, ReviewState, SaveMode,
+};
 
 const DATE: &str = "D:20261230101500Z";
 
@@ -90,9 +92,9 @@ fn open(bytes: &[u8]) -> EditSession {
 fn share(edit: &EditSession, format: Format) -> Export {
     let rows = edit.marks().0;
     match format {
-        Format::Xfdf => export(edit, &rows, false),
-        Format::Fdf => export(edit, &rows, true),
-        Format::Web => export_web(edit, &rows),
+        Format::Xfdf => export_session(edit, &rows, false),
+        Format::Fdf => export_session(edit, &rows, true),
+        Format::Web => export_web_session(edit, &rows),
     }
     .unwrap()
 }
@@ -227,6 +229,13 @@ fn what_comes_back_is_what_was_drawn() {
     import(&mut target, &first.bytes).unwrap();
     let rows = target.marks().0;
     let find = |kind: MarkKind| rows.iter().find(|m| m.kind == kind).unwrap();
+    let movable = |edit: &EditSession| -> Vec<(MarkKind, bool, bool)> {
+        let rows = edit.marks().0;
+        let own = rows.iter().filter(|m| m.kind != MarkKind::Note);
+        own.map(|m| (m.kind, m.can_move, m.can_recolor)).collect()
+    };
+    let saved = open(&target.save_bytes(SaveMode::Incremental).unwrap());
+    assert_eq!(movable(&target), movable(&saved));
 
     let note = rows.iter().position(|m| m.kind == MarkKind::Note).unwrap();
     assert_eq!(rows[note].text, "Check <this> & that");
@@ -265,34 +274,41 @@ fn new(kind: MarkKind, text: &str) -> NewMark {
     }
 }
 
-fn path(points: &[[f64; 2]], starts: &[usize]) -> Drawing {
+fn path(points: &[[f64; 2]]) -> Drawing {
     Drawing {
         points: points.to_vec(),
         width: 3.,
         opacity: 0.75,
         fill: Some([240, 240, 90]),
-        starts: starts.to_vec(),
-        closed: false,
     }
 }
 
 #[test]
 fn drawings_of_this_app_go_out_as_they_were_moved_last() {
     let mut edit = open(&blank());
-    let strokes = [[20., 20.], [40., 60.3], [55., 21.], [60., 30.], [70., 35.]];
+    let strokes = vec![
+        vec![[20., 20.], [40., 60.3], [55., 21.]],
+        vec![[60., 30.], [70., 35.]],
+    ];
     let mark = new(MarkKind::Ink, "خط");
-    let pen = edit
-        .add_drawing(0, mark, path(&strokes, &[3]))
-        .expect("two strokes");
+    let pen = edit.add_ink(0, mark, strokes, 3., 0.75).unwrap();
     for (kind, ends) in [
         (MarkKind::Line, [[100., 20.], [150., 20.]]),
         (MarkKind::Arrow, [[150., 40.], [100., 60.]]),
         (MarkKind::Rectangle, [[250., 90.], [200., 20.]]),
         (MarkKind::Oval, [[260., 20.], [330., 90.]]),
     ] {
-        edit.add_drawing(0, new(kind, ""), path(&ends, &[]))
-            .unwrap();
+        edit.add_drawing(0, new(kind, ""), path(&ends)).unwrap();
     }
+    // The tools have no such path, and a pen mark is not made of anything else.
+    let triangle = path(&[[1., 1.], [9., 1.], [5., 9.]]);
+    assert!(edit
+        .add_drawing(0, new(MarkKind::Other, ""), triangle)
+        .is_err());
+    let line = vec![vec![[1., 1.], [9., 1.]]];
+    assert!(edit
+        .add_ink(0, new(MarkKind::Line, ""), line, 1., 1.)
+        .is_err());
     for text in ["معتمد", "نسخة 42"] {
         // The page was turned when these were added.
         let mut mark = new(MarkKind::Stamp, text);
@@ -370,26 +386,26 @@ fn marks_that_are_not_transferred_are_counted_with_their_replies() {
     assert_eq!(all.len(), 5);
     let (kept, rest): (Vec<Mark>, Vec<Mark>) = all.iter().cloned().partition(|m| m.text == "kept");
     for fdf in [false, true] {
-        let some = export(&edit, &all, fdf).unwrap();
+        let some = export_session(&edit, &all, fdf).unwrap();
         assert_eq!((some.exported, some.skipped), (1, 4));
-        let whole = export(&edit, &kept, fdf).unwrap();
+        let whole = export_session(&edit, &kept, fdf).unwrap();
         assert_eq!((whole.exported, whole.skipped), (1, 0));
-        let none = export(&edit, &rest, fdf).unwrap();
+        let none = export_session(&edit, &rest, fdf).unwrap();
         assert_eq!((none.exported, none.skipped), (0, 4));
-        assert!(export(&edit, &[], fdf).is_err());
+        assert!(export_session(&edit, &[], fdf).is_err());
     }
-    let some = export_web(&edit, &all).unwrap();
+    let some = export_web_session(&edit, &all).unwrap();
     assert_eq!((some.exported, some.skipped), (1, 4));
-    let none = export_web(&edit, &rest).unwrap();
+    let none = export_web_session(&edit, &rest).unwrap();
     assert_eq!((none.exported, none.skipped), (0, 4));
-    assert!(export_web(&edit, &[]).is_err());
+    assert!(export_web_session(&edit, &[]).is_err());
 
     // A list that was filtered has replies without their comments.
     let note = kept[0].id;
     edit.add_reply(note, "alone", "Omar", DATE).unwrap();
     let alone: Vec<Mark> = edit.marks().0;
     let alone: Vec<Mark> = alone.into_iter().filter(|m| m.text == "alone").collect();
-    let none = export(&edit, &alone, false).unwrap();
+    let none = export_session(&edit, &alone, false).unwrap();
     assert_eq!((none.exported, none.skipped), (0, 1));
 }
 
@@ -474,6 +490,9 @@ fn two_people_may_have_used_the_same_name() {
     let two = rows.iter().find(|m| m.text == "Two").unwrap();
     let answer = rows.iter().find(|m| m.text == "to it").unwrap();
     assert_eq!(answer.answers, Some(two.id));
+    // One of them got a number after its name, and is still known.
+    assert_eq!(import(&mut edit, other.as_bytes()).unwrap(), 0);
+    assert_eq!(import(&mut edit, file("").as_bytes()).unwrap(), 0);
     for format in FORMATS {
         let first = share(&edit, format);
         assert_eq!(names(&first.bytes, format).len(), 3, "{format:?}");
@@ -551,4 +570,415 @@ fn a_reply_in_the_web_format_targets_its_annotation() {
         "https://example.org/2".into(),
         "https://example.org/1".into()
     )));
+}
+
+/// Hosts that only have the list of comments call these, and nothing about them may change.
+#[test]
+fn a_list_alone_is_exported_as_it_always_was() {
+    let edit = open(&reviewed());
+    let rows = edit.marks().0;
+    let doc = edit.live_document().unwrap();
+    let drawings: Vec<Mark> = rows
+        .iter()
+        .filter(|m| m.kind == MarkKind::Other)
+        .cloned()
+        .collect();
+    assert_eq!(drawings.len(), 6);
+    let files: [Vec<u8>; 3] = [
+        export(&rows, false).unwrap(),
+        export(&rows, true).unwrap(),
+        export_web(&doc, &rows).unwrap(),
+    ];
+    for bytes in files {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains(" name=") && !text.contains("/NM") && !text.contains("replying"));
+        let mut target = open(&blank());
+        assert_eq!(import(&mut target, &bytes).unwrap(), 4);
+        assert_eq!(import(&mut target, &bytes).unwrap(), 0);
+        // Without names, what looks the same is the same.
+        let mut same = open(&reviewed());
+        assert_eq!(import(&mut same, &bytes).unwrap(), 0, "{text}");
+    }
+    assert!(export(&drawings, false).is_err() && export(&drawings, true).is_err());
+    assert!(export(&[], false).is_err() && export_web(&doc, &[]).is_err());
+}
+
+/// The names of what is in a session, with those of what it answers.
+fn named(edit: &EditSession) -> BTreeSet<(String, String)> {
+    names(&share(edit, Format::Xfdf).bytes, Format::Xfdf)
+}
+
+#[test]
+fn comments_with_names_of_their_own_stay_apart_although_they_look_the_same() {
+    let mark = |name: &str, color: &str| {
+        format!(
+            r##"<highlight page="0" rect="50,200,150,220" coords="50,220,150,220,50,200,150,200" color="{color}" name="{name}" title="Sara"/><text page="0" name="to-{name}" inreplyto="{name}" title="Omar" date="{DATE}"><contents>Why?</contents></text>"##
+        )
+    };
+    let list = [
+        mark("h1", "#FFFF00"),
+        mark("h2", "#00FF00"),
+        mark("h3", "#0000FF"),
+        mark("h4", "#0000FF"),
+    ];
+    let bytes = format!("<xfdf><annots>{}</annots></xfdf>", list.concat());
+    let mut edit = open(&blank());
+    assert_eq!(import(&mut edit, bytes.as_bytes()).unwrap(), 8);
+    let all: BTreeSet<(String, String)> = ["h1", "h2", "h3", "h4"]
+        .iter()
+        .flat_map(|h| {
+            [
+                (h.to_string(), String::new()),
+                (format!("to-{h}"), h.to_string()),
+            ]
+        })
+        .collect();
+    assert_eq!(named(&edit), all);
+    assert_eq!(import(&mut edit, bytes.as_bytes()).unwrap(), 0);
+
+    let mut saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    for format in FORMATS {
+        let first = share(&edit, format);
+        assert_eq!((first.exported, first.skipped), (8, 0), "{format:?}");
+        assert_eq!(import(&mut saved, &first.bytes).unwrap(), 0, "{format:?}");
+        let mut target = open(&blank());
+        assert_eq!(import(&mut target, &first.bytes).unwrap(), 8, "{format:?}");
+        assert_eq!(import(&mut target, &first.bytes).unwrap(), 0, "{format:?}");
+        assert_eq!(named(&target), all, "{format:?}");
+    }
+    // A mark without a name can turn out to be one with a name.
+    let plain = bytes.replace(" name=\"h1\"", "");
+    let mut target = open(&blank());
+    assert_eq!(import(&mut target, plain.as_bytes()).unwrap(), 7);
+    assert_eq!(import(&mut target, plain.as_bytes()).unwrap(), 0);
+    assert_eq!(import(&mut target, bytes.as_bytes()).unwrap(), 1);
+    assert_eq!(import(&mut target, bytes.as_bytes()).unwrap(), 0);
+}
+
+#[test]
+fn replies_with_names_of_their_own_stay_apart_although_they_say_the_same() {
+    let reply = |name: &str| {
+        format!(
+            r#"<text name="{name}" inreplyto="a" title="Omar" date="{DATE}"><contents>+1</contents></text>"#
+        )
+    };
+    let bytes = file(&[reply("r1"), reply("r2")].concat());
+    let mut edit = open(&blank());
+    assert_eq!(import(&mut edit, bytes.as_bytes()).unwrap(), 3);
+    assert_eq!(import(&mut edit, bytes.as_bytes()).unwrap(), 0);
+    for format in FORMATS {
+        let first = share(&edit, format);
+        let mut target = open(&blank());
+        assert_eq!(import(&mut target, &first.bytes).unwrap(), 3, "{format:?}");
+        let mut target = open(&target.save_bytes(SaveMode::Compact).unwrap());
+        assert_eq!(import(&mut target, &first.bytes).unwrap(), 0, "{format:?}");
+        assert_eq!(import(&mut target, bytes.as_bytes()).unwrap(), 0);
+        assert_eq!(named(&target), named(&edit));
+    }
+}
+
+#[test]
+fn an_answer_that_comes_alone_in_the_web_format_finds_its_comment() {
+    let whole = share(&open(&reviewed()), Format::Web);
+    let page: serde_json::Value = serde_json::from_slice(&whole.bytes).unwrap();
+    let items = page["items"].as_array().unwrap();
+    let note = items
+        .iter()
+        .find(|i| i["body"]["value"] == "Check <this> & that")
+        .unwrap();
+    let iri = note["id"].as_str().unwrap();
+    assert!(iri.starts_with("urn:wathaeq:annotation:"), "{iri}");
+    let about = |motivation: &str| {
+        let mut all = items.iter();
+        all.find(|i| i["motivation"] == motivation && i["target"] == iri)
+            .unwrap()
+    };
+    let (reply, decision) = (about("replying"), about("assessing"));
+
+    // Another copy of the document, with the note alone.
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Text /NM (note-1) /Rect [20 250 40 270] /T (Sara) \
+         /Contents (Check <this> & that) >>",
+    ]);
+    let list = serde_json::json!({"type": "AnnotationPage", "items": [reply, decision]});
+    let files = [
+        vec![reply.to_string(), decision.to_string()],
+        vec![list.to_string()],
+    ];
+    for files in files {
+        let mut edit = open(&base);
+        let mut count = 0;
+        for file in &files {
+            count += import(&mut edit, file.as_bytes()).unwrap();
+        }
+        assert_eq!(count, 2);
+        let mut saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+        for edit in [&mut edit, &mut saved] {
+            for file in &files {
+                assert_eq!(import(edit, file.as_bytes()).unwrap(), 0);
+            }
+            let rows = edit.marks().0;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].answers, Some(rows[0].id));
+            assert_eq!(rows[0].state, ReviewState::Accepted);
+            assert_eq!(rows[0].state_by, "Omar");
+        }
+    }
+}
+
+/// A note named `a`, and what people decided about it one after the other. What is said about it
+/// names no page.
+fn decided(format: Format, list: &[(&str, &str)]) -> Vec<u8> {
+    let each = |write: &dyn Fn(usize, &str, &str) -> String| -> String {
+        let list = list.iter().enumerate();
+        list.map(|(i, (author, state))| write(i, author, state))
+            .collect()
+    };
+    match format {
+        Format::Xfdf => file(&each(&|i, author, state| {
+            format!(
+                r#"<text name="s{i}" inreplyto="a" title="{author}" statemodel="Review" state="{state}"/>"#
+            )
+        }))
+        .into_bytes(),
+        Format::Fdf => {
+            let list = each(&|i, author, state| {
+                format!(
+                    "<< /Subtype /Text /NM (s{i}) /IRT (a) /T ({author}) /StateModel (Review) \
+                     /State ({state}) >>\n"
+                )
+            });
+            format!(
+                "%FDF-1.2\n1 0 obj\n<< /FDF << /Annots [\n<< /Subtype /Text /Page 0 \
+                 /Rect [20 20 40 40] /NM (a) /T (Sara) /Contents (One) >>\n{list}] >> >>\nendobj\n\
+                 trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+            )
+            .into_bytes()
+        }
+        Format::Web => {
+            let mut items = vec![serde_json::json!({
+                "id": "urn:x:a", "type": "Annotation", "motivation": "commenting",
+                "body": {"type": "TextualBody", "value": "One"},
+                "target": "urn:x#page=1&xywh=20,260,20,20"
+            })];
+            for (i, (author, state)) in list.iter().enumerate() {
+                items.push(serde_json::json!({
+                    "id": format!("urn:x:s{i}"), "type": "Annotation", "motivation": "assessing",
+                    "body": {"type": "TextualBody", "value": state},
+                    "creator": {"type": "Person", "name": author},
+                    "target": "urn:x:a",
+                    "urn:wathaeq:pdfMarkup": {"state": state}
+                }));
+            }
+            serde_json::to_vec(&serde_json::json!({"type": "AnnotationPage", "items": items}))
+                .unwrap()
+        }
+    }
+}
+
+#[test]
+fn the_last_decision_counts_and_what_was_decided_here_stands() {
+    let cases: [(&[(&str, &str)], ReviewState, &str); 6] = [
+        (
+            &[("Sara", "Accepted"), ("Omar", "Rejected")],
+            ReviewState::Rejected,
+            "Omar",
+        ),
+        (
+            &[("Sara", "Accepted"), ("Sara", "None")],
+            ReviewState::None,
+            "",
+        ),
+        (
+            &[("Sara", "Accepted"), ("Omar", "Rejected"), ("Omar", "None")],
+            ReviewState::Accepted,
+            "Sara",
+        ),
+        // Sara spoke last, although she spoke before Omar as well.
+        (
+            &[
+                ("Sara", "Accepted"),
+                ("Omar", "Rejected"),
+                (" Sara ", "Completed"),
+            ],
+            ReviewState::Completed,
+            "Sara",
+        ),
+        // Nobody knows what that says, so it takes nothing back.
+        (
+            &[("Sara", "Accepted"), ("Sara", "InvalidState")],
+            ReviewState::Accepted,
+            "Sara",
+        ),
+        (&[("Sara", "InvalidState")], ReviewState::None, ""),
+    ];
+    for format in FORMATS {
+        for (list, state, by) in cases {
+            let mut edit = open(&blank());
+            let bytes = decided(format, list);
+            assert_eq!(import(&mut edit, &bytes).unwrap(), 1, "{format:?} {list:?}");
+            assert_eq!(import(&mut edit, &bytes).unwrap(), 0, "{format:?} {list:?}");
+            let saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+            for edit in [&edit, &saved] {
+                let rows = edit.marks().0;
+                assert_eq!(rows.len(), 1, "{format:?} {list:?}");
+                assert_eq!(rows[0].state, state, "{format:?} {list:?}");
+                assert_eq!(rows[0].state_by, by, "{format:?} {list:?}");
+            }
+        }
+        let mut edit = open(&blank());
+        import(&mut edit, &decided(format, &[])).unwrap();
+        let id = edit.marks().0[0].id;
+        edit.set_review_state(id, ReviewState::Cancelled, "Huda", DATE)
+            .unwrap();
+        let later = decided(format, &[("Omar", "Rejected"), ("Huda", "None")]);
+        assert_eq!(import(&mut edit, &later).unwrap(), 0, "{format:?}");
+        assert_eq!(edit.marks().0[0].state, ReviewState::Cancelled);
+    }
+}
+
+#[test]
+fn long_comments_are_whole_in_fdf_or_refused() {
+    for text in [
+        "ع".repeat(5_000),
+        "a".repeat(32_000),
+        "😀".repeat(4_000),
+        "😀".repeat(32_000),
+    ] {
+        let mut edit = open(&blank());
+        edit.add_mark(0, new(MarkKind::Note, &text)).unwrap();
+        let bytes = share(&edit, Format::Fdf).bytes;
+        let mut target = open(&blank());
+        assert_eq!(import(&mut target, &bytes).unwrap(), 1);
+        assert!(target.marks().0[0].text == text, "{}", text.len());
+        assert_eq!(import(&mut target, &bytes).unwrap(), 0);
+    }
+
+    let fdf = |note: &str, more: &str| {
+        format!(
+            "%FDF-1.2\n1 0 obj\n<< /FDF << /Annots [ << /Subtype /Text {note} \
+             /Rect [20 20 40 40] /NM (a) >> {more} ] >> >>\nendobj\ntrailer\n<< >>\n%%EOF\n"
+        )
+    };
+    let count = |bytes: String| import(&mut open(&blank()), bytes.as_bytes());
+    let long = "a".repeat(32_001);
+    assert!(count(fdf(&format!("/Page 0 /Contents ({long})"), "")).is_err());
+    let long = "D83DDE00".repeat(32_002);
+    assert!(count(fdf(&format!("/Page 0 /Contents <FEFF{long}>"), "")).is_err());
+    let long = "a".repeat(16 * 1024 + 1);
+    assert!(count(fdf(&format!("/Page 0 /T ({long})"), "")).is_err());
+
+    // An answer is where its comment is. A page that is there has to be one.
+    let reply = "<< /Subtype /Text /IRT (a) /Contents (Yes) >>";
+    assert_eq!(count(fdf("/Page 0", reply)).unwrap(), 2);
+    assert!(count(fdf("", reply)).is_err());
+    let reply = "<< /Subtype /Text /IRT (a) /Page (x) /Contents (Yes) >>";
+    assert!(count(fdf("/Page 0", reply)).is_err());
+    let reply = r#"<text inreplyto="a"><contents>Yes</contents></text>"#;
+    assert_eq!(count(file(reply)).unwrap(), 2);
+    assert!(count(file(&reply.replace("inreplyto", "page=\"x\" inreplyto"))).is_err());
+    assert!(count(file(r#"<text rect="1,1,9,9"/>"#)).is_err());
+}
+
+#[test]
+fn many_strokes_and_deep_elements_are_bounded() {
+    let count = |bytes: String| import(&mut open(&blank()), bytes.as_bytes());
+    let ink = |gestures: String| {
+        file(&format!(
+            r#"<ink page="0" rect="0,0,90,90" name="i"><inklist>{gestures}</inklist></ink>"#
+        ))
+    };
+    // Few points each, and more than a mark may have together. The note is still of use.
+    let gestures = "<gesture>1,1;2,2;3,3</gesture>".repeat(11_000);
+    assert_eq!(count(ink(gestures)).unwrap(), 1);
+    // A dot is a line between two points.
+    let gestures = "<gesture>5,5</gesture>".repeat(16_385);
+    assert_eq!(count(ink(gestures)).unwrap(), 1);
+    let gestures = "<gesture>5,5</gesture>".repeat(16_384);
+    assert_eq!(count(ink(gestures)).unwrap(), 2);
+
+    let deep = |n: usize| file(&format!("{}{}", "<x>".repeat(n), "</x>".repeat(n)));
+    assert_eq!(count(deep(200)).unwrap(), 1);
+    assert!(count(deep(300)).is_err());
+    // Only what is inside something counts.
+    assert_eq!(
+        count(file(&"<x/><x a='1'/><x></x>".repeat(300))).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn an_xfdf_file_is_never_larger_than_what_is_read_again() {
+    let strokes = |shift: f64| -> Vec<Vec<[f64; 2]>> {
+        (0..16_384)
+            .map(|i| {
+                let x = shift + f64::from(i % 128);
+                let y = 10. + f64::from(i / 128);
+                vec![[x, y], [x + 0.5, y + 0.5]]
+            })
+            .collect()
+    };
+    let mut edit = open(&blank());
+    for shift in [10., 20., 30.] {
+        edit.add_ink(0, new(MarkKind::Ink, ""), strokes(shift), 1., 1.)
+            .unwrap();
+    }
+    let file = share(&edit, Format::Xfdf);
+    assert_eq!((file.exported, file.skipped), (3, 0));
+    assert_eq!(import(&mut open(&blank()), &file.bytes).unwrap(), 3);
+
+    edit.add_ink(0, new(MarkKind::Ink, ""), strokes(40.), 1., 1.)
+        .unwrap();
+    let rows = edit.marks().0;
+    assert!(export_session(&edit, &rows, false).is_err());
+    // FDF has no such limit.
+    assert_eq!(export_session(&edit, &rows, true).unwrap().exported, 4);
+}
+
+/// The limit is met exactly, with the document itself among the nodes.
+#[test]
+fn an_xfdf_file_with_as_many_nodes_as_can_be_is_read_again() {
+    let strokes = |n: usize| vec![vec![[10., 10.], [20., 20.]]; n];
+    let build = |last: usize| {
+        let mut edit = open(&blank());
+        for n in [16_384, 16_384, 16_384, last] {
+            edit.add_ink(0, new(MarkKind::Ink, ""), strokes(n), 1., 1.)
+                .unwrap();
+        }
+        edit.add_mark(0, new(MarkKind::Note, "a")).unwrap();
+        edit
+    };
+    // Three for the file, three for the note, and three with two for each stroke for a pen mark.
+    let last = (100_000 - 3 - 3 - 4 * 3) / 2 - 3 * 16_384;
+    let edit = build(last);
+    let file = share(&edit, Format::Xfdf);
+    assert_eq!(file.exported, 5);
+    assert_eq!(import(&mut open(&blank()), &file.bytes).unwrap(), 5);
+    let edit = build(last + 1);
+    assert!(export_session(&edit, &edit.marks().0, false).is_err());
+}
+
+#[test]
+fn a_stamp_with_letters_that_the_font_lacks_does_not_cost_the_others() {
+    let words = "承認";
+    assert!(!untypable_letters(words).unwrap().is_empty());
+    let stamp = format!(
+        r##"<stamp page="0" rect="100,100,220,140" icon="Custom" color="#008000" name="s"><contents>{words}</contents></stamp><text inreplyto="s" name="r"><contents>Yes</contents></text>"##
+    );
+    let mut edit = open(&blank());
+    let bytes = file(&stamp);
+    assert_eq!(import(&mut edit, bytes.as_bytes()).unwrap(), 3);
+    let mut saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    for edit in [&mut edit, &mut saved] {
+        assert_eq!(import(edit, bytes.as_bytes()).unwrap(), 0);
+        let rows = edit.marks().0;
+        let mark = rows.iter().find(|m| m.kind == MarkKind::Stamp).unwrap();
+        assert_eq!((mark.text.as_str(), mark.size), (words, None));
+        assert!(!mark.can_edit_text && !mark.can_move && !mark.can_recolor);
+        let file = share(edit, Format::Fdf);
+        assert_eq!((file.exported, file.skipped), (3, 0));
+    }
 }

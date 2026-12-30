@@ -201,3 +201,79 @@ fn dimensions_and_proofreading_keep_their_contents_without_a_font() {
         assert_eq!(marks[1].text, "بديل");
     }
 }
+
+/// Whatever comes with it, a stamp in a comment file must not keep the others out.
+#[test]
+fn comments_are_exchanged_with_their_stamps_without_a_font() {
+    use hayro_syntax::object::{Array, Dict, Name};
+    use wathaeq_core::{
+        create,
+        marks::exchange::{export_session, export_web_session, import},
+        MarkKind, PageSize, ReviewState,
+    };
+
+    let xfdf = r##"<xfdf><annots>
+        <text page="0" rect="20,20,40,40" name="note"><contents>One</contents></text>
+        <ink page="0" rect="0,0,90,90" name="ink"><inklist><gesture>10,10;50,60</gesture><gesture>60,60;80,20</gesture></inklist></ink>
+        <stamp page="0" rect="100,100,220,140" name="known" icon="Approved" color="#008000" title="Sara"/>
+        <stamp page="0" rect="300,100,340,220" name="own" icon="Custom" rotation="90"><contents>معتمد 42</contents></stamp>
+        <text name="reply" inreplyto="known"><contents>Yes</contents></text>
+        <text name="state" inreplyto="own" title="Omar" statemodel="Review" state="Accepted"/>
+        </annots></xfdf>"##;
+    let blank = create::blank(1, PageSize::Letter, Limits::standalone()).unwrap();
+    let mut source = open(&blank);
+    assert_eq!(import(&mut source, xfdf.as_bytes()).unwrap(), 5);
+    let rows = source.marks().0;
+    let files = [
+        export_session(&source, &rows, false).unwrap(),
+        export_session(&source, &rows, true).unwrap(),
+        export_web_session(&source, &rows).unwrap(),
+    ];
+    for file in files {
+        assert_eq!((file.exported, file.skipped), (5, 0));
+        let mut edit = open(&blank);
+        assert_eq!(import(&mut edit, &file.bytes).unwrap(), 5);
+        assert_eq!(import(&mut edit, xfdf.as_bytes()).unwrap(), 0);
+        for mode in MODES {
+            let mut saved = open(&edit.save_bytes(mode).unwrap());
+            let (old, new) = (edit.marks().0, saved.marks().0);
+            assert_eq!(new.len(), 5);
+            for (a, b) in old.iter().zip(&new) {
+                assert_eq!((a.kind, &a.text, a.state), (b.kind, &b.text, b.state));
+                assert_eq!((a.can_edit_text, a.can_move), (b.can_edit_text, b.can_move));
+                let mut near = a.quads.as_flattened().iter().zip(b.quads.as_flattened());
+                assert!(near.all(|(a, b)| (a - b).abs() < 0.01));
+            }
+            let stamps: Vec<_> = new.iter().filter(|m| m.kind == MarkKind::Stamp).collect();
+            assert_eq!(stamps.len(), 2);
+            assert_eq!(stamps[0].text, "Approved");
+            assert_eq!(stamps[0].color, Some([0, 128, 0]));
+            assert_eq!(stamps[1].text, "معتمد 42");
+            assert_eq!(stamps[1].state, ReviewState::Accepted);
+            assert!(stamps.iter().all(|m| !m.can_edit_text));
+            let reply = new.iter().find(|m| m.text == "Yes").unwrap();
+            assert_eq!(reply.answers, Some(stamps[0].id));
+
+            let doc = saved.live_document().unwrap();
+            let annots = doc.raw_pdf().pages()[0]
+                .raw()
+                .get::<Array<'_>>(b"Annots")
+                .unwrap();
+            let found: Vec<Dict<'_>> = annots
+                .iter::<Dict<'_>>()
+                .filter(|d| {
+                    let subtype = d.get::<Name<'_>>(b"Subtype");
+                    subtype.is_some_and(|name| name.as_ref() == b"Stamp")
+                })
+                .collect();
+            assert_eq!(found.len(), 2);
+            for (stamp, (name, turn)) in found.iter().zip([("Approved", 0), ("Custom", 90)]) {
+                assert!(!stamp.contains_key(b"QuadPoints"));
+                assert!(stamp.contains_key(b"Rect") && stamp.contains_key(b"AP"));
+                assert_eq!(stamp.get::<Name<'_>>(b"Name").unwrap().as_str(), name);
+                assert_eq!(stamp.get::<i32>(b"Rotate"), Some(turn));
+            }
+            assert_eq!(import(&mut saved, &file.bytes).unwrap(), 0);
+        }
+    }
+}
