@@ -833,3 +833,146 @@ fn classic_trailer_info_shared_with_dss_cannot_be_mutated() {
     );
     assert_shadow(&pdf);
 }
+
+#[test]
+fn a_backend_sees_all_signatures_together_oldest_first() {
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct Together(RefCell<Vec<(usize, String)>>);
+    impl EvidenceVerifier for Together {
+        fn verify(&self, _: SignedSlices<'_>) -> CryptoCheckOutcome {
+            panic!("the whole document was asked for")
+        }
+        fn verify_document(&self, slices: &[SignedSlices<'_>]) -> Vec<CryptoCheckOutcome> {
+            let mut seen = self.0.borrow_mut();
+            seen.extend(
+                slices
+                    .iter()
+                    .map(|s| (s.revision_index, s.sub_filter.to_owned())),
+            );
+            slices.iter().map(|s| Passing.verify(*s)).collect()
+        }
+    }
+    let mut pdf = Pdf::certified("");
+    pdf.extend_evidence(false);
+    let backend = Together::default();
+    let together = verify_signatures(&pdf.bytes, LIMITS, &backend).unwrap();
+    assert_eq!(
+        backend.0.into_inner(),
+        [
+            (0, "ETSI.CAdES.detached".to_owned()),
+            (1, "ETSI.RFC3161".to_owned())
+        ]
+    );
+    // A backend that knows only single signatures says the same.
+    let single = verify_signatures(&pdf.bytes, LIMITS, &Passing).unwrap();
+    assert_eq!(together, single);
+
+    struct Forgetful;
+    impl EvidenceVerifier for Forgetful {
+        fn verify(&self, s: SignedSlices<'_>) -> CryptoCheckOutcome {
+            Passing.verify(s)
+        }
+        fn verify_document(&self, slices: &[SignedSlices<'_>]) -> Vec<CryptoCheckOutcome> {
+            slices[1..].iter().map(|s| self.verify(*s)).collect()
+        }
+    }
+    assert!(verify_signatures(&pdf.bytes, LIMITS, &Forgetful).is_err());
+}
+
+#[test]
+fn what_a_signature_says_about_itself_is_read_and_proves_nothing() {
+    let sig = format!(
+        "<< /Type /Sig /SubFilter /ETSI.CAdES.detached /Contents {GAP} /ByteRange {RANGE} \
+         /Name (Sara) /Reason <FEFF0645064806270641064206290020> /Location ( ) \
+         /M (D:20261217100000Z) /Reference [<< /TransformMethod /DocMDP \
+         /TransformParams << /P 2 /V /1.2 >> >>] >>"
+    );
+    let pdf = Pdf::certified_with("", 2, &[(7, &sig)]);
+    let report = inspect_signatures(&pdf.bytes, LIMITS).unwrap();
+    let claims = &report.signatures[0].claims;
+    assert_eq!(claims.sub_filter.as_deref(), Some("ETSI.CAdES.detached"));
+    assert_eq!(claims.name.as_deref(), Some("Sara"));
+    assert_eq!(claims.reason.as_deref().map(str::trim), Some("موافقة"));
+    assert_eq!(claims.location, None);
+    assert_eq!(claims.time.as_deref(), Some("D:20261217100000Z"));
+    assert_eq!(report.signatures[0].trusted_time, NotChecked);
+    assert_eq!(report.overall, NotChecked);
+}
+
+#[test]
+fn one_open_question_is_enough_to_keep_the_verdict_from_being_valid() {
+    let pdf = Pdf::certified("");
+    let report = verify_signatures(&pdf.bytes, LIMITS, &Passing).unwrap();
+    let good = report.signatures[0].clone();
+    assert_eq!(good.status(), Valid);
+    type Part = fn(&mut RevisionSignatureReport) -> &mut VerificationStatus;
+    let parts: [Part; 6] = [
+        |s| &mut s.structural_integrity,
+        |s| &mut s.crypto_integrity,
+        |s| &mut s.current_trust,
+        |s| &mut s.historical_trust,
+        |s| &mut s.trusted_time,
+        |s| &mut s.revocation,
+    ];
+    for part in parts {
+        for status in [
+            NotChecked,
+            VerificationStatus::Unsupported("x".into()),
+            VerificationStatus::Indeterminate("x".into()),
+            Invalid("x".into()),
+        ] {
+            let mut s = good.clone();
+            *part(&mut s) = status.clone();
+            assert_eq!(s.status(), status);
+            assert!(!s.is_fully_verified());
+        }
+    }
+}
+
+#[test]
+fn a_box_apart_from_its_field_takes_a_signature_and_nothing_else() {
+    let objects = |field: &'static str| {
+        [
+            (8, field),
+            (
+                12,
+                "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /AP << /N 13 0 R >> >>",
+            ),
+            (13, "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Length 3 >>\nstream\nq Q\nendstream"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots [6 0 R 12 0 R] >>"),
+        ]
+    };
+    let blank = "<< /FT /Sig /T (second) /Kids [12 0 R] >>";
+    let look =
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Length 1 >>\nstream\nQ\nendstream";
+    let sig = format!(
+        "<< /Type /Sig /SubFilter /ETSI.CAdES.detached /Contents {GAP} /ByteRange {RANGE} >>"
+    );
+    let signed = "<< /FT /Sig /T (second) /Kids [12 0 R] /V 14 0 R >>";
+    for (widget, allowed) in [
+        (
+            "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /AP << /N 15 0 R >> >>",
+            true,
+        ),
+        // It moved, and it took over the picture of another object.
+        (
+            "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /Rect [0 0 9 9] /AP << /N 15 0 R >> >>",
+            false,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /AP << /N 11 0 R >> >>",
+            false,
+        ),
+    ] {
+        let mut pdf = Pdf::certified_with("", 2, &objects(blank));
+        pdf.append(&[(8, signed), (12, widget), (14, sig.as_str()), (15, look)]);
+        if allowed {
+            let report = verify_signatures(&pdf.bytes, LIMITS, &Passing).unwrap();
+            assert_eq!(report.overall, Valid);
+            assert_eq!(report.signatures[1].field_name.as_deref(), Some("second"));
+        } else {
+            assert_shadow(&pdf);
+        }
+    }
+}
