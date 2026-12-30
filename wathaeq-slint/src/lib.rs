@@ -7,8 +7,8 @@
 //! `maktab-kit` library; the standalone `ViewerWindow` (`ui/app.slint`, compiled by `build.rs`)
 //! adds the kit's title bar.
 //!
-//! `#![deny(unsafe_code)]` is used instead of `forbid` solely because the generated
-//! `slint::slint!` macro emits `#[allow(unsafe_code)]` inside its internal VTable glue.
+//! Unsafe code is confined to Slint's generated VTable glue and the native
+//! parent-process checks in hub_parent.
 
 #![deny(unsafe_code)]
 
@@ -24,6 +24,9 @@ mod data;
 mod exports;
 mod files;
 mod forms;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+pub mod hub_parent;
 mod layout;
 #[cfg(feature = "winit")]
 pub mod leaving;

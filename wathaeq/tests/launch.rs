@@ -91,6 +91,18 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn hub_flags_with_extra_arguments_follow_the_normal_cli() {
+    for flag in ["--hub-select", "--hub-request", "--hub-recent"] {
+        let extra = run([flag, "input.pdf"]);
+        assert_eq!(extra.status.code(), Some(2));
+        assert!(stderr(&extra).contains("unknown option"));
+        let help = run(["--help", flag]);
+        assert_eq!(help.status.code(), Some(2));
+        assert!(stderr(&help).contains("Usage:"));
+    }
+}
+
+#[test]
 fn an_error_reaches_standard_error_and_ends_the_app() {
     // A command of the terminal.
     let command = run(["rotate"]);
