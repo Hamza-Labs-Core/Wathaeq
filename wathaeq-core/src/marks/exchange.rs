@@ -132,6 +132,11 @@ impl Item {
         }
     }
 
+    /// It says no more than an import takes.
+    fn short(&self) -> bool {
+        self.mark.text.chars().count() <= MAX_MARK_TEXT
+    }
+
     /// It can be drawn, so a file with it can be read again.
     fn sound(&self) -> bool {
         let shaped = match &self.drawing {
@@ -144,6 +149,7 @@ impl Item {
         let quads = self.mark.quads.iter().flatten();
         shaped
             && stamp
+            && self.short()
             && a < c
             && b < d
             && quads
@@ -446,7 +452,8 @@ fn collect(
     rows: &[Mark],
     fits: impl Fn(&Item) -> bool,
 ) -> Result<(Vec<Item>, usize)> {
-    if rows.is_empty() {
+    // What was cut or left empty for want of room must not pass for all of it.
+    if rows.is_empty() || edit.contents_capped() {
         return Err(bad());
     }
     let mut items = describe(edit, rows)?;
@@ -467,9 +474,8 @@ fn collect(
         let Some(mut item) = item else { continue };
         if let Some(to) = m.answers {
             // Without its comment, a reply would say something about nothing.
-            let Some(head) = heads.get(&(m.page, to)) else {
-                continue;
-            };
+            let head = heads.get(&(m.page, to)).filter(|_| item.short());
+            let Some(head) = head else { continue };
             item.answers = Some(head.clone());
             item.name = names.take(&item.name);
         }
@@ -508,8 +514,8 @@ fn counted(format: &'static str, run: impl FnOnce() -> Result<Export>) -> Result
     })
 }
 
-/// The listed notes and text markup without their names, as a list alone tells them. Fails when
-/// there are none.
+/// The listed notes and text markup without their names, as a list alone tells them, except for
+/// those that say more than an import takes. Fails when there are none.
 fn basics(rows: &[Mark]) -> Result<Vec<Item>> {
     let listed = |m: &&Mark| {
         let markup = m.kind == MarkKind::Note || marks_text(m.kind);
@@ -524,7 +530,12 @@ fn basics(rows: &[Mark]) -> Result<Vec<Item>> {
             (1..=4096).contains(&item.mark.quads.len()).then_some(item)
         })
         .collect();
-    items.filter(|items| !items.is_empty()).ok_or_else(bad)
+    let mut items = items.ok_or_else(bad)?;
+    items.retain(Item::short);
+    if items.is_empty() {
+        return Err(bad());
+    }
+    Ok(items)
 }
 
 /// Export the listed notes and text markup in display order, as FDF or as XFDF. Fails when there

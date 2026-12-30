@@ -123,7 +123,7 @@ Open **Comments** and use <kbd>Tab</kbd> to reach **Find text or author**. Use @
 - **Export comments** saves the visible notes with their replies and the latest review decision, highlights, straight and wavy underlines, strikethroughs, insertion marks, pen drawings, lines, arrows, rectangles, ovals, polygons and stamps with words. Keep .xfdf for Acrobat or change the ending to .fdf for basic FDF files. Text boxes, callouts, signatures, measurements, replacements, attached files and stamps that are only a picture are not transferred, nor are replies to them. The status bar says how many comments were left out. Use the summary to read those.
 - Open another copy with the same page order and choose **Import comments**. Clear filters to review the result. Matching comments are skipped, and a reply joins the comment it answers. A review decision arrives only where a comment has none yet. Undo reverses the batch. Save the PDF to keep the changes.
 
-The list shows up to 5,000 comments. Import accepts files up to 16 MiB.
+The list shows up to 5,000 comments. If they are too many or too long to show in full, the list says so and they cannot be exported or imported. Import accepts files up to 16 MiB.
 
 ## Share W3C Web Annotations
 

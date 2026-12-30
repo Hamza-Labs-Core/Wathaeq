@@ -3,8 +3,8 @@
 //! notes of their own that name the comment they answer (`/IRT`).
 
 use super::{
-    clean_text, contents_room, quads_bounds, read_links, read_page, Added, EditSession, Existing,
-    Mark, MarkId, MarkKind, MarkRef, Marks, NewMark,
+    clean_text, quads_bounds, read_links, read_page, Added, EditSession, Existing, Mark, MarkId,
+    MarkKind, MarkRef, Marks, NewMark, Room,
 };
 use crate::error::{Error, Result};
 use crate::writer::{PdfBuilder, PdfVal};
@@ -498,7 +498,7 @@ impl EditSession {
 
     /// Whether this is what `author` says about the comment now, and the last word on it.
     fn stands(&self, id: MarkId, state: ReviewState, author: &str) -> bool {
-        let mut room = contents_room(self.limits);
+        let mut room = Room::new(self.limits);
         let (comments, decisions) = read_page(&self.sources[id.source], id.page, &mut room);
         let links = read_links(&self.sources[id.source], id.page);
         let decided = Threads::new(&comments, &decisions, &links).decided();
