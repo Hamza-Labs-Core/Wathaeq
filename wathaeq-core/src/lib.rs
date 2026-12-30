@@ -37,6 +37,8 @@ mod handwriting;
 #[cfg(not(feature = "write-text"))]
 #[path = "handwriting/left_out.rs"]
 mod handwriting;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hub;
 pub mod image_io;
 pub mod limits;
 mod links;

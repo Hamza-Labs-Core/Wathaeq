@@ -35,6 +35,7 @@ mod batch;
 mod comment_files;
 mod edited_copy;
 mod handoff;
+mod hub;
 mod open_files;
 mod parts;
 mod signing;
@@ -2737,6 +2738,11 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>, owner: Option<File>) -> ExitCode 
 }
 
 fn main() -> ExitCode {
+    // Attaching the Windows console can replace the inherited Hub pipes.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(mode) = wathaeq_core::hub::Mode::from_args(&args) {
+        return hub::run(mode);
+    }
     maktab_kit::console::attach();
     let _log_guard = init_file_logging(default_log_dir("Wathaeq"), "wathaeq.log")
         .ok()

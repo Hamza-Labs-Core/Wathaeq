@@ -58,8 +58,15 @@ fn frame(body: &[u8]) -> Vec<u8> {
 }
 
 fn exchange(exe: &Path, state: &State, mode: &str, bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut child = Command::new(exe)
-        .arg(mode)
+    let mut cmd = Command::new(exe);
+    let fixture = exe != Path::new(EXE);
+    if fixture {
+        cmd.args(["--exact", "authenticated_child", "--ignored"])
+            .env("WATHAEQ_TEST_CHILD_MODE", mode);
+    } else {
+        cmd.arg(mode);
+    }
+    let mut child = cmd
         .current_dir(&state.0)
         .env("HOME", &state.0)
         .env("LOCALAPPDATA", &state.0)
@@ -88,12 +95,39 @@ fn exchange(exe: &Path, state: &State, mode: &str, bytes: &[u8]) -> Option<Vec<u
     writer.join().unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.stderr.is_empty());
+    // libtest owns the helper's stdout. Keep the exact bytes written by
+    // the handler separate from its progress messages.
+    let reply = if fixture {
+        let path = state.0.join("reply.bin");
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        bytes
+    } else {
+        output.stdout
+    };
     if !output.status.success() {
         assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
+        assert!(reply.is_empty());
         return None;
     }
-    Some(output.stdout)
+    Some(reply)
+}
+
+// This adapter is compiled only in the integration test. There is no
+// environment or command-line override for the shipping parent check.
+#[test]
+#[ignore = "invoked in a dedicated subprocess by the pipe tests"]
+fn authenticated_child() {
+    let Some(flag) = std::env::var_os("WATHAEQ_TEST_CHILD_MODE") else {
+        return;
+    };
+    let mode = wathaeq_core::hub::Mode::from_args(&[flag]).unwrap();
+    let out = fs::File::create_new("reply.bin").unwrap();
+    let folder = wathaeq_slint::data_folder().unwrap();
+    let code = wathaeq_core::hub::run(mode, &folder, std::io::stdin().lock(), out);
+    if code != std::process::ExitCode::SUCCESS {
+        std::process::exit(1)
+    }
 }
 
 fn now() -> u64 {
@@ -131,7 +165,8 @@ fn untrusted_parent_gets_no_metadata_or_disk_activity() {
 #[test]
 fn signed_out_protocol_rejects_bad_frames_and_replays_across_processes() {
     let state = State::new();
-    let receiver = Path::new(EXE);
+    let helper = std::env::current_exe().unwrap();
+    let receiver = helper.as_path();
     let send = |mode, input: &[u8]| exchange(receiver, &state, mode, input);
     assert!(send(SELECT, &[]).is_none());
     assert!(!state.app().join("hub").exists());
