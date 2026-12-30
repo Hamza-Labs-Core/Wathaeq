@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Web Annotation fragments use one-based page numbers and display points
-//! from the top left. Keep the precise PDF quads for multi-line markup.
+//! from the top left. Keep the precise PDF quads for multi-line markup, and the points of
+//! drawings. A reply has the annotation it answers as its target.
 use super::{
-    bad, traced, Batch, Document, Mark, MarkKind, NewMark, Quad, Rect, Result, MAX_BYTES,
-    MAX_LISTED_MARKS, TYPES,
+    bad, collect, counted, join, marks_text, Document, Drawing, EditSession, Export, Item, Mark,
+    MarkKind, NewMark, Quad, Rect, Result, ReviewState, MAX_BYTES, MAX_ITEMS, MAX_POINTS, TYPES,
+    YELLOW,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fmt::Write;
 
 const CONTEXT: &str = "http://www.w3.org/ns/anno.jsonld";
 const PDF: &str = "urn:wathaeq:pdfMarkup";
@@ -28,65 +32,177 @@ fn displayed(doc: &Document, page: usize, quads: &[Quad]) -> Result<Rect> {
     Ok(r)
 }
 
-/// Serialize the visible, supported top-level comments. Do not put the
-/// source filename or a local URI in the interchange file.
-pub fn export_web(doc: &Document, rows: &[Mark]) -> Result<Vec<u8>> {
-    traced("annot.json", "export", || {
+/// Kinds that are drawn along a path. Polygons and polylines are told apart by the path.
+const PATHS: [(&str, MarkKind); 7] = [
+    ("ink", MarkKind::Ink),
+    ("line", MarkKind::Line),
+    ("arrow", MarkKind::Arrow),
+    ("square", MarkKind::Rectangle),
+    ("circle", MarkKind::Oval),
+    ("polyline", MarkKind::Other),
+    ("polygon", MarkKind::Other),
+];
+
+fn word(item: &Item) -> &'static str {
+    if item.drawing.as_ref().is_some_and(|d| d.closed) {
+        return "polygon";
+    }
+    TYPES
+        .iter()
+        .chain(&PATHS)
+        .find(|(_, kind)| *kind == item.mark.kind)
+        .map_or("stamp", |(word, _)| *word)
+}
+
+/// The box of a comment as the page is shown.
+fn place(doc: &Document, item: &Item) -> Result<Rect> {
+    if item.drawing.is_none() {
+        return displayed(doc, item.page, &item.mark.quads);
+    }
+    let [x, y, r, t] = item.frame();
+    displayed(doc, item.page, &[[x, t, r, t, x, y, r, y]])
+}
+
+/// The path for readers that draw more than a box.
+fn svg(doc: &Document, item: &Item, drawing: &Drawing) -> Result<String> {
+    let at = |[x, y]: [f64; 2]| doc.quad_display(item.page, &[x, y, x, y, x, y, x, y]);
+    let shape = match item.mark.kind {
+        MarkKind::Rectangle | MarkKind::Oval => {
+            let (a, b) = (at(drawing.points[0])?, at(drawing.points[1])?);
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (w, h) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+            if item.mark.kind == MarkKind::Rectangle {
+                format!(r#"<rect x="{x:.2}" y="{y:.2}" width="{w:.2}" height="{h:.2}"/>"#)
+            } else {
+                let (rx, ry) = (w / 2., h / 2.);
+                let (cx, cy) = (x + rx, y + ry);
+                format!(r#"<ellipse cx="{cx:.2}" cy="{cy:.2}" rx="{rx:.2}" ry="{ry:.2}"/>"#)
+            }
+        }
+        _ => {
+            let mut path = String::new();
+            for stroke in drawing.strokes() {
+                for (i, point) in stroke.iter().enumerate() {
+                    let p = at(*point)?;
+                    let step = if i == 0 { 'M' } else { 'L' };
+                    write!(path, "{step}{:.2} {:.2}", p.x, p.y).map_err(|_| bad())?;
+                }
+            }
+            if drawing.closed {
+                path.push('Z');
+            }
+            format!(r#"<path d="{path}"/>"#)
+        }
+    };
+    Ok(format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg">{shape}</svg>"#
+    ))
+}
+
+/// The identifier of an annotation, from the name it keeps in every file.
+fn iri(name: &str) -> String {
+    if ["urn:", "http://", "https://"]
+        .iter()
+        .any(|scheme| name.starts_with(scheme))
+    {
+        return name.to_owned();
+    }
+    format!("urn:wathaeq:annotation:{:x}", Sha256::digest(name))
+}
+
+fn written(doc: &Document, source: &str, item: &Item) -> Result<Value> {
+    let mark = &item.mark;
+    let mut own = json!({"name": item.name, "date": mark.date});
+    let (motivation, target) = if let Some(to) = &item.answers {
+        let motivation = match item.state {
+            Some(state) => {
+                own["state"] = json!(state.word());
+                "assessing"
+            }
+            None => "replying",
+        };
+        (motivation, json!(iri(to)))
+    } else {
+        own["kind"] = json!(word(item));
+        own["color"] = json!(mark.color);
+        let r = place(doc, item)?;
+        let fragment = format!(
+            "#page={}&xywh={},{},{},{}",
+            item.page + 1,
+            r.x,
+            r.y,
+            r.w,
+            r.h
+        );
+        let mut selector = json!({"type": "FragmentSelector", "value": fragment});
+        if let Some(drawing) = &item.drawing {
+            own["strokes"] = json!(drawing.strokes());
+            own["width"] = json!(drawing.width);
+            own["opacity"] = json!(drawing.opacity);
+            own["fill"] = json!(drawing.fill);
+            let path = svg(doc, item, drawing)?;
+            selector = json!([selector, {"type": "SvgSelector", "value": path}]);
+        } else {
+            own["quads"] = json!(mark.quads);
+        }
+        let motivation = if marks_text(mark.kind) {
+            "highlighting"
+        } else {
+            "commenting"
+        };
+        let target = json!({"type": "SpecificResource", "source": source, "selector": selector});
+        (motivation, target)
+    };
+    let mut out = json!({
+        "id": iri(&item.name),
+        "type": "Annotation",
+        "motivation": motivation,
+        "body": {"type": "TextualBody", "format": "text/plain", "value": mark.text},
+        "target": target,
+        (PDF): own
+    });
+    if !mark.author.is_empty() {
+        out["creator"] = json!({"type": "Person", "name": mark.author});
+    }
+    Ok(out)
+}
+
+/// Serialize the listed comments of `edit`. Fails for an empty list. What cannot be transferred
+/// is counted in [`Export::skipped`]. Do not put the source filename or a local URI in the
+/// interchange file.
+pub fn export_web(edit: &EditSession, rows: &[Mark]) -> Result<Export> {
+    counted("annot.json", || {
+        let doc = edit.live_document()?;
+        // A place outside its page cannot be read back.
+        let fits = |item: &Item| {
+            let info = doc.page_info(item.page);
+            let (Ok(r), Ok(info)) = (place(&doc, item), info) else {
+                return false;
+            };
+            r.w > 0. && r.h > 0. && !r.off_page(info)
+        };
+        let (items, exported) = collect(edit, rows, fits)?;
         let mut out =
             format!(r#"{{"@context":"{CONTEXT}","type":"AnnotationPage","items":["#).into_bytes();
         let bytes: &[u8] = doc.raw_pdf().data().as_ref();
         let source = format!("urn:wathaeq:document:{:x}", Sha256::digest(bytes));
-        let mut count = 0;
-        for m in rows.iter().filter(|m| m.answers.is_none()) {
-            let Some((kind, _)) = TYPES.iter().find(|(_, k)| *k == m.kind) else {
-                continue;
-            };
-            if count >= MAX_LISTED_MARKS || m.quads.len() > 4096 {
-                return Err(bad());
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
             }
-            let r = displayed(doc, m.page, &m.quads)?;
-            let fragment = format!("#page={}&xywh={},{},{},{}", m.page + 1, r.x, r.y, r.w, r.h);
-            let motivation = if m.kind == MarkKind::Note {
-                "commenting"
-            } else {
-                "highlighting"
-            };
-            let mut item = json!({
-                "type": "Annotation",
-                "motivation": motivation,
-                "body": {"type": "TextualBody", "format": "text/plain", "value": m.text},
-                "target": {
-                    "type": "SpecificResource",
-                    "source": source,
-                    "selector": {"type": "FragmentSelector", "value": fragment}
-                },
-                (PDF): {
-                    "kind": kind,
-                    "color": m.color.unwrap_or([255,226,102]),
-                    "date": m.date,
-                    "quads": m.quads
-                }
-            });
-            if !m.author.is_empty() {
-                item["creator"] = json!({"type":"Person","name":m.author});
-            }
-            let id = Sha256::digest(serde_json::to_vec(&item).map_err(|_| bad())?);
-            item["id"] = Value::String(format!("urn:wathaeq:annotation:{id:x}"));
-            if count > 0 {
-                out.push(b',')
-            }
+            let item = written(&doc, &source, item)?;
             serde_json::to_writer(&mut out, &item).map_err(|_| bad())?;
             if out.len() > MAX_BYTES - 128 {
                 return Err(bad());
             }
-            count += 1;
-        }
-        if count == 0 {
-            return Err(bad());
         }
         let id = Sha256::digest(&out);
         out.extend_from_slice(format!(r#"],"id":"urn:wathaeq:annotations:{id:x}"}}"#).as_bytes());
-        Ok(out)
+        Ok(Export {
+            bytes: out,
+            exported,
+            skipped: rows.len() - exported,
+        })
     })
 }
 fn selector(target: &Value) -> Option<(usize, Rect)> {
@@ -94,9 +210,11 @@ fn selector(target: &Value) -> Option<(usize, Rect)> {
         iri.split_once('#')?.1
     } else {
         let selector = &target["selector"];
-        if selector["type"] != "FragmentSelector" {
-            return None;
-        }
+        let is_fragment = |s: &&Value| s["type"] == "FragmentSelector";
+        let selector = match selector.as_array() {
+            Some(several) => several.iter().find(is_fragment)?,
+            None => Some(selector).filter(is_fragment)?,
+        };
         selector["value"].as_str()?.trim_start_matches('#')
     };
     let (page, xywh) = fragment.strip_prefix("page=")?.split_once("&xywh=")?;
@@ -115,69 +233,130 @@ fn selector(target: &Value) -> Option<(usize, Rect)> {
     }
     Some((page, Rect { x, y, w, h }))
 }
-fn row(doc: &Document, item: &Value) -> Option<(usize, NewMark)> {
-    if item["type"] != "Annotation" {
+/// The path of a drawing. The number of points is known before they are read.
+fn path(pdf: &Value, kind: MarkKind, closed: bool) -> Option<Drawing> {
+    let strokes = pdf["strokes"].as_array()?;
+    let count = |stroke: &Value| stroke.as_array().map_or(0, Vec::len);
+    if strokes.iter().map(count).sum::<usize>() > MAX_POINTS {
         return None;
     }
-    let (page, r) = selector(&item["target"])?;
-    if r.off_page(doc.page_info(page).ok()?) {
+    let strokes: Vec<Vec<[f64; 2]>> = serde_json::from_value(pdf["strokes"].clone()).ok()?;
+    let (points, starts) = join(strokes);
+    let drawing = Drawing {
+        points,
+        width: pdf["width"].as_f64()?,
+        opacity: pdf["opacity"].as_f64()?,
+        fill: serde_json::from_value(pdf["fill"].clone()).ok()?,
+        starts,
+        closed,
+    };
+    drawing.usable(kind)
+}
+
+/// The name that an annotation has in a PDF: its own, or else its identifier.
+fn name(item: &Value) -> &str {
+    item[PDF]["name"]
+        .as_str()
+        .or_else(|| item["id"].as_str())
+        .unwrap_or_default()
+}
+
+fn row(doc: &Document, item: &Value, names: &HashMap<&str, &str>) -> Option<Item> {
+    if item["type"] != "Annotation" {
         return None;
     }
     let body = &item["body"];
     let body = body.as_array().map_or(Some(body), |v| {
         v.iter().find(|b| b["type"] == "TextualBody")
     })?;
-    let mut kind = match item["motivation"].as_str()? {
-        "commenting" => MarkKind::Note,
-        "highlighting" => MarkKind::Highlight,
-        _ => return None,
-    };
-    let text = if body.is_null() && kind == MarkKind::Highlight {
+    let motivation = item["motivation"].as_str()?;
+    let text = if body.is_null() && motivation == "highlighting" {
         String::new()
     } else if body["type"] == "TextualBody" {
         body["value"].as_str()?.to_owned()
     } else {
         return None;
     };
-    let mut color = [255, 226, 102];
-    let mut date = String::new();
-    let mut quads = vec![doc.display_quad(page, r).ok()?];
+    let mut mark = NewMark {
+        kind: MarkKind::Note,
+        quads: Vec::new(),
+        color: YELLOW,
+        text,
+        author: item["creator"]["name"].as_str().unwrap_or_default().into(),
+        date: item[PDF]["date"].as_str().unwrap_or_default().into(),
+    };
+    let named = name(item).to_owned();
+    if matches!(motivation, "replying" | "assessing") {
+        let target = &item["target"];
+        let to = target
+            .as_str()
+            .or_else(|| target["id"].as_str())
+            .or_else(|| target["source"].as_str())?;
+        let state = match motivation {
+            "assessing" => Some(ReviewState::from_word(item[PDF]["state"].as_str()?)),
+            _ => None,
+        };
+        return Some(Item {
+            name: named,
+            page: 0,
+            answers: Some(names.get(to).copied().unwrap_or(to).to_owned()),
+            state,
+            mark,
+            drawing: None,
+        });
+    }
+    let (page, r) = selector(&item["target"])?;
+    if r.off_page(doc.page_info(page).ok()?) {
+        return None;
+    }
+    mark.kind = match motivation {
+        "commenting" => MarkKind::Note,
+        "highlighting" => MarkKind::Highlight,
+        _ => return None,
+    };
+    let mut drawing = None;
+    mark.quads = vec![doc.display_quad(page, r).ok()?];
     if let Some(pdf) = item.get(PDF) {
         let tag = pdf["kind"].as_str()?;
-        let &(_, original) = TYPES.iter().find(|(name, _)| *name == tag)?;
-        if (original == MarkKind::Note) != (kind == MarkKind::Note) {
+        let known = TYPES.iter().chain(&PATHS).find(|(name, _)| *name == tag);
+        let original = match known {
+            Some((_, kind)) => *kind,
+            None if tag == "stamp" => MarkKind::Stamp,
+            None => return None,
+        };
+        if marks_text(original) != marks_text(mark.kind) {
             return None;
         }
-        kind = original;
-        color = serde_json::from_value(pdf["color"].clone()).ok()?;
-        date = pdf["date"].as_str()?.into();
-        if pdf["quads"].as_array()?.len() > 4096 {
-            return None;
-        }
-        let exact: Vec<Quad> = serde_json::from_value(pdf["quads"].clone()).ok()?;
-        let check = displayed(doc, page, &exact).ok()?;
-        if [check.x - r.x, check.y - r.y, check.w - r.w, check.h - r.h]
-            .iter()
-            .all(|n| n.abs() < 0.01)
-        {
-            quads = exact
+        mark.kind = original;
+        mark.color = serde_json::from_value(pdf["color"].clone()).ok()?;
+        if PATHS.iter().any(|(name, _)| *name == tag) {
+            drawing = Some(path(pdf, original, tag == "polygon")?);
+            mark.quads.clear();
+        } else {
+            if pdf["quads"].as_array()?.len() > 4096 {
+                return None;
+            }
+            let exact: Vec<Quad> = serde_json::from_value(pdf["quads"].clone()).ok()?;
+            let check = displayed(doc, page, &exact).ok()?;
+            if [check.x - r.x, check.y - r.y, check.w - r.w, check.h - r.h]
+                .iter()
+                .all(|n| n.abs() < 0.01)
+            {
+                mark.quads = exact;
+            }
         }
     }
-    let author = item["creator"]["name"].as_str().unwrap_or_default().into();
-    Some((
+    Some(Item {
+        name: named,
         page,
-        NewMark {
-            kind,
-            text,
-            author,
-            quads,
-            color,
-            date,
-        },
-    ))
+        answers: None,
+        state: None,
+        mark,
+        drawing,
+    })
 }
 
-pub(super) fn parse(doc: &Document, data: &[u8]) -> Option<Batch> {
+pub(super) fn parse(doc: &Document, data: &[u8]) -> Option<Vec<Item>> {
     // Interpret this small vocabulary directly. No JSON-LD resolver, context
     // download, target dereference or HTML interpretation is needed.
     let value: Value = serde_json::from_slice(data).ok()?;
@@ -186,8 +365,12 @@ pub(super) fn parse(doc: &Document, data: &[u8]) -> Option<Batch> {
         "Annotation" => std::slice::from_ref(&value),
         _ => return None,
     };
-    if items.len() > MAX_LISTED_MARKS {
+    if items.len() > MAX_ITEMS {
         return None;
     }
-    items.iter().map(|item| row(doc, item)).collect()
+    let names: HashMap<&str, &str> = items
+        .iter()
+        .filter_map(|item| Some((item["id"].as_str()?, name(item))))
+        .collect();
+    items.iter().map(|item| row(doc, item, &names)).collect()
 }

@@ -40,16 +40,101 @@ pub(super) fn decoration(d: &PdfVal) -> MarkKind {
     }
 }
 
-fn stamp_name(label: &str) -> &'static [u8] {
-    match label.trim() {
-        "Approved" | "معتمد" => b"Approved",
-        "Draft" | "مسودة" => b"Draft",
-        "Confidential" | "سري" => b"Confidential",
-        "Final" | "نهائي" => b"Final",
-        "Reviewed" | "تمت المراجعة" => b"Reviewed",
-        "Void" | "ملغى" => b"Void",
-        _ => b"Custom",
+/// Stamps that every reader knows by name, with the words on them.
+const STAMPS: [(&str, &str); 22] = [
+    ("Approved", "Approved"),
+    ("Approved", "معتمد"),
+    ("Draft", "Draft"),
+    ("Draft", "مسودة"),
+    ("Confidential", "Confidential"),
+    ("Confidential", "سري"),
+    ("Final", "Final"),
+    ("Final", "نهائي"),
+    ("Reviewed", "Reviewed"),
+    ("Reviewed", "تمت المراجعة"),
+    ("Void", "Void"),
+    ("Void", "ملغى"),
+    ("AsIs", "As Is"),
+    ("Departmental", "Departmental"),
+    ("Experimental", "Experimental"),
+    ("Expired", "Expired"),
+    ("ForComment", "For Comment"),
+    ("ForPublicRelease", "For Public Release"),
+    ("NotApproved", "Not Approved"),
+    ("NotForPublicRelease", "Not For Public Release"),
+    ("Sold", "Sold"),
+    ("TopSecret", "Top Secret"),
+];
+
+pub(super) fn stamp_name(label: &str) -> &'static str {
+    let label = label.trim();
+    let known = STAMPS.iter().find(|(_, words)| *words == label);
+    known.map_or("Custom", |(name, _)| *name)
+}
+
+/// The words on a stamp of another app. `None` when only a picture or its own look says them, or
+/// when they come with a separate comment that a stamp of this app has no place for.
+pub(super) fn stamp_words(name: &str, contents: &str) -> Option<String> {
+    let contents = contents.trim();
+    if contents.is_empty() {
+        let known = STAMPS.iter().find(|(known, _)| *known == name);
+        return known.map(|(_, words)| (*words).into());
     }
+    (matches!(name, "" | "Custom") || stamp_name(contents) == name).then(|| contents.into())
+}
+
+/// The box `r` with its writing turned by so many degrees.
+pub(super) fn turned(r: [f64; 4], degrees: i32) -> Quad {
+    let (cos, sin) = match degrees.rem_euclid(360) {
+        90 => (0.0, 1.0),
+        180 => (-1.0, 0.0),
+        270 => (0.0, -1.0),
+        _ => (1.0, 0.0),
+    };
+    along(&[[0.0, 0.0, cos, sin, 0.0, 0.0, 0.0, 0.0]], r)
+}
+
+/// How far the writing in a box is turned, in degrees.
+pub(super) fn turn(quad: &Quad) -> i32 {
+    match direction(quad) {
+        (c, _) if c < 0.0 => 180,
+        (_, s) if s > 0.0 => 90,
+        (_, s) if s < 0.0 => 270,
+        _ => 0,
+    }
+}
+
+/// The largest letters with which `text` fits into a box. For a box of this app, these are the
+/// letters it was made with.
+pub(super) fn size_in(quad: &Quad, text: &str) -> Result<f32> {
+    let high = (quad[4] - quad[0]).hypot(quad[5] - quad[1]) - 2.0 * PAD;
+    let wide = width_of(quad);
+    with_ruler(|ruler| {
+        for count in 1..=40usize {
+            let size = clean_size((high / (STEP * count as f64)) as f32)?;
+            let size = (size * 100.0).round() / 100.0;
+            let lines = lines(&|piece: &str| ruler.width(piece), text, size, wide)?;
+            if lines.len() <= count || size <= f64::from(TEXT_SIZES.0) {
+                return Ok(size as f32);
+            }
+        }
+        Ok(TEXT_SIZES.0)
+    })
+}
+
+/// Clean the words of a new box and make it as high as they need. Returns the size of its letters.
+pub(super) fn label(mark: &mut NewMark, size: f32) -> Result<f32> {
+    if !matches!(
+        mark.kind,
+        MarkKind::TextBox | MarkKind::Callout | MarkKind::Stamp
+    ) || mark.quads.len() != 1
+    {
+        return Err(Error::InvalidPdf("expected a single text box".into()));
+    }
+    let (text, quad) = checked(&mark.text, mark.quads[0], size, mark.kind)?;
+    mark.text = text;
+    mark.quads = vec![quad];
+    Ok(clean_size(size)? as f32)
 }
 
 /// Measure with the font of typed text. It is read once on each thread, because this is asked
@@ -205,14 +290,8 @@ pub(super) fn read(dict: &HDict<'_>, limits: Limits) -> Option<(f32, [u8; 3], Qu
         r.x0.max(r.x1),
         r.y0.max(r.y1),
     ];
-    let (cos, sin) = match dict.get::<i32>(b"Rotate").unwrap_or(0).rem_euclid(360) {
-        90 => (0.0, 1.0),
-        180 => (-1.0, 0.0),
-        270 => (0.0, -1.0),
-        _ => (1.0, 0.0),
-    };
-    let turned = [0.0, 0.0, cos, sin, 0.0, 0.0, 0.0, 0.0];
-    Some((size, color, along(&[turned], bounds)))
+    let degrees = dict.get::<i32>(b"Rotate").unwrap_or(0);
+    Some((size, color, turned(bounds, degrees)))
 }
 
 /// Writes the boxes of one save, all with the same font.
@@ -262,7 +341,7 @@ impl Writer {
                 high - bottom - 1.4
             ));
             if mark.kind == MarkKind::Stamp {
-                d.dict_set(b"Name", PdfVal::name(stamp_name(&mark.text)));
+                d.dict_set(b"Name", PdfVal::name(stamp_name(&mark.text).as_bytes()));
             } else {
                 let side = |f: f64| if rtl { wide * (1. - f) } else { wide * f };
                 let (tip, knee) = (side(0.05), side(0.36));
@@ -324,14 +403,8 @@ impl Writer {
             data: content.into_bytes(),
         })?;
         let [x0, y0, x1, y1] = quads_bounds(&mark.quads);
-        let turn = match (cos, sin) {
-            (c, _) if c < 0.0 => 180,
-            (_, s) if s > 0.0 => 90,
-            (_, s) if s < 0.0 => 270,
-            _ => 0,
-        };
         d.dict_set(b"Rect", PdfVal::rect(x0, y0, x1, y1));
-        d.dict_set(b"Rotate", PdfVal::Int(turn));
+        d.dict_set(b"Rotate", PdfVal::Int(turn(&quad).into()));
         // For apps that draw the text anew when it is changed there.
         d.dict_set(
             b"DA",
@@ -421,24 +494,8 @@ impl EditSession {
 
     /// Add a typewriter box, callout or rubber stamp with embedded, shaped text.
     pub fn add_label(&mut self, index: usize, mut mark: NewMark, size: f32) -> Result<MarkId> {
-        if !matches!(
-            mark.kind,
-            MarkKind::TextBox | MarkKind::Callout | MarkKind::Stamp
-        ) || mark.quads.len() != 1
-        {
-            return Err(Error::InvalidPdf("expected a single text box".into()));
-        }
-        let (text, quad) = checked(&mark.text, mark.quads[0], size, mark.kind)?;
-        mark.text = text;
-        mark.quads = vec![quad];
-        self.add_any(
-            index,
-            mark,
-            None,
-            Some(clean_size(size)? as f32),
-            None,
-            None,
-        )
+        let size = label(&mut mark, size)?;
+        self.add_any(index, mark, None, Some(size), None, None)
     }
 
     /// Change text that was typed with this app: its words, size, colour and place. Returns

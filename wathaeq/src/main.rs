@@ -2118,6 +2118,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let mut edit = EditSession::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             let stop = AtomicBool::new(false);
+            let mut done = String::from("Saved a new copy");
             check_doc_rewrite_allowed(edit.base_document(), allow_decrypt)?;
             if subcmd != "import-comments" && !edit.may_copy() {
                 return Err("This file restricts copying.".into());
@@ -2138,12 +2139,26 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     if capped {
                         return Err("Too many comments to export.".into());
                     }
-                    match input_extension(&out_path).to_ascii_lowercase().as_str() {
-                        "json" => exchange::export_web(edit.base_document(), &rows),
-                        "xfdf" => exchange::export(&rows, false),
-                        "fdf" => exchange::export(&rows, true),
+                    let export = match input_extension(&out_path).to_ascii_lowercase().as_str() {
+                        "json" => exchange::export_web(&edit, &rows),
+                        "xfdf" => exchange::export(&edit, &rows, false),
+                        "fdf" => exchange::export(&edit, &rows, true),
                         _ => return Err("expected .annot.json, .xfdf or .fdf".into()),
                     }
+                    .map_err(|e| e.to_string())?;
+                    let (exported, skipped) = (export.exported, export.skipped);
+                    if exported == 0 {
+                        return Err(format!(
+                            "No comments were saved. Comments that this export does not support: {skipped}."
+                        ));
+                    }
+                    if skipped > 0 {
+                        done = format!(
+                            "Comments saved: {exported}. Left out because this export does not support them: {skipped}."
+                        );
+                        eprintln!("Warning: {skipped} comments were left out of the export");
+                    }
+                    Ok(export.bytes)
                 }
                 _ => {
                     if edit.comment_notice().is_refusal() {
@@ -2157,7 +2172,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             .map_err(|e| e.to_string())?;
             write_pdf_safely(&inputs, &out_path, &output)?;
-            Ok("Saved a new copy".into())
+            Ok(done)
         }
         "export-office" => {
             use wathaeq_core::export::{export_office, OfficeFormat};

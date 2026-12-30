@@ -29,7 +29,7 @@ pub enum ReviewState {
 }
 
 impl ReviewState {
-    fn word(self) -> &'static str {
+    pub(super) fn word(self) -> &'static str {
         match self {
             Self::None => "None",
             Self::Accepted => "Accepted",
@@ -39,7 +39,15 @@ impl ReviewState {
         }
     }
 
-    fn from_word(word: &str) -> Self {
+    /// What the note of a decision says.
+    pub(super) fn sentence(self, author: &str) -> String {
+        match author {
+            "" => self.word().to_string(),
+            author => format!("{} set by {author}", self.word()),
+        }
+    }
+
+    pub(super) fn from_word(word: &str) -> Self {
         [
             Self::Accepted,
             Self::Rejected,
@@ -363,10 +371,7 @@ pub(super) fn annotation(
         (b"F".to_vec(), PdfVal::Int(flags)),
         (b"P".to_vec(), PdfVal::Ref(page.0, page.1)),
         (b"Name".to_vec(), PdfVal::name(b"Comment")),
-        (
-            b"NM".to_vec(),
-            PdfVal::text_str(&format!("wathaeq-{}-{}", mark.date, added.id)),
-        ),
+        (b"NM".to_vec(), PdfVal::text_str(&added.plain_name())),
         (b"Contents".to_vec(), PdfVal::text_str(&mark.text)),
         (
             b"AP".to_vec(),
@@ -463,11 +468,7 @@ impl EditSession {
         if self.stands(id, state, author) {
             return Ok(false);
         }
-        let text = match author {
-            "" => state.word().to_string(),
-            author => format!("{} set by {author}", state.word()),
-        };
-        self.answer(id, Some(state), text, author, date)?;
+        self.answer(id, Some(state), state.sentence(author), author, date)?;
         // A decision that was never saved is replaced. When that brings the earlier one back,
         // nothing has to be written.
         let new = self.next_mark_id - 1;
@@ -515,24 +516,29 @@ impl EditSession {
         author: &str,
         date: &str,
     ) -> Result<u64> {
-        let [x0, y0, x1, y1] = quads_bounds(&self.discussed(to)?.quads);
+        let rect = quads_bounds(&self.discussed(to)?.quads);
         self.ensure_base_editable("add comments")?;
         self.ensure_markable(to.source)?;
         self.push_undo_checkpoint();
+        let mark = beside(rect, text, author.trim(), date);
+        Ok(self.push_answer(to, state, mark, None))
+    }
+
+    /// Add a reply or a decision without an undo step of its own.
+    pub(super) fn push_answer(
+        &mut self,
+        to: MarkId,
+        state: Option<ReviewState>,
+        mark: NewMark,
+        name: Option<String>,
+    ) -> u64 {
         let id = self.next_mark_id;
         self.next_mark_id += 1;
         Arc::make_mut(&mut self.current.marks).added.push(Added {
             id,
             source: to.source,
             page: to.page,
-            mark: NewMark {
-                kind: MarkKind::Note,
-                quads: vec![[x0, y1, x1, y1, x0, y0, x1, y0]],
-                color: [255, 226, 102],
-                text,
-                author: author.trim().into(),
-                date: date.into(),
-            },
+            mark,
             art: None,
             typed: None,
             drawing: None,
@@ -540,7 +546,25 @@ impl EditSession {
             answers: Some(to.mark),
             file: None,
             state,
+            name,
         });
-        Ok(id)
+        id
+    }
+}
+
+/// The note of a reply or a decision, at the place of the comment it is about.
+pub(super) fn beside(
+    [x0, y0, x1, y1]: [f64; 4],
+    text: String,
+    author: &str,
+    date: &str,
+) -> NewMark {
+    NewMark {
+        kind: MarkKind::Note,
+        quads: vec![[x0, y1, x1, y1, x0, y0, x1, y0]],
+        color: [255, 226, 102],
+        text,
+        author: author.into(),
+        date: date.into(),
     }
 }

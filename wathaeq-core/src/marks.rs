@@ -276,6 +276,19 @@ struct Added {
     answers: Option<MarkRef>,
     state: Option<ReviewState>,
     file: Option<attachments::File>,
+    /// The name it had in the file it was imported from.
+    name: Option<String>,
+}
+
+impl Added {
+    /// Its name without what tells the tools of this app.
+    fn plain_name(&self) -> String {
+        match (&self.name, self.typed) {
+            (Some(name), _) => name.clone(),
+            (None, Some(_)) => format!("{}-{}", self.mark.date, self.id),
+            (None, None) => format!("wathaeq-{}-{}", self.mark.date, self.id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -364,7 +377,8 @@ packed!(enum ReviewState {
     0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
 });
 packed!(struct Added {
-    id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state, file since 7
+    id, source, page, mark, art, typed since 3, drawing since 6, measurement since 7, answers, state, file since 7,
+    name since 9,
 });
 packed!(struct Change { quad, typed since 3, color, text, date, deleted });
 packed!(struct Marks { added, changed, entries, files since 7 });
@@ -533,8 +547,12 @@ fn color_array([r, g, b]: [u8; 3]) -> PdfVal {
 }
 
 fn read_color(dict: &HDict<'_>) -> Option<[u8; 3]> {
+    read_color_at(dict, b"C")
+}
+
+fn read_color_at(dict: &HDict<'_>, key: &[u8]) -> Option<[u8; 3]> {
     let c: Vec<f64> = dict
-        .get::<HArray<'_>>(b"C")?
+        .get::<HArray<'_>>(key)?
         .iter::<f64>()
         .take(5)
         .map(|v| v.clamp(0.0, 1.0))
@@ -1179,7 +1197,10 @@ pub(crate) fn apply_to_source(
                 items.push(Some(PdfVal::obj_ref(id)));
                 continue;
             }
-            let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
+            let name = match &added.name {
+                Some(name) => name.clone(),
+                None => format!("wathaeq-{}-{}", added.mark.date, added.id),
+            };
             let mut dict = if let Some(measurement) = &added.measurement {
                 measurement.annotation(&added.mark, &name, page_ref, &mut builder, &mut writer)?
             } else {
@@ -1189,7 +1210,7 @@ pub(crate) fn apply_to_source(
                         d.dict_set(b"Type", PdfVal::name(b"Annot"));
                         d.dict_set(b"F", PdfVal::Int(4));
                         d.dict_set(b"P", PdfVal::Ref(page_ref.0, page_ref.1));
-                        d.dict_set(b"NM", PdfVal::text_str(&format!("wathaeq-draw-{name}")));
+                        d.dict_set(b"NM", PdfVal::text_str(&format!("{}{name}", drawing::NAME)));
                         d.dict_set(b"T", PdfVal::text_str(&added.mark.author));
                         d.dict_set(b"M", PdfVal::text_str(&added.mark.date));
                         d.dict_set(b"CreationDate", PdfVal::text_str(&added.mark.date));
@@ -1213,6 +1234,10 @@ pub(crate) fn apply_to_source(
                     _ => new_annotation(&added.mark, name.clone(), page_ref, &mut builder)?,
                 }
             };
+            if let (Some(name), Some(_)) = (&added.name, added.typed) {
+                let name = format!("{}{name}", typed::NAME);
+                dict.dict_set(b"NM", PdfVal::text_str(&name));
+            }
             if let Some(file) = &added.file {
                 dict.dict_set(b"FS", file.write(&mut builder)?);
             }
@@ -1537,13 +1562,18 @@ impl EditSession {
             ids.push(staged.add_mark(index, mark)?);
             staged.discard_history();
         }
+        self.adopt(staged);
+        Ok(ids)
+    }
+
+    /// Take over what was staged in a copy of this session, as one undo step.
+    fn adopt(&mut self, staged: EditSession) {
         self.push_undo_checkpoint();
         self.sources = staged.sources;
         self.base_bytes = staged.base_bytes;
         self.current = staged.current;
         self.next_mark_id = staged.next_mark_id;
         self.repaired = staged.repaired;
-        Ok(ids)
     }
 
     /// Put a picture of a signature on the page at `index` as an undoable edit. `quad` is
@@ -1605,12 +1635,33 @@ impl EditSession {
     fn add_any(
         &mut self,
         index: usize,
-        mut mark: NewMark,
+        mark: NewMark,
         art: Option<Arc<SignPicture>>,
         typed: Option<f32>,
         drawing: Option<Drawing>,
         measurement: Option<Measurement>,
     ) -> Result<MarkId> {
+        let added = Added {
+            id: 0,
+            source: 0,
+            page: 0,
+            mark,
+            art,
+            typed,
+            drawing,
+            measurement,
+            answers: None,
+            state: None,
+            file: None,
+            name: None,
+        };
+        self.put(index, added, true)
+    }
+
+    /// Give `added` its number and its place in the page at `index`. Without a step to undo, it
+    /// is for a staged copy of the session.
+    fn put(&mut self, index: usize, mut added: Added, undoable: bool) -> Result<MarkId> {
+        let mark = &mut added.mark;
         if mark.quads.is_empty() || mark.quads.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::InvalidPdf("nothing to mark".into()));
         }
@@ -1622,12 +1673,16 @@ impl EditSession {
         let (source, page) = match self.mark_target(index)? {
             Some(target) => {
                 self.ensure_markable(target.0)?;
-                self.push_undo_checkpoint();
+                if undoable {
+                    self.push_undo_checkpoint();
+                }
                 target
             }
             None => {
                 let doc = self.isolate_page(index)?;
-                self.push_undo_checkpoint();
+                if undoable {
+                    self.push_undo_checkpoint();
+                }
                 self.sources.push(doc);
                 let source = self.sources.len() - 1;
                 let slot = &mut self.current.pages[index];
@@ -1642,19 +1697,8 @@ impl EditSession {
         };
         let id = self.next_mark_id;
         self.next_mark_id += 1;
-        Arc::make_mut(&mut self.current.marks).added.push(Added {
-            id,
-            source,
-            page,
-            mark,
-            art,
-            typed,
-            drawing,
-            measurement,
-            answers: None,
-            state: None,
-            file: None,
-        });
+        (added.id, added.source, added.page) = (id, source, page);
+        Arc::make_mut(&mut self.current.marks).added.push(added);
         Ok(MarkId {
             source,
             page,

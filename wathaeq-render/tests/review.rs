@@ -50,6 +50,8 @@ fn review_paths_survive_recovery_undo_save_and_resize() {
             width: 3.,
             opacity: 0.5,
             fill: Some([30, 200, 255]),
+            starts: Vec::new(),
+            closed: false,
         };
         let id = edit.add_drawing(0, mark, path).unwrap();
         assert!(edit.undo());

@@ -32,7 +32,7 @@ use std::sync::Arc;
 const HEAD: &[u8] = b"wathaeq-unsaved ";
 /// To be raised with every change to what is packed. What is new says since when it is there, in
 /// [`packed!`], and a copy made by the version before is added to `tests/data`.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 /// Since this version the check sum is about the number of the version, too.
 const SUMS_VERSION: u32 = 8;
 

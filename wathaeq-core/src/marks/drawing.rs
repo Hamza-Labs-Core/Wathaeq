@@ -2,26 +2,33 @@
 //! Review strokes. Keep the path relative to its box so a resize changes both
 //! the standard geometry and the normal appearance in exactly the same way.
 use super::{
-    bounds, color_array, quads_bounds, read_text, Change, EditSession, Error, HDict, HName, Limits,
-    MarkId, MarkKind, NewMark, PdfBuilder, PdfVal as V, Result,
+    bounds, color_array, quads_bounds, read_color_at, read_text, Change, EditSession, Error,
+    HArray, HDict, HName, Limits, MarkId, MarkKind, NewMark, PdfBuilder, PdfVal as V, Result,
 };
 use std::fmt::Write;
 
-const MAX_POINTS: usize = 32_768;
+pub(super) const MAX_POINTS: usize = 32_768;
+
+/// How this app names what it draws, to know it again.
+pub(super) const NAME: &str = "wathaeq-draw-";
 
 /// Stroke style and path. Supply PDF user coordinates to [EditSession::add_drawing].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drawing {
-    /// One stroke, or the two opposite corners / directed endpoints.
+    /// Every stroke in turn, or the two opposite corners / directed endpoints.
     pub points: Vec<[f64; 2]>,
     /// Thickness in user units.
     pub width: f64,
     /// Both stroking and nonstroking alpha, from zero to one.
     pub opacity: f64,
-    /// Interior of rectangles and ovals.
+    /// Interior of rectangles, ovals and polygons.
     pub fill: Option<[u8; 3]>,
+    /// Where each further stroke of a pen mark begins in `points`.
+    pub starts: Vec<usize>,
+    /// A path of [`MarkKind::Other`] is a polygon, and not an open polyline.
+    pub closed: bool,
 }
-packed!(struct Drawing { points, width, opacity, fill });
+packed!(struct Drawing { points, width, opacity, fill, starts since 9, closed since 9 });
 
 fn invalid() -> Error {
     Error::InvalidPdf("invalid annotation path or style".into())
@@ -33,15 +40,9 @@ impl EditSession {
         &mut self,
         index: usize,
         mut mark: NewMark,
-        mut drawing: Drawing,
+        drawing: Drawing,
     ) -> Result<MarkId> {
-        drawing.validate(mark.kind)?;
-        let [x, y, r, t] = bounds(drawing.points.iter().map(|p| (p[0], p[1])));
-        let pad = drawing.pad(mark.kind);
-        let rect = [x - pad, y - pad, r + pad, t + pad];
-        drawing.normalize(mark.kind, rect);
-        let [x, y, r, t] = rect;
-        mark.quads = vec![[x, t, r, t, x, y, r, y]];
+        let drawing = drawing.fit(&mut mark)?;
         self.add_any(index, mark, None, None, Some(drawing), None)
     }
 }
@@ -63,7 +64,7 @@ pub(super) fn recognize(d: &HDict<'_>, kind: MarkKind, limits: Limits) -> MarkKi
             return MarkKind::Callout;
         }
     }
-    if !name.starts_with("wathaeq-draw-") {
+    if !name.starts_with(NAME) {
         return kind;
     }
     let Some(subtype) = d.get::<HName<'_>>(b"Subtype") else {
@@ -72,7 +73,7 @@ pub(super) fn recognize(d: &HDict<'_>, kind: MarkKind, limits: Limits) -> MarkKi
     match subtype.as_ref() {
         b"Ink" => MarkKind::Ink,
         b"Line"
-            if d.get::<super::HArray<'_>>(b"LE").is_some_and(|a| {
+            if d.get::<HArray<'_>>(b"LE").is_some_and(|a| {
                 a.iter::<HName<'_>>()
                     .nth(1)
                     .is_some_and(|s| s.as_ref() == b"ClosedArrow")
@@ -94,11 +95,207 @@ fn rgb([r, g, b]: [u8; 3]) -> String {
     let [r, g, b] = [r, g, b].map(|v| f64::from(v) / 255.);
     format!("{r:.5} {g:.5} {b:.5}")
 }
+
+/// The strokes of a path. `starts` was checked by [`Drawing::validate`].
+fn split<'a>(points: &'a [[f64; 2]], starts: &[usize]) -> Vec<&'a [[f64; 2]]> {
+    let mut from = 0;
+    starts
+        .iter()
+        .copied()
+        .chain([points.len()])
+        .map(|next| &points[std::mem::replace(&mut from, next)..next])
+        .collect()
+}
+
+/// One list of points for several strokes, and where the later ones begin. A dot becomes a line
+/// without length. Reading ends once there are more points than a mark may have.
+pub(super) fn join(
+    strokes: impl IntoIterator<Item = Vec<[f64; 2]>>,
+) -> (Vec<[f64; 2]>, Vec<usize>) {
+    let (mut points, mut starts) = (Vec::new(), Vec::new());
+    for mut stroke in strokes {
+        if let [dot] = stroke[..] {
+            stroke.push(dot);
+        }
+        if !points.is_empty() && !stroke.is_empty() {
+            starts.push(points.len());
+        }
+        points.append(&mut stroke);
+        if points.len() > MAX_POINTS {
+            break;
+        }
+    }
+    (points, starts)
+}
+
+pub(super) fn pairs(values: &[f64]) -> Vec<[f64; 2]> {
+    values.as_chunks::<2>().0.to_vec()
+}
+
+/// The corners of a rectangle or an oval inside its box. `inset` lists left, top, right, bottom.
+pub(super) fn corners(rect: [f64; 4], inset: Option<Vec<f64>>, width: f64) -> Vec<[f64; 2]> {
+    let [left, top, right, bottom] = inset
+        .and_then(|v| <[f64; 4]>::try_from(v).ok())
+        .unwrap_or([width * 0.5; 4]);
+    let side = |low: f64, high: f64, a: f64, b: f64| {
+        if low + a < high - b {
+            (low + a, high - b)
+        } else {
+            ((low + high) * 0.5, (low + high) * 0.5)
+        }
+    };
+    let (x, r) = side(rect[0], rect[2], left, right);
+    let (y, t) = side(rect[1], rect[3], bottom, top);
+    vec![[x, y], [r, t]]
+}
+
+/// A line or an arrow, by the names of its ends. An arrowhead at the start turns it around.
+pub(super) fn directed(
+    mut points: Vec<[f64; 2]>,
+    start: &str,
+    end: &str,
+) -> (MarkKind, Vec<[f64; 2]>) {
+    let head = |name: &str| name.ends_with("Arrow");
+    if !head(start) && !head(end) {
+        return (MarkKind::Line, points);
+    }
+    if !head(end) {
+        points.reverse();
+    }
+    (MarkKind::Arrow, points)
+}
+
+/// The path of a comment made by any app, as far as the tools here can draw it.
+pub(super) fn read(d: &HDict<'_>) -> Option<(MarkKind, Drawing)> {
+    if d.contains_key(b"Measure") {
+        return None;
+    }
+    let list = |a: HArray<'_>| -> Vec<f64> { a.iter::<f64>().take(2 * MAX_POINTS + 2).collect() };
+    let values = |key: &[u8]| d.get::<HArray<'_>>(key).map(list);
+    let width = d
+        .get::<HDict<'_>>(b"BS")
+        .and_then(|b| b.get::<f64>(b"W"))
+        .or_else(|| values(b"Border")?.get(2).copied())
+        .unwrap_or(1.);
+    let subtype = d.get::<HName<'_>>(b"Subtype")?;
+    let (mut starts, mut closed) = (Vec::new(), false);
+    let (kind, points) = match subtype.as_ref() {
+        b"Ink" => {
+            let strokes = d.get::<HArray<'_>>(b"InkList")?;
+            let (points, further) = join(strokes.iter::<HArray<'_>>().map(|s| pairs(&list(s))));
+            starts = further;
+            (MarkKind::Ink, points)
+        }
+        b"Line" => {
+            let ends: Vec<HName<'_>> = d
+                .get::<HArray<'_>>(b"LE")
+                .map(|a| a.iter::<HName<'_>>().take(2).collect())
+                .unwrap_or_default();
+            let end = |i: usize| ends.get(i).map_or("", |n| n.as_str());
+            directed(pairs(&values(b"L")?), end(0), end(1))
+        }
+        b"Square" | b"Circle" => {
+            let r = d.get::<hayro_syntax::object::Rect>(b"Rect")?;
+            let rect = [
+                r.x0.min(r.x1),
+                r.y0.min(r.y1),
+                r.x0.max(r.x1),
+                r.y0.max(r.y1),
+            ];
+            let kind = if subtype.as_ref() == b"Square" {
+                MarkKind::Rectangle
+            } else {
+                MarkKind::Oval
+            };
+            (kind, corners(rect, values(b"RD"), width))
+        }
+        b"Polygon" | b"PolyLine" => {
+            closed = subtype.as_ref() == b"Polygon";
+            (MarkKind::Other, pairs(&values(b"Vertices")?))
+        }
+        _ => return None,
+    };
+    let drawing = Drawing {
+        points,
+        width,
+        opacity: d.get::<f64>(b"CA").unwrap_or(1.),
+        fill: read_color_at(d, b"IC"),
+        starts,
+        closed,
+    };
+    drawing.usable(kind).map(|drawing| (kind, drawing))
+}
+
 impl Drawing {
-    fn validate(&self, kind: MarkKind) -> Result<()> {
-        if !kind.drawing()
-            || !(2..=MAX_POINTS).contains(&self.points.len())
-            || (kind != MarkKind::Ink && self.points.len() != 2)
+    /// With a style that can be drawn here, unless the path itself cannot be.
+    pub(super) fn usable(mut self, kind: MarkKind) -> Option<Self> {
+        self.width = self.width.clamp(0.1, 100.);
+        self.opacity = self.opacity.clamp(0., 1.);
+        if !self.fills(kind) {
+            self.fill = None;
+        }
+        self.validate(kind).is_ok().then_some(self)
+    }
+
+    fn fills(&self, kind: MarkKind) -> bool {
+        matches!(kind, MarkKind::Rectangle | MarkKind::Oval)
+            || (kind == MarkKind::Other && self.closed)
+    }
+
+    pub(super) fn strokes(&self) -> Vec<&[[f64; 2]]> {
+        split(&self.points, &self.starts)
+    }
+
+    /// The box around a path in page coordinates, with the width of its line.
+    pub(super) fn frame(&self, kind: MarkKind) -> [f64; 4] {
+        let [x, y, r, t] = bounds(self.points.iter().map(|p| (p[0], p[1])));
+        let pad = self.pad(kind);
+        [x - pad, y - pad, r + pad, t + pad]
+    }
+
+    /// Put the box of `mark` around the path, and make the path relative to it.
+    pub(super) fn fit(mut self, mark: &mut NewMark) -> Result<Self> {
+        self.validate(mark.kind)?;
+        let rect = self.frame(mark.kind);
+        self.normalize(mark.kind, rect);
+        let [x, y, r, t] = rect;
+        mark.quads = vec![[x, t, r, t, x, y, r, y]];
+        Ok(self)
+    }
+
+    /// A path in page coordinates, moved and resized with its box.
+    pub(super) fn moved(mut self, kind: MarkKind, from: [f64; 4], to: [f64; 4]) -> Self {
+        self.normalize(kind, from);
+        self.points = self.placed(kind, to);
+        self
+    }
+
+    /// The page coordinates of a path that is relative to this box.
+    pub(super) fn placed(&self, kind: MarkKind, [x, y, r, t]: [f64; 4]) -> Vec<[f64; 2]> {
+        let pad = self.pad(kind);
+        let coord = |a: f64, b: f64, v: f64| (a + b) * 0.5 + (v - 0.5) * (b - a - 2. * pad).max(0.);
+        self.points
+            .iter()
+            .map(|[u, v]| [coord(x, r, *u), coord(y, t, *v)])
+            .collect()
+    }
+
+    pub(super) fn validate(&self, kind: MarkKind) -> Result<()> {
+        let count = self.points.len();
+        let shaped = match kind {
+            // Every stroke has two points or more.
+            MarkKind::Ink => {
+                let mut from = 0;
+                self.starts
+                    .iter()
+                    .chain([&count])
+                    .all(|&next| next >= std::mem::replace(&mut from, next).saturating_add(2))
+            }
+            MarkKind::Other => self.starts.is_empty() && count >= if self.closed { 3 } else { 2 },
+            _ => kind.drawing() && self.starts.is_empty() && count == 2,
+        };
+        if !shaped
+            || !(2..=MAX_POINTS).contains(&count)
             || self
                 .points
                 .iter()
@@ -111,7 +308,7 @@ impl Drawing {
         }
         Ok(())
     }
-    fn pad(&self, kind: MarkKind) -> f64 {
+    pub(super) fn pad(&self, kind: MarkKind) -> f64 {
         self.width * if kind == MarkKind::Arrow { 3. } else { 0.5 }
     }
     fn normalize(&mut self, kind: MarkKind, [x, y, r, t]: [f64; 4]) {
@@ -142,13 +339,13 @@ impl Drawing {
         let [x, y, r, t] = rect;
         let pad = self.pad(kind);
         let w = self.width;
-        let coord = |a: f64, b: f64, v: f64| (a + b) * 0.5 + (v - 0.5) * (b - a - 2. * pad).max(0.);
-        let points: Vec<_> = self
-            .points
-            .iter()
-            .map(|[u, v]| [coord(x, r, *u), coord(y, t, *v)])
-            .collect();
-        d.dict_set(b"Subtype", V::name(kind.subtype()));
+        let points = self.placed(kind, rect);
+        let subtype: &[u8] = match kind {
+            MarkKind::Other if self.closed => b"Polygon",
+            MarkKind::Other => b"PolyLine",
+            _ => kind.subtype(),
+        };
+        d.dict_set(b"Subtype", V::name(subtype));
         d.dict_set(b"Rect", V::rect(x, y, r, t));
         d.dict_set(b"C", color_array(color));
         d.dict_set(b"CA", V::Real(self.opacity));
@@ -162,11 +359,13 @@ impl Drawing {
         let mut ops = format!("q /G gs {} RG {w:.4} w 1 J 1 j\n", rgb(color));
         let [a, b] = points[0];
         let [c, e] = points[1];
+        let fill = self.fill.filter(|_| self.fills(kind));
+        if let Some(fill) = fill {
+            d.dict_set(b"IC", color_array(fill));
+            writeln!(ops, "{} rg", rgb(fill)).unwrap();
+        }
+        let paint = if fill.is_some() { "B" } else { "S" };
         if matches!(kind, MarkKind::Oval | MarkKind::Rectangle) {
-            if let Some(fill) = self.fill {
-                d.dict_set(b"IC", color_array(fill));
-                writeln!(ops, "{} rg", rgb(fill)).unwrap();
-            }
             d.dict_set(b"RD", numbers([pad; 4]));
             let (l, b, r, t) = (x + pad, y + pad, r - pad, t - pad);
             if kind == MarkKind::Rectangle {
@@ -185,13 +384,17 @@ impl Drawing {
                 }
                 ops.push_str("h ");
             }
-            ops.push_str(if self.fill.is_some() { "B" } else { "S" });
+            ops.push_str(paint);
         } else {
-            let path = numbers(points.iter().flatten().copied());
+            let strokes = split(&points, &self.starts);
+            let flat = |stroke: &[[f64; 2]]| numbers(stroke.iter().flatten().copied());
             if kind == MarkKind::Ink {
-                d.dict_set(b"InkList", V::Array(vec![path]));
+                let list = strokes.iter().map(|stroke| flat(stroke)).collect();
+                d.dict_set(b"InkList", V::Array(list));
+            } else if kind == MarkKind::Other {
+                d.dict_set(b"Vertices", flat(&points));
             } else {
-                d.dict_set(b"L", path);
+                d.dict_set(b"L", flat(&points));
                 let end: &[u8] = if kind == MarkKind::Arrow {
                     b"ClosedArrow"
                 } else {
@@ -199,11 +402,15 @@ impl Drawing {
                 };
                 d.dict_set(b"LE", V::Array(vec![V::name(b"None"), V::name(end)]));
             }
-            writeln!(ops, "{a:.4} {b:.4} m").unwrap();
-            for [u, v] in &points[1..] {
-                writeln!(ops, "{u:.4} {v:.4} l").unwrap();
+            for stroke in strokes {
+                for (i, [u, v]) in stroke.iter().enumerate() {
+                    writeln!(ops, "{u:.4} {v:.4} {}", if i == 0 { "m" } else { "l" }).unwrap();
+                }
             }
-            ops.push('S');
+            if kind == MarkKind::Other && self.closed {
+                ops.push_str("h ");
+            }
+            ops.push_str(paint);
             if kind == MarkKind::Arrow {
                 let length = (c - a).hypot(e - b).max(0.001);
                 let scale = (5. * w).min(length) / length;
@@ -280,14 +487,8 @@ pub(super) fn redraw(d: &mut V, change: &Change, builder: &mut PdfBuilder) -> Re
         .and_then(|a| a.try_into().ok())
         .ok_or_else(invalid)?;
     let rect = [x, y, r, t].map(|v| v.as_f64().unwrap_or_default());
-    let path = match kind {
-        MarkKind::Ink => array(d.dict_get(b"InkList")).and_then(|a| a.first()),
-        _ => d.dict_get(b"L"),
-    };
-    let points = if matches!(kind, MarkKind::Rectangle | MarkKind::Oval) {
-        vec![[0., 0.], [1., 1.]]
-    } else {
-        array(path)
+    let path = |v: Option<&V>| -> Result<Vec<[f64; 2]>> {
+        array(v)
             .ok_or_else(invalid)?
             .as_chunks::<2>()
             .0
@@ -299,7 +500,16 @@ pub(super) fn redraw(d: &mut V, change: &Change, builder: &mut PdfBuilder) -> Re
                     y.as_f64().ok_or_else(invalid)?,
                 ])
             })
-            .collect::<Result<_>>()?
+            .collect()
+    };
+    let (points, starts) = match kind {
+        MarkKind::Rectangle | MarkKind::Oval => (vec![[0., 0.], [1., 1.]], Vec::new()),
+        MarkKind::Ink => {
+            let strokes = array(d.dict_get(b"InkList")).ok_or_else(invalid)?;
+            let strokes = strokes.iter().map(|stroke| path(Some(stroke)));
+            join(strokes.collect::<Result<Vec<_>>>()?)
+        }
+        _ => (path(d.dict_get(b"L"))?, Vec::new()),
     };
     let mut drawing = Drawing {
         points,
@@ -310,6 +520,8 @@ pub(super) fn redraw(d: &mut V, change: &Change, builder: &mut PdfBuilder) -> Re
             .unwrap_or(1.),
         opacity: d.dict_get(b"CA").and_then(V::as_f64).unwrap_or(1.),
         fill: color(d.dict_get(b"IC")),
+        starts,
+        closed: false,
     };
     drawing.validate(kind)?;
     if !matches!(kind, MarkKind::Rectangle | MarkKind::Oval) {
