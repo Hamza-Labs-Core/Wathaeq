@@ -12,7 +12,7 @@ use ring::{
 };
 use wathaeq_core::signature::*;
 use wathaeq_core::Limits;
-use VerificationStatus::{Indeterminate, Invalid, NotChecked, Valid};
+use VerificationStatus::{Indeterminate, Invalid, NotChecked, Unsupported, Valid};
 
 // ---- DER -----------------------------------------------------------------------------------
 
@@ -266,6 +266,8 @@ struct Extra<'a> {
     stamps: &'a [Stamp<'a>],
     /// Signed attributes in place of the one that names the certificate.
     attributes: Option<Vec<Vec<u8>>>,
+    /// Leaves the certificate of the signer out.
+    bare: bool,
 }
 
 fn signed_data(
@@ -280,6 +282,7 @@ fn signed_data(
         crls,
         stamps,
         attributes,
+        bare,
     } = extra;
     let ess = seq(&[&seq(&[&seq(&[&octets(&sha(&id.cert))])])]);
     let mut attributes = attributes.unwrap_or_else(|| vec![attribute(ESS_V2, &ess)]);
@@ -310,7 +313,9 @@ fn signed_data(
         &unsigned,
     ]);
     let content = content.map_or(vec![], |c| within(0, &octets(c)));
-    let certs = [&[id.cert.as_slice()][..], more].concat().concat();
+    let own = [id.cert.as_slice()];
+    let own = if bare { &own[..0] } else { &own[..] };
+    let certs = [own, more].concat().concat();
     let crls = if crls.is_empty() {
         vec![]
     } else {
@@ -374,6 +379,18 @@ fn token_of(tsa: &Id, imprint: &[u8], fields: &[Vec<u8>], extra: Extra<'_>) -> V
         &fields.concat(),
     ]);
     signed_data(tsa, TST_INFO, Some(&info), &sha(&info), extra)
+}
+/// A proper token whose imprint names a hash that nobody here knows.
+fn token_with_unknown_hash(tsa: &Id, signed: &[u8], parameters: &[u8]) -> Vec<u8> {
+    let unknown = seq(&[&oid("2.16.840.1.101.3.4.2.99"), parameters]);
+    let info = seq(&[
+        &int(1),
+        &oid("1.2.3.4"),
+        &seq(&[&unknown, &octets(&sha(signed))]),
+        &int(9),
+        &long_time(SIGNED),
+    ]);
+    signed_data(tsa, TST_INFO, Some(&info), &sha(&info), Extra::default())
 }
 
 fn crl(by: &Id, from: &str, until: Option<&str>, revoked: &[(u8, &str)]) -> Vec<u8> {
@@ -759,12 +776,34 @@ fn wrong_timestamp_imprint_or_unauthorized_tsa_fails_trusted_time() {
     let untrusted: Stamp<'_> = &|s| token(&strange_clock, s, SIGNED);
     let future: Stamp<'_> = &|s| token(&world.tsa, s, "20491001000000");
     let garbage: Stamp<'_> = &|_| seq(&[&int(1)]);
+    // These are in order, and say something that is not supported.
+    let unsupported_alg: Stamp<'_> = &|s| token_with_unknown_hash(&world.tsa, s, &der(5, &[]));
+    let with_parameters: Stamp<'_> = &|s| token_with_unknown_hash(&world.tsa, s, &seq(&[&int(1)]));
+    let without_certificate: Stamp<'_> = &|s| {
+        let extra = Extra {
+            bare: true,
+            ..Extra::default()
+        };
+        token_of(&world.tsa, &sha(s), &[int(9), long_time(SIGNED)], extra)
+    };
+    for stamp in [unsupported_alg, with_parameters, without_certificate] {
+        let pdf = Pdf::signed(|digest| cms(&world.signer, digest, &[], &[stamp]));
+        let (s, _) = world.first(&pdf);
+        assert!(
+            matches!(s.trusted_time, Unsupported(_)),
+            "{:?}",
+            s.trusted_time
+        );
+    }
     for (stamp, invalid) in [
         (wrong, true),
         (unauthorized, true),
         (future, true),
+        (garbage, true),
         (untrusted, false),
-        (garbage, false),
+        (unsupported_alg, false),
+        (with_parameters, false),
+        (without_certificate, false),
     ] {
         let pdf = Pdf::signed(|digest| cms(&world.signer, digest, &[], &[stamp]));
         let (s, details) = world.first(&pdf);
@@ -821,6 +860,25 @@ fn valid_covering_doc_timestamp_provides_trusted_time() {
     assert_eq!(report.signatures[0].trusted_time, NotChecked);
     assert!(matches!(report.signatures[1].crypto_integrity, Invalid(_)));
     assert!(matches!(report.overall, Invalid(_)));
+
+    // One that is damaged is wrong. One with an unknown hash is only unknown.
+    for damaged in [true, false] {
+        let mut pdf = world.signed();
+        pdf.doc_timestamp(|signed| {
+            if damaged {
+                seq(&[&int(1)])
+            } else {
+                token_with_unknown_hash(&world.tsa, signed, &[])
+            }
+        });
+        let report = world.check(&pdf).document;
+        assert_eq!(report.signatures[0].trusted_time, NotChecked);
+        let stamp = &report.signatures[1];
+        for status in [&stamp.crypto_integrity, &stamp.trusted_time] {
+            assert_eq!(matches!(status, Invalid(_)), damaged, "{status:?}");
+            assert_eq!(matches!(status, Unsupported(_)), !damaged, "{status:?}");
+        }
+    }
 }
 
 // ---- Revocation ----------------------------------------------------------------------------
@@ -1027,6 +1085,53 @@ fn archival_timestamp_requires_tsa_chain_in_archived_revision_snapshot() {
 }
 
 #[test]
+fn archival_doc_timestamp_own_chain_must_exist_at_archival_revision() {
+    const ARCHIVED: &str = "20240603120000";
+    let world = World::new();
+    let middle = authority("Test Archive Authority", Some(&world.root), 4);
+    let uses = [usage(0x80), purpose(TIME_STAMPING)];
+    let archive = issue("Archive Clock", Some(&middle), 5, END, &uses);
+    let lists = [world.clean_list(), crl(&middle, LATER, Some(END), &[])];
+    // The certificate between the clock of the archive and the root can be in the timestamp, in
+    // the DSS that it covers, or in one that came too late.
+    for (in_token, in_dss) in [(false, false), (true, false), (false, true)] {
+        let mut pdf = world.stamped();
+        let mut certs: Vec<&[u8]> = vec![&world.root.cert];
+        if in_dss {
+            certs.push(&middle.cert);
+        }
+        pdf.evidence(&certs, &[], &lists);
+        let more = [middle.cert.as_slice()];
+        let more = if in_token { &more[..] } else { &more[..0] };
+        pdf.doc_timestamp(|signed| {
+            let extra = Extra {
+                certs: more,
+                ..Extra::default()
+            };
+            let fields = [int(9), long_time(ARCHIVED)];
+            token_of(&archive, &sha(signed), &fields, extra)
+        });
+        let in_archive = in_token || in_dss;
+        if !in_archive {
+            assert_eq!(world.first(&pdf).0.profile, PadesProfile::BLT);
+            pdf.evidence(&[&middle.cert], &[], &[]);
+        }
+        let report = world.check(&pdf).document;
+        let [s, stamp] = &report.signatures[..] else {
+            panic!("two signatures")
+        };
+        assert_eq!(stamp.trusted_time, Valid, "{in_token} {in_dss}");
+        assert_eq!(s.status(), Valid, "{in_token} {in_dss}");
+        let level = if in_archive {
+            PadesProfile::BLTA
+        } else {
+            PadesProfile::BLT
+        };
+        assert_eq!(s.profile, level, "{in_token} {in_dss}");
+    }
+}
+
+#[test]
 fn embedded_signature_timestamp_cms_evidence_is_retained_for_revocation() {
     let world = World::new();
     let middle = authority("Test Clock Authority", Some(&world.root), 4);
@@ -1064,23 +1169,51 @@ fn embedded_signature_timestamp_cms_evidence_is_retained_for_revocation() {
 #[test]
 fn tampered_embedded_timestamp_not_masked_by_later_doc_timestamp() {
     let world = World::new();
-    let mut pdf = Pdf::signed(|digest| {
-        let stamp: Stamp<'_> = &|_| token(&world.tsa, b"something else", SIGNED);
-        cms(&world.signer, digest, &[], &[stamp])
-    });
-    pdf.evidence(&[&world.root.cert], &[], &[world.clean_list()]);
-    pdf.doc_timestamp(|signed| token(&world.tsa, signed, LATER));
-    let report = world.check(&pdf);
-    let [s, stamp] = &report.document.signatures[..] else {
-        panic!("two signatures")
+    let wrong: Stamp<'_> = &|_| token(&world.tsa, b"something else", SIGNED);
+    let garbage: Stamp<'_> = &|_| seq(&[&int(1)]);
+    let trailing: Stamp<'_> = &|s| {
+        let fields = [int(9), long_time(SIGNED), octets(&[0])];
+        token_of(&world.tsa, &sha(s), &fields, Extra::default())
     };
-    assert_eq!(stamp.trusted_time, Valid);
-    assert_eq!(s.crypto_integrity, Valid);
-    assert!(matches!(s.trusted_time, Invalid(_)));
-    assert!(matches!(s.status(), Invalid(_)));
-    assert!(!s.is_fully_verified());
-    assert_eq!(s.profile, PadesProfile::BB);
-    assert_eq!(report.details[0].trusted_time_utc, None);
+    for (what, stamp) in [
+        ("imprint", wrong),
+        ("garbage", garbage),
+        ("trailing bytes", trailing),
+    ] {
+        let mut pdf = Pdf::signed(|digest| cms(&world.signer, digest, &[], &[stamp]));
+        pdf.evidence(&[&world.root.cert], &[], &[world.clean_list()]);
+        pdf.doc_timestamp(|signed| token(&world.tsa, signed, LATER));
+        let report = world.check(&pdf);
+        let [s, stamp] = &report.document.signatures[..] else {
+            panic!("two signatures")
+        };
+        assert_eq!(stamp.trusted_time, Valid);
+        assert_eq!(s.crypto_integrity, Valid);
+        assert!(matches!(s.trusted_time, Invalid(_)), "{what}");
+        assert!(matches!(s.status(), Invalid(_)), "{what}");
+        assert!(!s.is_fully_verified());
+        assert_eq!(s.profile, PadesProfile::BB, "{what}");
+        assert_eq!(report.details[0].trusted_time_utc, None);
+    }
+
+    // One that is in order but proves nothing here leaves the word to the later one.
+    let stranger = authority("Stranger", None, 1);
+    let uses = [usage(0x80), purpose(TIME_STAMPING)];
+    let clock = issue("Clock", Some(&stranger), 3, END, &uses);
+    let untrusted: Stamp<'_> = &|s| token(&clock, s, SIGNED);
+    let unknown: Stamp<'_> = &|s| token_with_unknown_hash(&world.tsa, s, &der(5, &[]));
+    for (what, stamp) in [("untrusted", untrusted), ("unknown hash", unknown)] {
+        let mut pdf = Pdf::signed(|digest| cms(&world.signer, digest, &[], &[stamp]));
+        pdf.doc_timestamp(|signed| token(&world.tsa, signed, LATER));
+        pdf.evidence(&[&world.root.cert], &[], &[world.clean_list()]);
+        let (s, details) = world.first(&pdf);
+        assert_eq!(s.trusted_time, Valid, "{what}");
+        assert_eq!(s.profile, PadesProfile::BLT, "{what}");
+        assert_eq!(
+            details.trusted_time_utc.as_deref(),
+            Some("2024-06-02 12:00:00")
+        );
+    }
 }
 
 // ---- Strict DER ----------------------------------------------------------------------------
@@ -1102,6 +1235,10 @@ fn signed_attributes_are_read_to_their_end() {
     let id = seq(&[&hash]);
     let issuer = seq(&[&within(4, &world.root.name)]);
     let whole = seq(&[&hash, &seq(&[&issuer, &int(signer.serial)])]);
+    let issued = |names: &[u8]| {
+        let id = seq(&[&hash, &seq(&[names, &int(signer.serial)])]);
+        seq(&[&seq(&[&id])])
+    };
     let policies = seq(&[&seq(&[&oid("1.2.3")])]);
     let weak = seq(&[
         &seq(&[&oid("1.3.14.3.2.26"), &der(5, &[])]),
@@ -1119,6 +1256,12 @@ fn signed_attributes_are_read_to_their_end() {
         (vec![ess(seq(&[&seq(&[&id]), &int(1)]))], false),
         (vec![ess(seq(&[&seq(&[&id]), &policies, &int(1)]))], false),
         (vec![ess(seq(&[&seq(&[&weak])]))], false),
+        (vec![ess(issued(&issuer))], true),
+        (vec![ess(issued(&seq(&[])))], false),
+        (vec![ess(issued(&seq(&[&int(1)])))], false),
+        (vec![ess(issued(&seq(&[&within(4, &int(1))])))], false),
+        (vec![ess(seq(&[&seq(&[&id]), &seq(&[])]))], false),
+        (vec![ess(seq(&[&seq(&[&id]), &seq(&[&int(1)])]))], false),
         (
             vec![
                 named.clone(),
@@ -1173,6 +1316,13 @@ fn timestamps_are_read_to_their_end() {
             true,
         ),
         (vec![int(9), at(), nonce, accuracy], false),
+        (
+            vec![int(9), at(), within(0, &within(4, &world.tsa.name))],
+            true,
+        ),
+        (vec![int(9), at(), within(0, &int(1))], false),
+        (vec![int(9), at(), within(0, &within(4, &int(1)))], false),
+        (vec![int(9), at(), seq(&[&der(2, &[0xFF])])], false),
         (vec![int(9), at(), octets(&[0])], false),
         (vec![int(9), time(SIGNED)], false),
         (vec![int(9), at(), der(1, &[1])], false),

@@ -1017,9 +1017,10 @@ fn check_edit(
 #[test]
 fn docmdp_p2_and_p3_allow_checkbox_and_ap_form_fills_with_fresh_appearances() {
     const LOCK: &str = "<< /TransformMethod /FieldMDP /Data 1 0 R /TransformParams << /V /1.2 /Action /Include /Fields [(check) (text)] >> >>";
+    const RADIO: &str = "<< /FT /Btn /Ff 32768 /T (radio) /V /A /Kids [24 0 R 25 0 R] >>";
     let objects = [
-        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots [6 0 R 8 0 R 12 0 R 13 0 R 15 0 R 16 0 R 18 0 R 19 0 R 21 0 R] >>"),
-        (5, "<< /Fields [6 0 R 8 0 R 9 0 R 12 0 R 13 0 R 14 0 R 16 0 R 18 0 R 19 0 R 20 0 R] /DR << /Font << /Helv 17 0 R >> >> >>"),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots [6 0 R 8 0 R 12 0 R 13 0 R 15 0 R 16 0 R 18 0 R 19 0 R 21 0 R 24 0 R 25 0 R] >>"),
+        (5, "<< /Fields [6 0 R 8 0 R 9 0 R 12 0 R 13 0 R 14 0 R 16 0 R 18 0 R 19 0 R 20 0 R 23 0 R] /DR << /Font << /Helv 17 0 R >> >> >>"),
         (12, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (text) /V (old) /AP << /N 11 0 R >> >>"),
         (13, "<< /Type /Annot /Subtype /Widget /FT /Btn /T (check) /V /Off /AS /Off >>"),
         (14, "<< /FT /Btn /T (apart) /Kids [15 0 R] >>"),
@@ -1031,6 +1032,9 @@ fn docmdp_p2_and_p3_allow_checkbox_and_ap_form_fills_with_fresh_appearances() {
         (20, "<< /FT /Tx /T (box) /Kids [21 0 R] >>"),
         (21, "<< /Type /Annot /Subtype /Widget /Parent 20 0 R >>"),
         (22, DRAWN),
+        (23, RADIO),
+        (24, "<< /Type /Annot /Subtype /Widget /Parent 23 0 R /AS /A >>"),
+        (25, "<< /Type /Annot /Subtype /Widget /Parent 23 0 R /AS /Off >>"),
     ];
     let text = |value: &str, look: &str| {
         format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (text) /V ({value}) {look} >>")
@@ -1061,6 +1065,8 @@ fn docmdp_p2_and_p3_allow_checkbox_and_ap_form_fills_with_fresh_appearances() {
     let new_text = text("new", "/AP << /N 30 0 R >>");
     let ticked = check("/V /Yes /AS /Yes");
     let apart = "<< /Type /Annot /Subtype /Widget /Parent 14 0 R /AS /Yes >>";
+    let choice =
+        |state: &str| format!("<< /Type /Annot /Subtype /Widget /Parent 23 0 R /AS /{state} >>");
     type Object = (u32, String);
     let cases: Vec<(&str, Vec<Object>, bool)> = vec![
         (
@@ -1103,7 +1109,31 @@ fn docmdp_p2_and_p3_allow_checkbox_and_ap_form_fills_with_fresh_appearances() {
             ],
             true,
         ),
-        ("only the box of a tick", vec![(15, apart.into())], true),
+        ("only the box of a tick", vec![(15, apart.into())], false),
+        (
+            "merged tick changing only AS without V",
+            vec![(13, check("/V /Off /AS /Yes"))],
+            false,
+        ),
+        (
+            "radio group switching parent V and both child widgets AS",
+            vec![
+                (23, RADIO.replace("/V /A", "/V /B")),
+                (24, choice("Off")),
+                (25, choice("B")),
+            ],
+            true,
+        ),
+        (
+            "only one button of a radio group",
+            vec![(25, choice("B"))],
+            false,
+        ),
+        (
+            "both buttons of a radio group without its value",
+            vec![(24, choice("Off")), (25, choice("B"))],
+            false,
+        ),
         (
             "text apart from its box",
             vec![
