@@ -544,14 +544,7 @@ impl PdfBuilder {
                 dict.push((b"SMask".to_vec(), PdfVal::obj_ref(id)));
             }
             dict.push((b"Filter".to_vec(), PdfVal::name(b"FlateDecode")));
-            let mut data = miniz_oxide::deflate::compress_to_vec_zlib(pixels, 6);
-            if pixels.len() > crate::preflight::expansion_limit(data.len(), limits) {
-                // Large plain areas compress so well that they look like an attack. Empty
-                // stored blocks after the two header bytes make up for it.
-                let wanted = pixels.len().div_ceil(limits.max_stream_expansion_ratio.max(1));
-                let blocks = wanted.saturating_sub(data.len()).div_ceil(5);
-                data.splice(2..2, [0, 0, 0, 0xFF, 0xFF].repeat(blocks));
-            }
+            let data = compress_within(pixels, limits);
             self.try_add_object(PdfVal::Stream { dict, data })
         };
         let mask = img
@@ -606,6 +599,12 @@ impl PdfBuilder {
         // uncompressed each) while emitting `PdfVal::Stream` objects directly.
         const MAX_OBJSTM_OBJECTS: usize = 100;
         const MAX_OBJSTM_BYTES: usize = 256 * 1024;
+        // The copy is opened with any of the limits, not only with those it was made under.
+        let strictest = Limits::attachment().max_stream_expansion_ratio;
+        let readers = Limits {
+            max_stream_expansion_ratio: limits.max_stream_expansion_ratio.min(strictest),
+            ..limits
+        };
 
         let mut objstm_header = Vec::<u8>::new();
         let mut objstm_body = Vec::<u8>::new();
@@ -630,7 +629,7 @@ impl PdfBuilder {
             let mut raw = Vec::with_capacity(first + body.len());
             raw.extend_from_slice(header);
             raw.extend_from_slice(body);
-            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+            let compressed = compress_within(&raw, readers);
 
             let offset = u32::try_from(out.len()).map_err(|_| {
                 Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
@@ -2375,6 +2374,19 @@ fn write_stream_body(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(format!(" /Length {} >>\nstream\n", data.len()).as_bytes());
     out.extend_from_slice(data);
     out.extend_from_slice(b"\nendstream");
+}
+
+/// Compress `raw` so that our own readers, with these `limits`, never refuse it.
+fn compress_within(raw: &[u8], limits: Limits) -> Vec<u8> {
+    let mut data = miniz_oxide::deflate::compress_to_vec_zlib(raw, 6);
+    if raw.len() > crate::preflight::expansion_limit(data.len(), limits) {
+        // Large plain areas and text that repeats itself compress so well that they look like an
+        // attack. Empty stored blocks after the two header bytes make up for it.
+        let wanted = raw.len().div_ceil(limits.max_stream_expansion_ratio.max(1));
+        let blocks = wanted.saturating_sub(data.len()).div_ceil(5);
+        data.splice(2..2, [0, 0, 0, 0xFF, 0xFF].repeat(blocks));
+    }
+    data
 }
 
 // ============================================================================

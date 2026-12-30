@@ -873,12 +873,6 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
         let state = n.attribute("state").filter(|_| model == Some("Review"));
         let state = state.and_then(ReviewState::parse_word);
         let decision = model.is_some();
-        let page = match n.attribute("page") {
-            Some(page) => page.parse().ok()?,
-            // These are where their comment is.
-            None if answers.is_some() || decision => 0,
-            None => return None,
-        };
         let mut mark = NewMark {
             kind: MarkKind::Note,
             quads: Vec::new(),
@@ -932,6 +926,13 @@ fn xfdf(data: &[u8]) -> Option<Vec<Item>> {
         if let Some(color) = n.attribute("color") {
             mark.color = rgb(color)?;
         }
+        // Only what is read needs one.
+        let page = match n.attribute("page") {
+            Some(page) => page.parse().ok()?,
+            // These are where their comment is.
+            None if answers.is_some() || decision => 0,
+            None => return None,
+        };
         rows.push(Item {
             name: n.attribute("name").unwrap_or_default().into(),
             named: true,
@@ -1024,14 +1025,6 @@ fn fdf(mut data: &[u8]) -> Option<Vec<Item>> {
         } else {
             None
         };
-        let page = if d.contains_key(b"Page") {
-            usize::try_from(d.get::<i32>(b"Page")?).ok()?
-        } else if answers.is_some() || decision {
-            // These are where their comment is.
-            0
-        } else {
-            return None;
-        };
         let markup = kind.drawn_here();
         let default = if markup { YELLOW } else { [0; 3] };
         let mut mark = NewMark {
@@ -1071,6 +1064,15 @@ fn fdf(mut data: &[u8]) -> Option<Vec<Item>> {
             mark.text = words;
             mark.quads = vec![typed::turned(quads_bounds(&quads), degrees)];
         }
+        // Only what is read needs one.
+        let page = if d.contains_key(b"Page") {
+            usize::try_from(d.get::<i32>(b"Page")?).ok()?
+        } else if answers.is_some() || decision {
+            // These are where their comment is.
+            0
+        } else {
+            return None;
+        };
         rows.push(Item {
             name: string(b"NM")?,
             named: true,
