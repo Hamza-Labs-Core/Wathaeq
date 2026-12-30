@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! RFC 3161 tokens. A token proves a time only after its imprint, its signature and the
 //! authority behind it have all been checked.
-use super::cms::{generalized_time, shortest, Hash, Reader, SignedData, STAMP};
+use super::cms::{
+    general_name, generalized_time, shortest, Hash, ParseError, Reader, SignedData, STAMP,
+};
 use super::trust::{self, Cert, Purpose, Refusal};
 use super::VerificationStatus::{self, Indeterminate, Invalid, Unsupported, Valid};
 use chrono::NaiveDateTime;
@@ -16,8 +18,8 @@ pub(super) struct Token<'a> {
 
 /// Accuracy: seconds, then thousandths and millionths from 1 to 999, each only if it is needed.
 fn accuracy(mut value: Reader<'_>) -> Option<()> {
-    if value.peek() == Some(2) {
-        value.integer()?;
+    if value.peek() == Some(2) && value.integer()?[0] > 127 {
+        return None;
     }
     for tag in [128, 129] {
         if let Some(Reader(part)) = value.maybe(tag)? {
@@ -35,15 +37,24 @@ fn accuracy(mut value: Reader<'_>) -> Option<()> {
 }
 
 impl<'a> Token<'a> {
-    pub fn parse(raw: &'a [u8]) -> Option<Self> {
-        let cms = SignedData::parse(raw, STAMP)?;
+    /// What is damaged is `Invalid`. `Unsupported` is what is in order and not known here.
+    pub fn parse(raw: &'a [u8]) -> Result<Self, VerificationStatus> {
+        let damaged = || Invalid("Unreadable timestamp".into());
+        let unknown = || Unsupported("Timestamp algorithm".into());
+        let cms = SignedData::parse(raw, STAMP).map_err(|why| match why {
+            ParseError::Malformed => damaged(),
+            ParseError::Unsupported => unknown(),
+        })?;
+        Self::read(cms).ok_or_else(damaged)?.ok_or_else(unknown)
+    }
+
+    /// `None` if it is malformed, and `Some(None)` if it is only not supported.
+    fn read(cms: SignedData<'a>) -> Option<Option<Self>> {
         let mut info = Reader(cms.content?).only(48)?;
-        if info.integer()? != [1] {
-            return None;
-        }
+        let mut known = info.integer()? == [1];
         info.take(6)?;
         let mut imprint = info.take(48)?;
-        let hash = Hash::of(imprint.algorithm()?).filter(|h| *h != Hash::Sha1)?;
+        let hash = Hash::of(imprint.algorithm()?).filter(|h| *h != Hash::Sha1);
         let bytes = imprint.only(4)?.0;
         info.integer()?;
         let time = generalized_time(&mut info)?;
@@ -57,19 +68,22 @@ impl<'a> Token<'a> {
             info.integer()?;
         }
         if let Some(mut name) = info.maybe(160)? {
-            name.any()?;
+            general_name(&mut name)?;
             name.done()?;
         }
         if let Some(list) = info.maybe(161)? {
-            trust::extensions(list, |_, critical, _| (!critical).then_some(()))?;
+            trust::extensions(list, |_, critical, _| {
+                known &= !critical;
+                Some(())
+            })?;
         }
         info.done()?;
-        Some(Self {
+        Some(hash.filter(|_| known).map(|hash| Self {
             cms,
             hash,
             imprint: bytes,
             time,
-        })
+        }))
     }
 
     /// Whether the token is about `signed` and was signed by the certificate that it names.

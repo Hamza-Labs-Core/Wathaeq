@@ -184,7 +184,8 @@ pub fn sign_with(
         der(49, &signer),
     ]);
     let cms = seq(&[oid(SIGNED), der(160, &signed)]);
-    if SignedData::parse(&cms, DATA).and_then(|c| c.verify()) != Some(true) {
+    let made = SignedData::parse(&cms, DATA).ok();
+    if made.and_then(|c| c.verify()) != Some(true) {
         return Err(bad.into());
     }
     let out = embed(p, &cms).map(|v| v.bytes).map_err(|e| e.to_string())?;

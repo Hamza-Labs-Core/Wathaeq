@@ -722,11 +722,14 @@ fn filled(
         b"Btn" => {
             let state = after.dict_get(b"AS");
             let switched = state != before.dict_get(b"AS");
-            let name = |v: Option<&V>| matches!(v, Some(V::Name(_)));
+            // A look that its field does not say is no value.
             let fits = field.flags & PUSH_BUTTON == 0
-                && (changed || switched)
-                && (!changed || name(value))
-                && (!switched || name(state));
+                && (!switched || matches!(state, Some(V::Name(_))))
+                && match value {
+                    Some(V::Name(_)) => changed,
+                    None => !changed && value_changed_above(old, new, id)?,
+                    _ => false,
+                };
             (fits, true, &[b"V", b"AS", b"AP"])
         }
         _ => (false, false, &[]),

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Strict, bounded DER and the parts of CMS that PAdES needs. Nothing here decides trust.
 //!
-//! Whatever is not understood is `None`, which callers report as unsupported. It is never
-//! taken for a passed or a failed check.
+//! Whatever cannot be read is `None`, and is never taken for a passed check.
 use super::trust::Cert;
 use chrono::NaiveDateTime;
 use ring::digest;
@@ -135,13 +134,24 @@ impl<'a> Reader<'a> {
         let (unused, bits) = self.take(3)?.0.split_first()?;
         (*unused == 0).then_some(bits)
     }
+    /// The identifier of an algorithm. Those that are known here have no parameters, apart from
+    /// NULL for some. What others have is for somebody else to understand.
     pub fn algorithm(&mut self) -> Option<&'a [u8]> {
         let mut a = self.take(48)?;
         let id = a.take(6)?.0;
-        if !a.0.is_empty() && (matches!(id, EC_SHA256 | EC_SHA384) || !a.take(5)?.0.is_empty()) {
-            return None;
+        if a.0.is_empty() {
+            return Some(id);
         }
-        a.done()?;
+        match id {
+            EC_SHA256 | EC_SHA384 => return None,
+            SHA1 | SHA256 | SHA384 | SHA512 | RSA | RSA_SHA256 | RSA_SHA384 | RSA_SHA512 => {
+                a.only(5)?.done()?;
+            }
+            _ => {
+                a.any()?;
+                a.done()?;
+            }
+        }
         Some(id)
     }
 }
@@ -272,6 +282,16 @@ pub(super) enum Bound {
     Differs,
 }
 
+/// Why something is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParseError {
+    /// It is not what the standard says.
+    Malformed,
+    /// It is in order, but uses a version or a hash that is not known or too weak, or leaves out
+    /// the certificate of its signer.
+    Unsupported,
+}
+
 /// One signer's SignedData.
 pub(super) struct SignedData<'a> {
     pub certs: Vec<&'a [u8]>,
@@ -304,15 +324,21 @@ impl<'a> SignedData<'a> {
         )
     }
 
-    pub fn parse(raw: &'a [u8], kind: &[u8]) -> Option<Self> {
+    pub fn parse(raw: &'a [u8], kind: &[u8]) -> Result<Self, ParseError> {
+        Self::read(raw, kind)
+            .ok_or(ParseError::Malformed)?
+            .ok_or(ParseError::Unsupported)
+    }
+
+    /// `None` if it is malformed, and `Some(None)` if it is only not supported. For that it has
+    /// to be read to its end all the same.
+    fn read(raw: &'a [u8], kind: &[u8]) -> Option<Option<Self>> {
         let mut outer = Reader(raw).only(48)?;
         if outer.take(6)?.0 != SIGNED {
             return None;
         }
         let mut sd = outer.only(160)?.only(48)?;
-        if !matches!(sd.integer()?, [1 | 3 | 4 | 5]) {
-            return None;
-        }
+        let mut known = matches!(sd.integer()?, [1 | 3 | 4 | 5]);
         let mut algorithms = sd.take(49)?;
         let mut hashes = Vec::new();
         while !algorithms.0.is_empty() {
@@ -333,9 +359,7 @@ impl<'a> SignedData<'a> {
         let mut bag = sd.maybe(160)?.unwrap_or(Reader(&[]));
         let mut lists = sd.maybe(161)?.unwrap_or(Reader(&[]));
         let mut signer = sd.only(49)?.only(48)?;
-        if !matches!(signer.integer()?, [1 | 3]) {
-            return None;
-        }
+        known &= matches!(signer.integer()?, [1 | 3]);
         let sid = signer.any()?;
         let mut index = None;
         let mut certs = Vec::new();
@@ -354,7 +378,11 @@ impl<'a> SignedData<'a> {
             }
             certs.push(item);
         }
-        let index = index?;
+        // A timestamp may leave its certificate out if nobody asked for it.
+        let own: &[u8] = match index {
+            Some(i) => certs[i],
+            None => &[],
+        };
         let (mut crls, mut ocsps) = (Vec::new(), Vec::new());
         while !lists.0.is_empty() {
             if crls.len() + ocsps.len() >= MAX_EVIDENCE {
@@ -376,7 +404,7 @@ impl<'a> SignedData<'a> {
         }
 
         let digest_id = signer.algorithm()?;
-        let hash = Hash::of(digest_id).filter(|h| *h != Hash::Sha1)?;
+        let hash = Hash::of(digest_id).filter(|h| *h != Hash::Sha1);
         if !hashes.contains(&digest_id) {
             return None;
         }
@@ -404,9 +432,10 @@ impl<'a> SignedData<'a> {
                 CONTENT => said = Some(set.only(6)?.0),
                 ESS | ESS_V2 => {
                     // With both, both have to name the signer.
-                    let named = names(set, id == ESS_V2, certs[index])?;
+                    let named = names(set, id == ESS_V2, own)?;
+                    known &= named.is_some();
                     bound = match (bound, named) {
-                        (Bound::Differs, _) | (_, false) => Bound::Differs,
+                        (Bound::Differs, _) | (_, Some(false)) => Bound::Differs,
                         _ => Bound::Matches,
                     };
                 }
@@ -415,11 +444,11 @@ impl<'a> SignedData<'a> {
             }
         }
         let digest = digest?;
-        if said? != kind || digest.len() != hash.parts(&[]).as_ref().len() {
+        if said? != kind || hash.is_some_and(|h| digest.len() != h.parts(&[]).as_ref().len()) {
             return None;
         }
         let algorithm = signer.algorithm()?;
-        if Hash::implied(algorithm).is_some_and(|h| h != hash) {
+        if hash.is_some_and(|hash| Hash::implied(algorithm).is_some_and(|h| h != hash)) {
             return None;
         }
         let signature = signer.take(4)?.0;
@@ -440,7 +469,10 @@ impl<'a> SignedData<'a> {
             }
         }
         signer.done()?;
-        Some(Self {
+        let (Some(hash), Some(index), true) = (hash, index, known) else {
+            return Some(None);
+        };
+        Some(Some(Self {
             certs,
             crls,
             ocsps,
@@ -453,41 +485,80 @@ impl<'a> SignedData<'a> {
             bound,
             attrs,
             algorithm,
-        })
+        }))
     }
 }
 
+/// Reads a list that has at least one item, to its end.
+fn some(mut list: Reader<'_>, item: impl Fn(&mut Reader<'_>) -> Option<()>) -> Option<()> {
+    item(&mut list)?;
+    while !list.0.is_empty() {
+        item(&mut list)?;
+    }
+    Some(())
+}
+
+/// One GeneralName of RFC 5280.
+pub(super) fn general_name(r: &mut Reader<'_>) -> Option<()> {
+    match r.peek()? {
+        // A choice inside, so its tag comes on top.
+        164 => {
+            r.take(164)?.only(48)?;
+        }
+        tag @ (129 | 130 | 134..=136 | 160 | 163 | 165) => {
+            r.take(tag)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// One PolicyInformation: the policy and what qualifies it.
+fn policy(r: &mut Reader<'_>) -> Option<()> {
+    let mut one = r.take(48)?;
+    one.take(6)?;
+    one.maybe(48)?;
+    one.done()
+}
+
 /// Whether the first ESSCertID is that of this certificate. All of them have to be readable.
-fn names(set: Reader<'_>, v2: bool, cert: &[u8]) -> Option<bool> {
+/// `Some(None)` if one uses a hash that is not known or too weak.
+fn names(set: Reader<'_>, v2: bool, cert: &[u8]) -> Option<Option<bool>> {
     let mut value = set.only(48)?;
     let mut ids = value.take(48)?;
     // The policies, which decide nothing here.
-    value.maybe(48)?;
+    if let Some(policies) = value.maybe(48)? {
+        some(policies, policy)?;
+    }
     value.done()?;
-    let mut first = None;
-    while first.is_none() || !ids.0.is_empty() {
+    let (mut first, mut known) = (None, true);
+    while (known && first.is_none()) || !ids.0.is_empty() {
         let mut id = ids.take(48)?;
         let hash = if !v2 {
-            Hash::Sha1
+            Some(Hash::Sha1)
         } else if id.peek() == Some(48) {
-            Hash::of(id.algorithm()?).filter(|h| *h != Hash::Sha1)?
+            Hash::of(id.algorithm()?).filter(|h| *h != Hash::Sha1)
         } else {
-            Hash::Sha256
+            Some(Hash::Sha256)
         };
         let named = id.take(4)?.0;
         if let Some(mut issuer) = id.maybe(48)? {
-            issuer.take(48)?;
+            some(issuer.take(48)?, general_name)?;
             issuer.integer()?;
             issuer.done()?;
         }
         id.done()?;
+        let Some(hash) = hash else {
+            known = false;
+            continue;
+        };
         let own = hash.parts(&[cert]);
         if named.len() != own.as_ref().len() {
             return None;
         }
         first.get_or_insert(named == own.as_ref());
     }
-    first
+    Some(first.filter(|_| known))
 }
 
 fn archival<'a>(
