@@ -21,6 +21,7 @@ enum Format {
     Web,
 }
 const FORMATS: [Format; 3] = [Format::Xfdf, Format::Fdf, Format::Web];
+const SAVES: [SaveMode; 2] = [SaveMode::Incremental, SaveMode::Compact];
 
 fn pdf(objects: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -480,25 +481,101 @@ fn replies_find_their_comment_whatever_the_order_and_never_become_notes() {
 
 #[test]
 fn two_people_may_have_used_the_same_name() {
+    // The last ones are as long as a name may be.
+    for name in ["a".to_owned(), "n".repeat(256), "ن".repeat(256)] {
+        let own = |bytes: String| bytes.replace(r#""a""#, &format!(r#""{name}""#));
+        let one = own(file(""));
+        let reply = r#"<text page="0" rect="20,20,40,40" name="r" inreplyto="a"><contents>to it</contents></text>"#;
+        let two = own(file(reply)).replace("20,20,40,40", "60,60,80,80");
+        let two = two.replace("One", "Two");
+        let three = one.replace("One", "Three");
+        let mut edit = open(&blank());
+        assert_eq!(import(&mut edit, one.as_bytes()).unwrap(), 1);
+        assert_eq!(import(&mut edit, two.as_bytes()).unwrap(), 2);
+        assert_eq!(import(&mut edit, three.as_bytes()).unwrap(), 1);
+        let rows = edit.marks().0;
+        let second = rows.iter().find(|m| m.text == "Two").unwrap();
+        let answer = rows.iter().find(|m| m.text == "to it").unwrap();
+        assert_eq!(answer.answers, Some(second.id));
+        let all = named(&edit);
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|(name, _)| name.chars().count() <= 256));
+
+        // Two of them got another name, and are still known.
+        let saved = SAVES.map(|mode| open(&edit.save_bytes(mode).unwrap()));
+        for mut edit in [edit].into_iter().chain(saved) {
+            for bytes in [&one, &two, &three] {
+                assert_eq!(import(&mut edit, bytes.as_bytes()).unwrap(), 0);
+            }
+            assert_eq!(named(&edit), all);
+            for format in FORMATS {
+                let first = share(&edit, format);
+                assert_eq!(names(&first.bytes, format).len(), 4, "{format:?}");
+                assert_eq!(import(&mut edit, &first.bytes).unwrap(), 0, "{format:?}");
+                let mut target = open(&blank());
+                assert_eq!(import(&mut target, &first.bytes).unwrap(), 4);
+                assert_eq!(seen(&target), seen(&edit));
+            }
+        }
+    }
+}
+
+/// Only the app itself says that a name stands for another one.
+#[test]
+fn names_that_differ_by_a_number_are_two_names() {
+    let note = |name: &str| file("").replace(r#""a""#, &format!(r#""{name}""#));
+    let reply = |name: &str| {
+        file(&format!(
+            r#"<text name="{name}" inreplyto="a" title="Omar" date="{DATE}"><contents>+1</contents></text>"#
+        ))
+    };
+    // How many comments there are before the second of the two comes.
+    let kinds: [(&dyn Fn(&str) -> String, usize); 2] = [(&note, 1), (&reply, 2)];
+    for (write, count) in kinds {
+        for [first, second] in [["n", "n.1"], ["n.1", "n"], ["n.1", "n.2"]] {
+            let (first, second) = (write(first), write(second));
+            let mut edit = open(&blank());
+            assert_eq!(import(&mut edit, first.as_bytes()).unwrap(), count);
+            assert_eq!(import(&mut edit, second.as_bytes()).unwrap(), 1, "{second}");
+            let all = named(&edit);
+            assert_eq!(all.len(), count + 1);
+            let saved = SAVES.map(|mode| open(&edit.save_bytes(mode).unwrap()));
+            for mut edit in [edit].into_iter().chain(saved) {
+                assert_eq!(import(&mut edit, first.as_bytes()).unwrap(), 0);
+                assert_eq!(import(&mut edit, second.as_bytes()).unwrap(), 0);
+                assert_eq!(edit.marks().0.len(), count + 1);
+                assert_eq!(named(&edit), all);
+            }
+        }
+    }
+}
+
+/// What came without a name is still without one when the file is opened again.
+#[test]
+fn comments_that_came_without_names_are_known_when_they_get_some() {
+    let own = r##"<highlight page="0" rect="50,200,150,220" coords="50,220,150,220,50,200,150,200" color="#FFFF00" name="x1" title="Sara"/><text page="0" rect="60,60,80,80" name="x2"><contents>Two</contents></text><caret page="0" rect="90,60,99,80" name="x3"><contents>and</contents></caret><ink page="0" rect="0,0,90,90" name="x4"><inklist><gesture>10,10;50,60.123456</gesture><gesture>60,60;80,20</gesture></inklist></ink><square page="0" rect="200,20,260,60" width="2" color="#FF0000" name="x5"/><polygon page="0" rect="0,0,99,99" name="x6"><vertices>150,50;190,50;170,90</vertices></polygon><stamp page="0" rect="200,100,320,140" icon="Approved" color="#008000" name="x7"/><text name="x8" inreplyto="a" title="Omar"><contents>Yes</contents></text>"##;
+    let named = file(own);
+    let mut plain = named.clone();
+    for i in 1..=8 {
+        plain = plain.replace(&format!(r#" name="x{i}""#), "");
+    }
+    assert!(!plain.contains(r#""x"#));
     let mut edit = open(&blank());
-    let reply = r#"<text page="0" rect="20,20,40,40" name="r" inreplyto="a"><contents>to it</contents></text>"#;
-    let other = file(reply).replace("20,20,40,40", "60,60,80,80");
-    let other = other.replace("One", "Two");
-    assert_eq!(import(&mut edit, file("").as_bytes()).unwrap(), 1);
-    assert_eq!(import(&mut edit, other.as_bytes()).unwrap(), 2);
-    let rows = edit.marks().0;
-    let two = rows.iter().find(|m| m.text == "Two").unwrap();
-    let answer = rows.iter().find(|m| m.text == "to it").unwrap();
-    assert_eq!(answer.answers, Some(two.id));
-    // One of them got a number after its name, and is still known.
-    assert_eq!(import(&mut edit, other.as_bytes()).unwrap(), 0);
-    assert_eq!(import(&mut edit, file("").as_bytes()).unwrap(), 0);
-    for format in FORMATS {
-        let first = share(&edit, format);
-        assert_eq!(names(&first.bytes, format).len(), 3, "{format:?}");
-        let mut target = open(&blank());
-        assert_eq!(import(&mut target, &first.bytes).unwrap(), 3);
-        assert_eq!(seen(&target), seen(&edit));
+    assert_eq!(import(&mut edit, plain.as_bytes()).unwrap(), 9);
+    let shared = FORMATS.map(|format| share(&edit, format));
+    let saved = SAVES.map(|mode| open(&edit.save_bytes(mode).unwrap()));
+    for mut edit in [edit].into_iter().chain(saved) {
+        assert_eq!(import(&mut edit, plain.as_bytes()).unwrap(), 0);
+        assert_eq!(import(&mut edit, named.as_bytes()).unwrap(), 0);
+        assert_eq!(import(&mut edit, named.as_bytes()).unwrap(), 0);
+        for file in &shared {
+            assert_eq!(import(&mut edit, &file.bytes).unwrap(), 0);
+        }
+        assert_eq!(edit.marks().0.len(), 9);
+        // The drawings and the stamp are still those of this app.
+        let own = edit.marks().0;
+        let own = own.iter().filter(|m| m.can_move);
+        assert!(own.count() >= 3);
     }
 }
 
@@ -855,6 +932,16 @@ fn long_comments_are_whole_in_fdf_or_refused() {
         assert_eq!(import(&mut target, &bytes).unwrap(), 1);
         assert!(target.marks().0[0].text == text, "{}", text.len());
         assert_eq!(import(&mut target, &bytes).unwrap(), 0);
+        // The PDF has all of it as well.
+        for mode in SAVES {
+            let saved = target.save_bytes(mode).unwrap();
+            for limits in [Limits::standalone(), Limits::attachment()] {
+                let mut saved = EditSession::open(saved.clone(), limits).unwrap();
+                let read = saved.marks().0[0].text.clone();
+                assert!(read == text, "{} {}", read.len(), text.len());
+                assert_eq!(import(&mut saved, &bytes).unwrap(), 0);
+            }
+        }
     }
 
     let fdf = |note: &str, more: &str| {
@@ -881,6 +968,77 @@ fn long_comments_are_whole_in_fdf_or_refused() {
     assert_eq!(count(file(reply)).unwrap(), 2);
     assert!(count(file(&reply.replace("inreplyto", "page=\"x\" inreplyto"))).is_err());
     assert!(count(file(r#"<text rect="1,1,9,9"/>"#)).is_err());
+}
+
+/// A small file can say the same long thing in many places.
+#[test]
+fn many_comments_that_share_one_long_text_are_bounded() {
+    const PAGES: usize = 20;
+    const EACH: usize = 4;
+    let text = PAGES + 3;
+    let kids: String = (0..PAGES).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let note =
+        format!("<< /Type /Annot /Subtype /Text /Rect [20 20 40 40] /Contents {text} 0 R >> ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {PAGES} >>"),
+    ];
+    for _ in 0..PAGES {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{}] >>",
+            note.repeat(EACH)
+        ));
+    }
+    objects.push(format!("({})", "a".repeat(128 * 1024)));
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let bytes = pdf(&objects);
+    // The most of one comment, of a page and of a document.
+    for (limits, page, all) in [
+        (Limits::attachment(), 256 * 1024, 4 * 1024 * 1024),
+        (Limits::standalone(), 2 * 1024 * 1024, 16 * 1024 * 1024),
+    ] {
+        let edit = EditSession::open(bytes.clone(), limits).unwrap();
+        let rows = edit.marks().0;
+        assert_eq!(rows.len(), PAGES * EACH);
+        assert_eq!(rows[0].text.len(), 4 * 32_000 + 8);
+        let mut pages = [0; PAGES];
+        for m in &rows {
+            assert!(m.text.len() <= rows[0].text.len());
+            pages[m.page] += m.text.len();
+        }
+        assert!(pages.iter().all(|sum| *sum <= page), "{pages:?}");
+        assert!(pages.iter().sum::<usize>() <= all, "{pages:?}");
+    }
+}
+
+#[test]
+fn a_word_in_the_pdf_that_nobody_knows_takes_no_decision_back() {
+    let cases = [
+        (["Accepted", "InvalidState"], ReviewState::Accepted, "Sara"),
+        (["Accepted", "None"], ReviewState::None, ""),
+        (["InvalidState", "Rejected"], ReviewState::Rejected, "Sara"),
+        (["InvalidState", "accepted"], ReviewState::None, ""),
+    ];
+    for (words, state, by) in cases {
+        // Each is about the one before it, as other apps write them.
+        let [first, second] = [(4, words[0]), (5, words[1])].map(|(to, word)| {
+            format!(
+                "<< /Type /Annot /Subtype /Text /Rect [20 250 40 270] /F 30 /IRT {to} 0 R \
+                 /T (Sara) /StateModel (Review) /State ({word}) >>"
+            )
+        });
+        let edit = open(&pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [4 0 R 5 0 R 6 0 R] >>",
+            "<< /Type /Annot /Subtype /Text /Rect [20 250 40 270] /Contents (One) >>",
+            &first,
+            &second,
+        ]));
+        let rows = edit.marks().0;
+        assert_eq!(rows.len(), 1, "{words:?}");
+        assert_eq!((rows[0].state, rows[0].state_by.as_str()), (state, by));
+    }
 }
 
 #[test]

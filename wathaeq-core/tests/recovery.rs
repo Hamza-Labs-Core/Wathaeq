@@ -432,6 +432,14 @@ fn names_strokes_and_polygons_come_back() {
     assert_eq!(text.matches("<polygon").count(), 1, "{text}");
     assert_eq!(text.matches("<polyline").count(), 1, "{text}");
     assert_eq!(text.matches("<gesture>").count(), 2, "{text}");
+
+    // One that came without a name still has none, and is known when it gets one.
+    let xfdf = r#"<xfdf><annots><text page="0" rect="20,20,40,40" name="note"><contents>One</contents></text></annots></xfdf>"#;
+    let plain = xfdf.replace(r#" name="note""#, "");
+    let mut edit = session(sample(), None);
+    assert_eq!(import(&mut edit, plain.as_bytes()).unwrap(), 1);
+    let mut new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    assert_eq!(import(&mut new, xfdf.as_bytes()).unwrap(), 0);
 }
 
 /// A copy as version 7 made it, which had no marks and did not check its number.
