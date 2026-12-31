@@ -645,7 +645,10 @@ impl<'a> Checker<'a> {
                 let Some(least) = least_samples(dict, inputs, outputs) else {
                     return false;
                 };
-                if !may(b"Encode", 2 * inputs) || !may(b"Decode", 2 * outputs) {
+                // What is between two samples is on a line, or on a curve.
+                let order = !dict.contains_key(b"Order")
+                    || matches!(number(dict, b"Order"), Some(1.0 | 3.0));
+                if !order || !may(b"Encode", 2 * inputs) || !may(b"Decode", 2 * outputs) {
                     return false;
                 }
                 // Samples that can't be read are no pass, but nobody knows that some are missing.
@@ -701,9 +704,11 @@ impl<'a> Checker<'a> {
         let Some(bounds) = numbers(dict, b"Bounds", count - 1) else {
             return false;
         };
-        // Each function but a single one has a part of the numbers, and no part is empty.
-        let ends = [&[low][..], &bounds[..], &[high][..]].concat();
-        if count > 1 && !ends.is_sorted_by(|one, next| one < next) {
+        // Each function has a part of the numbers, which begins at its bound and ends before the
+        // next one. Only the last part has its end too, so its bound can be the end itself.
+        let inside = bounds.first().is_none_or(|first| low < *first)
+            && bounds.last().is_none_or(|last| *last <= high);
+        if !inside || !bounds.is_sorted_by(|one, next| one < next) {
             return false;
         }
         let functions: Vec<Object<'_>> = list.filter_iter::<Object<'_>>().collect();
