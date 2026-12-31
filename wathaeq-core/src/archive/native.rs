@@ -193,6 +193,8 @@ struct Checker<'a> {
     /// Everything that names files which belong to it, whether it may or not.
     naming: Vec<Dict<'a>>,
     linked: HashSet<Id>,
+    /// The lists of properties that something on a page is marked with.
+    used_properties: HashSet<Id>,
 }
 
 pub(super) fn check(doc: &Document, stop: &AtomicBool, nested: usize) -> Check {
@@ -225,6 +227,7 @@ pub(super) fn check(doc: &Document, stop: &AtomicBool, nested: usize) -> Check {
         files: Vec::new(),
         naming: Vec::new(),
         linked: HashSet::new(),
+        used_properties: HashSet::new(),
     };
     checker.file();
     if profile.is_some() {
@@ -330,9 +333,10 @@ impl<'a> Checker<'a> {
             }
             self.object(&object, 0);
         }
-        self.associated(&root);
         self.catalog(&root);
         self.pages();
+        // Only what was drawn says which lists of properties are used.
+        self.associated(&root);
         for font in std::mem::take(&mut self.fonts) {
             self.program(&font);
             if self.unicode {
@@ -721,25 +725,16 @@ impl<'a> Checker<'a> {
         if naming.is_empty() {
             return;
         }
-        let owners = self.owners(root);
+        let mut owners = self.owners(root);
+        owners.extend(&self.used_properties);
         let mut elsewhere = 0;
         for owner in &naming {
-            if !owners.contains(&identity(owner)) {
+            if owners.contains(&identity(owner)) {
+                self.link(owner);
+            } else {
                 elsewhere += 1;
                 self.fail("", "6.8", "/AF");
-                continue;
             }
-            let Some(list) = owner.get::<Array<'a>>(b"AF") else {
-                self.fail("", "6.8", "/AF");
-                continue;
-            };
-            let count = list.raw_iter().count();
-            let files = dicts(Some(list));
-            // Each one is a file, and it is inside this document.
-            if files.len() != count || files.iter().any(|file| !file.contains_key(b"EF")) {
-                self.fail("", "6.8", "/AF");
-            }
-            self.linked.extend(files.iter().map(identity));
         }
         tracing::debug!(
             naming = naming.len(),
@@ -749,9 +744,42 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// The files in the list of something that may have one. Each one is a file, and it is inside
+    /// this document.
+    fn link(&mut self, owner: &Dict<'_>) {
+        let list = owner.get::<Array<'_>>(b"AF");
+        let count = list.as_ref().map(|list| list.raw_iter().count());
+        let files = dicts(list);
+        let inside = |file: &Dict<'_>| {
+            let data = file.get::<Dict<'_>>(b"EF");
+            data.is_some_and(|data| !streams(&data).is_empty())
+        };
+        if count == Some(files.len()) && files.iter().all(inside) {
+            self.linked.extend(files.iter().map(identity));
+        } else {
+            self.fail("", "6.8", "/AF");
+        }
+    }
+
+    /// Something on a page is marked with these properties: a list with a name, or one that is
+    /// written there itself.
+    fn marked(&mut self, properties: &Object<'_>, place: &Place<'_, 'a>) {
+        if self.part != 3 {
+            return;
+        }
+        match properties {
+            Object::Name(name) => {
+                let list = place.resources.properties.get::<Dict<'a>>(name);
+                self.used_properties.extend(list.as_ref().map(identity));
+            }
+            Object::Dict(list) if list.contains_key(b"AF") => self.link(list),
+            _ => {}
+        }
+    }
+
     /// The parts of the document that files can belong to: the document, its pages and their
-    /// notes, the pictures and forms that these lead to, the lists of properties for marked
-    /// content, and the parts of its structure. What nothing leads to is not among them.
+    /// notes, the pictures and forms that these lead to, and the parts of its structure. What
+    /// nothing leads to is not among them. The lists of properties are found where they are used.
     fn owners(&self, root: &Dict<'a>) -> HashSet<Id> {
         let mut owners = HashSet::from([identity(root)]);
         let mut drawings: Vec<Stream<'a>> = Vec::new();
@@ -792,7 +820,6 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 drawings.extend(streams(&list.x_objects));
-                owners.extend(inner_dicts(&list.properties).iter().map(identity));
                 // The letters of a font can be drawings.
                 let fonts = inner_dicts(&list.fonts);
                 named.extend(fonts.iter().filter_map(resources_of));
@@ -1180,11 +1207,16 @@ impl<'a> Checker<'a> {
                         self.image(stream.dict(), place, state);
                     }
                 }
+                b"BDC" | b"DP" => {
+                    if let Some(properties) = last {
+                        self.marked(properties, place);
+                    }
+                }
                 END => ended = true,
                 b"w" | b"J" | b"j" | b"M" | b"d" | b"i" | b"cm" | b"m" | b"l" | b"c" | b"v"
                 | b"y" | b"h" | b"re" | b"n" | b"W" | b"W*" | b"BT" | b"ET" | b"Tc" | b"Tw"
                 | b"Tz" | b"TL" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*" | b"d0" | b"d1" | b"SC"
-                | b"sc" | b"MP" | b"DP" | b"BMC" | b"BDC" | b"EMC" | b"BX" | b"EX" => {}
+                | b"sc" | b"MP" | b"BMC" | b"EMC" | b"BX" | b"EX" => {}
                 _ => self.fail("6.2.10", "6.2.2", "operator"),
             }
         }
@@ -1761,8 +1793,8 @@ impl<'a> Checker<'a> {
             return;
         }
         // Its bytes are cut into codes by a table that is not here, so nobody can say whether they
-        // are codes at all.
-        if listed && map.is_none() && font.units.is_none() && font.shown {
+        // are codes at all, or codes that the map of the font has.
+        if listed && font.units.is_none() && font.shown {
             self.unread = true;
         }
         let is_part = map.as_ref().is_some_and(|map| map.is_part);
@@ -2016,9 +2048,9 @@ fn is_letter(name: &[u8]) -> Option<bool> {
             let (letters, more) = rest.as_chunks::<4>();
             return Some(more.is_empty() && letters.iter().all(|code| letter(code)));
         }
-        // One letter, with no more digits than it needs.
+        // One letter, which can have zeros before it.
         [b'u', rest @ ..] if (4..=6).contains(&rest.len()) && hex(rest) => {
-            return Some((rest.len() == 4 || rest[0] != b'0') && letter(rest));
+            return Some(letter(rest));
         }
         _ => {}
     }
@@ -2086,7 +2118,7 @@ impl Profile {
 }
 
 /// How many numbers a colour of this space has. `None` for one that can't stand for the colours of
-/// a device: that is only done here by what was measured, or by the device itself.
+/// a device: ISO 32000 leaves out Lab, Indexed and Pattern.
 fn components(space: &Object<'_>) -> Option<usize> {
     let items: Vec<Object<'_>> = match space {
         Object::Name(_) => vec![space.clone()],
@@ -2097,7 +2129,7 @@ fn components(space: &Object<'_>) -> Option<usize> {
         return None;
     };
     match kind.as_ref() {
-        b"DeviceGray" | b"CalGray" => Some(1),
+        b"DeviceGray" | b"CalGray" | b"Separation" => Some(1),
         b"DeviceRGB" | b"CalRGB" => Some(3),
         b"DeviceCMYK" => Some(4),
         b"ICCBased" => match items.get(1)? {
@@ -2107,6 +2139,10 @@ fn components(space: &Object<'_>) -> Option<usize> {
                 4.0 => Some(4),
                 _ => None,
             },
+            _ => None,
+        },
+        b"DeviceN" => match items.get(1)? {
+            Object::Array(names) => Some(names.raw_iter().count()),
             _ => None,
         },
         _ => None,

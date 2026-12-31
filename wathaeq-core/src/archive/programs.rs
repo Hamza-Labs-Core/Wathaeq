@@ -94,7 +94,7 @@ fn sfnt_at(data: &[u8], start: usize) -> Option<Outlines> {
         }
         Outlines::Cff => match table(b"CFF ") {
             Some(program) => cff(program),
-            None => table(b"CFF2").is_some_and(cff2),
+            None => table(b"CFF2").is_some_and(|program| cff2(program, letters)),
         },
     };
     right.then_some(outlines)
@@ -146,8 +146,10 @@ pub(super) fn cff(data: &[u8]) -> bool {
             return None;
         }
         for top in tops {
-            let at = usize::try_from(letters_of(top, false)?).ok()?;
-            if at == 0 || index(data, at, false)?.0.is_empty() {
+            if index(data, places(top, false)?.letters?, false)?
+                .0
+                .is_empty()
+            {
                 return None;
             }
         }
@@ -157,8 +159,9 @@ pub(super) fn cff(data: &[u8]) -> bool {
 }
 
 /// The second version of a compact font, which is only inside a font with tables: the facts about
-/// it, a list that all of its parts share, and its letters.
-fn cff2(data: &[u8]) -> bool {
+/// it, a list that all of its parts share, as many letters as the tables say, and its fonts. When
+/// it has more than one of them, something says which letter is from which.
+fn cff2(data: &[u8], letters: usize) -> bool {
     let read = || -> Option<bool> {
         let &[2, 0, start, ..] = data else {
             return None;
@@ -168,26 +171,57 @@ fn cff2(data: &[u8]) -> bool {
         }
         let top = part(data, usize::from(start), u16_at(data, 3)?)?;
         index(data, usize::from(start) + top.len(), true)?;
-        let at = usize::try_from(letters_of(top, true)?).ok()?;
-        Some(at != 0 && !index(data, at, true)?.0.is_empty())
+        let places = places(top, true)?;
+        let (drawn, _) = index(data, places.letters?, true)?;
+        let (fonts, _) = index(data, places.fonts?, true)?;
+        let chosen = fonts.len() == 1 || places.choice.is_some_and(|at| at < data.len());
+        Some(drawn.len() == letters && !fonts.is_empty() && chosen)
     };
     read() == Some(true)
 }
 
-/// Where the letters begin, from the list of facts about a compact font. The second version of it
-/// has one more fact.
-fn letters_of(mut facts: &[u8], second: bool) -> Option<i32> {
+/// Where the parts of a compact font begin. Nothing begins at zero, where the font itself does.
+#[derive(Default)]
+struct Places {
+    letters: Option<usize>,
+    /// The fonts that it is made of.
+    fonts: Option<usize>,
+    /// Which of them each letter is from.
+    choice: Option<usize>,
+}
+
+/// Reads the list of facts about a compact font. The second version of it has one more fact.
+fn places(mut facts: &[u8], second: bool) -> Option<Places> {
+    let place = |number: Option<i32>| {
+        let at = usize::try_from(number?).ok()?;
+        (at > 0).then_some(at)
+    };
+    // The number before the name of a fact belongs to that fact only.
     let mut last = None;
-    let mut found = None;
+    let mut found = Places::default();
     while let Some((&first, rest)) = facts.split_first() {
         let skip = match first {
             17 => {
-                found = last;
+                found.letters = place(last.take());
                 0
             }
-            12 => 1,
-            0..=21 => 0,
-            24 if second => 0,
+            12 => {
+                let number = last.take();
+                match rest.first()? {
+                    36 => found.fonts = place(number),
+                    37 => found.choice = place(number),
+                    _ => {}
+                }
+                1
+            }
+            0..=21 => {
+                last = None;
+                0
+            }
+            24 if second => {
+                last = None;
+                0
+            }
             28 => {
                 last = Some(i32::from(i16::from_be_bytes(
                     rest.get(..2)?.try_into().ok()?,
@@ -220,7 +254,7 @@ fn letters_of(mut facts: &[u8], second: bool) -> Option<i32> {
         };
         facts = rest.get(skip..)?;
     }
-    found
+    Some(found)
 }
 
 /// A Type 1 program, with the lengths of its three parts as the file says them.
@@ -274,24 +308,95 @@ pub(super) fn type1(data: &[u8], lengths: [Option<f64>; 3]) -> bool {
 }
 
 /// What a tag of a colour profile has begins with its kind and four empty bytes. For the tags that
-/// are needed here, the kind is one of those they may have, with the bytes that this kind has at
-/// least. The numbers in it are not looked at.
+/// are needed here, the kind is one of those they may have, and all of it is there.
 fn is_typed(name: &[u8; 4], tag: &[u8]) -> bool {
     let &[a, b, c, d, 0, 0, 0, 0, ..] = tag else {
         return false;
     };
-    let kinds: &[(&[u8; 4], usize)] = match name {
-        b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" => &[(b"XYZ ", 20)],
-        b"rTRC" | b"gTRC" | b"bTRC" | b"kTRC" => &[(b"curv", 12), (b"para", 12)],
-        b"desc" => &[(b"desc", 12), (b"mluc", 16)],
-        b"cprt" => &[(b"text", 8), (b"mluc", 16)],
-        b"A2B0" => &[(b"mft1", 48), (b"mft2", 52), (b"mAB ", 32)],
+    let kinds: &[&[u8; 4]] = match name {
+        b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" => &[b"XYZ "],
+        b"rTRC" | b"gTRC" | b"bTRC" | b"kTRC" => &[b"curv", b"para"],
+        b"desc" => &[b"desc", b"mluc"],
+        b"cprt" => &[b"text", b"mluc"],
+        b"A2B0" => &[b"mft1", b"mft2", b"mAB "],
         _ => return true,
     };
     let kind = [a, b, c, d];
-    kinds
-        .iter()
-        .any(|(known, least)| **known == kind && tag.len() >= *least)
+    kinds.contains(&&kind) && is_whole(&kind, tag) == Some(true)
+}
+
+/// As much of a tag is there as its own counts ask for. What the numbers in it say is not looked
+/// at. None when a count itself is missing, or can't be right.
+fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
+    let byte = |at: usize| tag.get(at).map(|b| usize::from(*b));
+    let whole = match kind {
+        b"XYZ " => tag.len() >= 20,
+        b"text" => tag.len() >= 8,
+        b"curv" => u32_at(tag, 8)?.checked_mul(2)?.checked_add(12)? <= tag.len(),
+        b"desc" => u32_at(tag, 8)?.checked_add(12)? <= tag.len(),
+        b"para" => {
+            let numbers = match u16_at(tag, 8)? {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return None,
+            };
+            u16_at(tag, 10)? == 0 && 12 + numbers * 4 <= tag.len()
+        }
+        // A text for each language, with a list of where they are.
+        b"mluc" => {
+            let (count, size) = (u32_at(tag, 8)?, u32_at(tag, 12)?);
+            if count == 0 || size < 12 {
+                return None;
+            }
+            let list = part(tag, 16, count.checked_mul(size)?)?;
+            let inside = |entry: &[u8]| {
+                let place = u32_at(entry, 8).zip(u32_at(entry, 4));
+                place.is_some_and(|(at, size)| {
+                    at >= 16 + list.len() && part(tag, at, size).is_some()
+                })
+            };
+            list.chunks_exact(size).all(inside)
+        }
+        // A curve for each colour, a table of all of them together, and a curve for each colour
+        // that comes out.
+        b"mft1" | b"mft2" => {
+            let (colours, others, points) = (byte(8)?, byte(9)?, byte(10)?);
+            if colours == 0 || others == 0 || points == 0 || byte(11)? != 0 {
+                return None;
+            }
+            let colours_of_table = u32::try_from(colours).ok()?;
+            let table = points.checked_pow(colours_of_table)?.checked_mul(others)?;
+            let (table, rest) = if kind == b"mft1" {
+                (table, 48 + 256 * (colours + others))
+            } else {
+                let (before, after) = (u16_at(tag, 48)?, u16_at(tag, 50)?);
+                if !(2..=4096).contains(&before) || !(2..=4096).contains(&after) {
+                    return None;
+                }
+                let curves = colours * before + others * after;
+                (table.checked_mul(2)?, 52 + 2 * curves)
+            };
+            table.checked_add(rest)? <= tag.len()
+        }
+        // The curves of what comes out have to be there. The matrix, the curves before it, the
+        // table, and the curves before that need not.
+        b"mAB " => {
+            if byte(8)? == 0 || byte(9)? == 0 || u16_at(tag, 10)? != 0 {
+                return None;
+            }
+            let inside = |at: usize, least: usize| at >= 32 && part(tag, at, least).is_some();
+            let more = [(16, 48), (20, 1), (24, 20), (28, 1)];
+            inside(u32_at(tag, 12)?, 1)
+                && more.into_iter().all(|(entry, least)| {
+                    u32_at(tag, entry).is_some_and(|at| at == 0 || inside(at, least))
+                })
+        }
+        _ => false,
+    };
+    Some(whole)
 }
 
 /// The facts of an ICC profile that matter for the file it is in.
