@@ -1580,6 +1580,123 @@ fn the_tables_of_a_font_hold_what_they_say() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A compact font of the second version with two fonts and four letters, and this at its end to
+/// say which letter is from which.
+fn chosen(choice: &[u8]) -> Vec<u8> {
+    let mut font: Vec<u8> = vec![2, 0, 5, 0, 14];
+    font.extend([28, 0, 23, 17, 28, 0, 37, 12, 36, 28, 0, 51, 12, 37]);
+    font.extend([0; 4]);
+    font.extend([0, 0, 0, 4, 1, 1, 2, 3, 4, 5, 21, 21, 21, 21]);
+    font.extend([0, 0, 0, 2, 1, 1, 4, 7, 139, 139, 18, 139, 139, 18]);
+    assert_eq!(font.len(), 51);
+    font.extend(choice);
+    font
+}
+
+#[test]
+fn each_letter_of_a_compact_font_is_from_one_of_its_fonts() {
+    let cases: &[(&str, &[u8], bool)] = &[
+        ("0", &[0, 0, 1, 1, 0], true),
+        ("0, one letter less", &[0, 0, 1, 1], false),
+        ("0, a third font", &[0, 0, 1, 2, 0], false),
+        ("3", &[3, 0, 2, 0, 0, 0, 0, 2, 1, 0, 4], true),
+        ("3, one range", &[3, 0, 1, 0, 0, 1, 0, 4], true),
+        ("3, no range", &[3, 0, 0, 0, 4], false),
+        ("3, a later start", &[3, 0, 1, 0, 1, 0, 0, 4], false),
+        ("3, twice", &[3, 0, 2, 0, 0, 0, 0, 0, 1, 0, 4], false),
+        (
+            "3, back",
+            &[3, 0, 3, 0, 0, 0, 0, 2, 1, 0, 1, 0, 0, 4],
+            false,
+        ),
+        (
+            "3, past the letters",
+            &[3, 0, 2, 0, 0, 0, 0, 4, 1, 0, 4],
+            false,
+        ),
+        ("3, a third font", &[3, 0, 2, 0, 0, 0, 0, 2, 2, 0, 4], false),
+        ("3, an early end", &[3, 0, 2, 0, 0, 0, 0, 2, 1, 0, 3], false),
+        ("3, a late end", &[3, 0, 2, 0, 0, 0, 0, 2, 1, 0, 5], false),
+        ("3, no end", &[3, 0, 2, 0, 0, 0, 0, 2, 1, 0], false),
+        ("3, half a range", &[3, 0, 2, 0, 0, 0, 0, 2], false),
+        (
+            "4",
+            &[
+                4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 4,
+            ],
+            true,
+        ),
+        (
+            "4, one byte for a font",
+            &[4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 4],
+            false,
+        ),
+        ("4, no range", &[4, 0, 0, 0, 0, 0, 0, 0, 4], false),
+        (
+            "4, a later start",
+            &[4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 4],
+            false,
+        ),
+        (
+            "4, twice",
+            &[
+                4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4,
+            ],
+            false,
+        ),
+        (
+            "4, past the letters",
+            &[
+                4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 4,
+            ],
+            false,
+        ),
+        (
+            "4, a font with a high number",
+            &[
+                4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 4,
+            ],
+            false,
+        ),
+        (
+            "4, another end",
+            &[
+                4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 5,
+            ],
+            false,
+        ),
+        (
+            "4, half an end",
+            &[4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0],
+            false,
+        ),
+        (
+            "4, more ranges than bytes",
+            &[4, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+            false,
+        ),
+        ("another way", &[1, 0, 1, 1, 0], false),
+        ("nothing", &[], false),
+    ];
+    let mut wrong = Vec::new();
+    for &(what, choice, passes) in cases {
+        let mut file = File::new(2, 'B');
+        let program = second(&chosen(choice), 4);
+        let entries = "/Subtype /OpenType";
+        printed(&mut file, "Type1", "FontFile3", entries, &program);
+        let found = verdict(&file);
+        let right = if passes {
+            found == Check::Passed("2b".into())
+        } else {
+            breaks(&found, "6.2.11.4.1")
+        };
+        if !right {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The colour profile with these bytes written over.
 fn profiled(at: usize, bytes: &[u8]) -> Vec<u8> {
     let mut icc = ICC.to_vec();
@@ -1636,6 +1753,33 @@ fn retagged(name: &[u8; 4], new: &[u8; 4], tagged: &[u8]) -> Vec<u8> {
     icc
 }
 
+/// Three colours to three others by all of the parts that there can be: the last curves at 32, a
+/// matrix at 68, the curves before it at 116, a table at 164, and the first curves at 208.
+fn mixed() -> Vec<u8> {
+    let mut out = tagged(b"mAB ", &[3, 3, 0, 0], 32);
+    for (entry, at) in [(15, 32), (19, 68), (23, 116), (27, 164), (31, 208)] {
+        out[entry] = at;
+    }
+    for _ in 0..3 {
+        out.extend(tagged(b"curv", &[], 12));
+    }
+    out.extend([0; 48]);
+    for _ in 0..3 {
+        out.extend(tagged(b"para", &[], 16));
+    }
+    // Two points for each colour, and one byte for each of the 24 numbers.
+    let mut table = vec![0; 44];
+    table[..3].fill(2);
+    table[16] = 1;
+    out.extend(table);
+    // One number, and two empty bytes before the next curve.
+    for _ in 0..3 {
+        out.extend(tagged(b"curv", &[0, 0, 0, 1], 16));
+    }
+    out.truncate(254);
+    out
+}
+
 /// What a tag has: its kind, four empty bytes, these bytes, and zeros up to this size.
 fn tagged(kind: &[u8; 4], begins: &[u8], size: usize) -> Vec<u8> {
     let mut out = [&kind[..], &[0; 4], begins].concat();
@@ -1688,7 +1832,9 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
     for (name, size) in [
         (b"desc", 12),
         (b"desc", 16),
+        (b"desc", 94),
         (b"cprt", 7),
+        (b"cprt", 8),
         (b"wtpt", 19),
         (b"rXYZ", 12),
         (b"rTRC", 12),
@@ -1716,11 +1862,11 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
         table.extend(after);
         table[8..].to_vec()
     };
-    // The place of the last curves, the matrix, the curves before it, the table, and the first
-    // curves.
-    let parts = |places: [u8; 5]| {
-        let places = places.into_iter().flat_map(|at| [0, 0, 0, at]);
-        [3, 3, 0, 0].into_iter().chain(places).collect::<Vec<u8>>()
+    // A description without a word, which says that this much of it is in a script of its own.
+    let script = |count: u8| {
+        let mut begins = vec![0; 15];
+        begins[14] = count;
+        begins
     };
     // The name, the kind, how it begins, its size, and whether all of it is there.
     let (xyz, curve, words, table) = (b"wtpt", b"rTRC", b"desc", b"A2B0");
@@ -1745,8 +1891,34 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
         (curve, b"para", vec![0, 4], 39, false),
         (curve, b"para", vec![0, 5], 80, false),
         (curve, b"para", vec![0, 0, 0, 1], 16, false),
-        (words, b"desc", vec![0, 0, 0, 1], 13, true),
-        (words, b"desc", vec![0, 0, 0, 2], 13, false),
+        (words, b"desc", vec![], 90, true),
+        (words, b"desc", vec![], 89, false),
+        (words, b"desc", vec![0, 0, 0, 1], 91, true),
+        (words, b"desc", vec![0, 0, 0, 1], 90, false),
+        (words, b"desc", vec![0, 0, 0, 1], 13, false),
+        (
+            words,
+            b"desc",
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            92,
+            true,
+        ),
+        (
+            words,
+            b"desc",
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            91,
+            false,
+        ),
+        (
+            words,
+            b"desc",
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255],
+            120,
+            false,
+        ),
+        (words, b"desc", script(67), 90, true),
+        (words, b"desc", script(68), 90, false),
         (words, b"desc", vec![255; 4], 40, false),
         (words, b"mluc", one.to_vec(), 30, true),
         (words, b"mluc", one.to_vec(), 29, false),
@@ -1756,7 +1928,10 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
         (words, b"mluc", text(7, 11).to_vec(), 30, false),
         (words, b"mluc", text(19, 27).to_vec(), 30, false),
         (words, b"mluc", text(16, 255).to_vec(), 30, false),
-        (b"cprt", b"text", vec![], 8, true),
+        (b"cprt", b"text", vec![], 9, true),
+        (b"cprt", b"text", vec![65, 66], 11, true),
+        (b"cprt", b"text", vec![], 8, false),
+        (b"cprt", b"text", vec![65, 66], 10, false),
         (table, b"mft1", small.to_vec(), 1608, true),
         (table, b"mft1", small.to_vec(), 1607, false),
         (table, b"mft1", vec![], 48, false),
@@ -1771,19 +1946,6 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
         (table, b"mft2", deep([0, 1], [0, 2]), 124, false),
         (table, b"mft2", deep([0, 2], [0, 1]), 124, false),
         (table, b"mft2", deep([16, 1], [0, 2]), 40_000, false),
-        (table, b"mAB ", parts([32, 0, 0, 0, 0]), 33, true),
-        (table, b"mAB ", parts([32, 0, 0, 0, 0]), 32, false),
-        (table, b"mAB ", parts([0, 0, 0, 0, 0]), 60, false),
-        (table, b"mAB ", parts([31, 0, 0, 0, 0]), 60, false),
-        (table, b"mAB ", parts([32, 40, 88, 90, 120]), 121, true),
-        (table, b"mAB ", parts([32, 40, 88, 90, 120]), 120, false),
-        (table, b"mAB ", parts([32, 40, 0, 0, 0]), 87, false),
-        (table, b"mAB ", parts([32, 0, 60, 0, 0]), 60, false),
-        (table, b"mAB ", parts([32, 0, 0, 40, 0]), 59, false),
-        (table, b"mAB ", parts([32, 0, 0, 31, 0]), 60, false),
-        (table, b"mAB ", vec![0, 3, 0, 0, 0, 0, 0, 32], 60, false),
-        (table, b"mAB ", vec![3, 3, 0, 1, 0, 0, 0, 32], 60, false),
-        (table, b"mBA ", parts([32, 0, 0, 0, 0]), 60, false),
     ] {
         // The table is there instead of the curves.
         let old = if name == table { b"rXYZ" } else { name };
@@ -1793,6 +1955,82 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
         let what = format!("{name} as {kind} with {begins:?} and {size} bytes");
         check(what, icc, passes);
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_table_of_curves_in_a_colour_profile_has_all_of_its_parts() {
+    let found = |tag: &[u8]| {
+        let mut file = File::new(2, 'B');
+        file.icc = retagged(b"rXYZ", b"A2B0", tag);
+        verdict(&file)
+    };
+    let passed = Check::Passed("2b".into());
+    let whole = mixed();
+    assert_eq!(found(&whole), passed);
+    let mut wrong = Vec::new();
+    for (what, at, byte, passes) in [
+        ("no matrix", 19, 0, true),
+        ("no curves before it", 23, 0, true),
+        ("no table", 27, 0, true),
+        ("no first curves", 31, 0, true),
+        ("two colours", 8, 2, true),
+        ("another kind", 1, b'B', false),
+        ("no colours", 8, 0, false),
+        ("four colours", 8, 4, false),
+        ("17 colours", 8, 17, false),
+        ("no other colours", 9, 0, false),
+        ("four other colours", 9, 4, false),
+        ("17 other colours", 9, 17, false),
+        ("something in an empty place", 11, 1, false),
+        ("no last curves", 15, 0, false),
+        ("last curves in the head", 15, 31, false),
+        ("last curves elsewhere", 15, 36, false),
+        ("a matrix in the head", 19, 31, false),
+        ("a matrix past the end", 19, 207, false),
+        ("curves in the head", 23, 31, false),
+        ("curves elsewhere", 23, 120, false),
+        ("a table in the head", 27, 31, false),
+        ("a table past the end", 27, 235, false),
+        ("first curves past the end", 31, 224, false),
+        ("a curve of another kind", 32, b'x', false),
+        ("a curve without its empty bytes", 39, 1, false),
+        ("a curve that covers the next one", 43, 1, false),
+        ("a curve past the end", 67, 255, false),
+        ("a kind of curve that is not known", 125, 5, false),
+        ("a curve with another empty place", 127, 1, false),
+        ("a longer kind of curve", 125, 1, false),
+        ("no points", 165, 0, false),
+        ("more points than numbers", 165, 255, false),
+        ("no size of a number", 180, 0, false),
+        ("a size of three bytes", 180, 3, false),
+        ("a table with an empty place", 181, 1, false),
+        ("one number more in the last curve", 251, 2, false),
+    ] {
+        let mut tag = whole.clone();
+        tag[at] = byte;
+        let found = found(&tag);
+        let right = if passes {
+            found == passed
+        } else {
+            breaks(&found, "6.2.3")
+        };
+        if !right {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
+    for size in [12, 32, 60, 100, 160, 200, 253] {
+        let found = found(&whole[..size]);
+        if !breaks(&found, "6.2.3") {
+            wrong.push(format!("{size} bytes: {found:?}"));
+        }
+    }
+    // The last curves alone.
+    let mut alone = whole[..68].to_vec();
+    for entry in [19, 23, 27, 31] {
+        alone[entry] = 0;
+    }
+    assert_eq!(found(&alone), passed);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -1884,6 +2122,142 @@ fn colours_that_stand_for_those_of_a_device_have_to_fit() {
             ));
         }),
     ]);
+}
+
+#[test]
+fn inks_say_what_they_look_like_in_other_colours() {
+    let black = |function: &str| format!("[/Separation /Black /DeviceRGB {function}]");
+    let two = |function: &str| format!("[/DeviceN [/Cyan /Black] /DeviceRGB {function}]");
+    let one = "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0 0] /N 1 >>";
+    let range = "/Range [0 1 0 1 0 1]";
+    let nothing = "/FunctionType 4 /Domain [0 1]";
+    let mut wrong = Vec::new();
+    // The colour, the entries of the function in object 8, and whether they fit together.
+    for (what, space, entries, passes) in [
+        ("powers", black(one), String::new(), true),
+        (
+            "parts",
+            black(&format!(
+                "<< /FunctionType 3 /Domain [0 1] /Functions [{one}] /Bounds [] /Encode [0 1] >>"
+            )),
+            String::new(),
+            true,
+        ),
+        ("a program", black("8 0 R"), MIX_ONE.into(), true),
+        (
+            "samples",
+            black("8 0 R"),
+            format!("/FunctionType 0 /Domain [0 1] {range} /Size [1] /BitsPerSample 8"),
+            true,
+        ),
+        (
+            "two inks",
+            two("8 0 R"),
+            format!("/FunctionType 4 /Domain [0 1 0 1] {range}"),
+            true,
+        ),
+        ("no function", black(""), String::new(), false),
+        ("no function of two", two(""), String::new(), false),
+        (
+            "one that is not there",
+            black("99 0 R"),
+            String::new(),
+            false,
+        ),
+        ("a name", black("/Identity"), String::new(), false),
+        ("a number", black("1"), String::new(), false),
+        (
+            "a program that is none",
+            black("<< /FunctionType 4 /Domain [0 1] >>"),
+            String::new(),
+            false,
+        ),
+        (
+            "a kind that is not there",
+            black("8 0 R"),
+            format!("/FunctionType 1 /Domain [0 1] {range}"),
+            false,
+        ),
+        (
+            "no kind",
+            black("8 0 R"),
+            format!("/Domain [0 1] {range}"),
+            false,
+        ),
+        ("no range", black("8 0 R"), nothing.into(), false),
+        (
+            "an empty range",
+            black("8 0 R"),
+            format!("{nothing} /Range []"),
+            false,
+        ),
+        (
+            "half a range",
+            black("8 0 R"),
+            format!("{nothing} /Range [0 1 0]"),
+            false,
+        ),
+        (
+            "a range that goes back",
+            black("8 0 R"),
+            format!("{nothing} /Range [0 1 1 0 0 1]"),
+            false,
+        ),
+        (
+            "no domain",
+            black("8 0 R"),
+            format!("/FunctionType 4 {range}"),
+            false,
+        ),
+        (
+            "a domain for two",
+            black("8 0 R"),
+            format!("/FunctionType 4 /Domain [0 1 0 1] {range}"),
+            false,
+        ),
+        ("a domain for one", two("8 0 R"), MIX_ONE.into(), false),
+        (
+            "a domain that goes back",
+            black("8 0 R"),
+            format!("/FunctionType 4 /Domain [1 0] {range}"),
+            false,
+        ),
+        (
+            "a domain with a name",
+            black("8 0 R"),
+            format!("/FunctionType 4 /Domain [0 /A 1] {range}"),
+            false,
+        ),
+        (
+            "an ink without a name",
+            format!("[/Separation (Black) /DeviceRGB {one}]"),
+            String::new(),
+            false,
+        ),
+        (
+            "no inks",
+            format!("[/DeviceN [] /DeviceRGB {one}]"),
+            String::new(),
+            false,
+        ),
+    ] {
+        for (part, clause) in [(1, "6.2.3.2"), (2, "6.2.4.2"), (3, "6.2.4.2")] {
+            let mut file = File::new(part, 'B');
+            file.resources += &format!("/ColorSpace << /C {space} >>");
+            file.content = "/C cs 0 0 9 9 re f".into();
+            file.more.push(stream(&entries, "{ dup dup }"));
+            let found = verdict(&file);
+            let right = if passes {
+                found == Check::Passed(format!("{part}b"))
+            } else {
+                breaks(&found, clause)
+            };
+            if !right {
+                wrong.push(format!("{what}, part {part}: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -2055,7 +2429,7 @@ fn files_belong_only_to_some_parts_of_the_document() {
     const IMAGE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
                          /ColorSpace /DeviceGray /BitsPerComponent 8";
     // Object 8 is the file. What is added here begins with object 10.
-    let cases: [(&str, bool, fn(&mut File)); 24] = [
+    let cases: [(&str, bool, fn(&mut File)); 33] = [
         ("the document", true, |f| f.catalog += " /AF [8 0 R]"),
         ("a page", true, |f| f.page += "/AF [8 0 R]"),
         ("a picture", true, |f| {
@@ -2091,10 +2465,46 @@ fn files_belong_only_to_some_parts_of_the_document() {
             f.resources += "/Properties << /P << /AF [8 0 R] >> >>";
             f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
         }),
-        ("a list of properties for one point", true, |f| {
+        ("a list of properties for one point", false, |f| {
             f.resources += "/Properties << /P 10 0 R >>";
             f.content = "/AF /P DP 0 0 9 9 re f".into();
             f.more.push(b"<< /AF [8 0 R] >>".to_vec());
+        }),
+        ("a list of properties for another mark", false, |f| {
+            f.resources += "/Properties << /P << /AF [8 0 R] >> >>";
+            f.content = "/Span /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        // The name can also be that of the file, or of the files.
+        ("a file with a name", true, |f| {
+            f.resources += "/Properties << /P 8 0 R >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("files with a name", true, |f| {
+            f.resources += "/Properties << /P [8 0 R] >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("files with a name and a number", true, |f| {
+            f.resources += "/Properties << /P 10 0 R >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+            f.more.push(b"[8 0 R]".to_vec());
+        }),
+        ("no files with a name", false, |f| {
+            f.resources += "/Properties << /P [] >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("a page between the files", false, |f| {
+            f.resources += "/Properties << /P [8 0 R 3 0 R] >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("properties without files", false, |f| {
+            f.resources += "/Properties << /P << /MCID 0 >> >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("a name that is not there", false, |f| {
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("properties without files in the drawing", false, |f| {
+            f.content = "/AF << /MCID 0 >> BDC 0 0 9 9 re f EMC".into();
         }),
         ("a list of properties in a form", true, |f| {
             f.resources += "/XObject << /X 10 0 R >>";
@@ -2175,6 +2585,16 @@ fn files_belong_only_to_some_parts_of_the_document() {
         if found != expected {
             wrong.push(format!("{what}: {found:?}"));
         }
+    }
+    // A form that has no names itself can't take those of the page.
+    let mut file = File::new(3, 'B');
+    file.attach("/AFRelationship /Data", MODIFIED, b"canary");
+    file.resources += "/XObject << /X 10 0 R >> /Properties << /P [8 0 R] >>";
+    file.content = "/X Do".into();
+    file.more.push(stream(FORM, "/AF /P BDC 0 0 9 9 re f EMC"));
+    let found = verdict(&file);
+    if !breaks(&found, "6.2.2") {
+        wrong.push(format!("the names of the page: {found:?}"));
     }
     // A drawing can't point to anything by its number, so this one can't be read.
     let mut file = File::new(3, 'B');
