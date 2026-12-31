@@ -1992,7 +1992,10 @@ fn a_table_of_curves_in_a_colour_profile_has_all_of_its_parts() {
     assert_eq!(found(&whole), passed);
     let mut wrong = Vec::new();
     for (what, at, byte, passes) in [
-        ("two colours", 8, 2, true),
+        // The table has points for three.
+        ("two colours", 8, 2, false),
+        ("points for a colour more", 167, 1, false),
+        ("points for the last colour", 179, 1, false),
         // A matrix is always for three.
         ("two other colours", 9, 2, false),
         ("another kind", 1, b'B', false),
@@ -2043,6 +2046,30 @@ fn a_table_of_curves_in_a_colour_profile_has_all_of_its_parts() {
         let found = found(&whole[..size]);
         if !breaks(&found, "6.2.3") {
             wrong.push(format!("{size} bytes: {found:?}"));
+        }
+    }
+    // Only a table makes three colours of two.
+    let cases: [(&[usize], bool); 4] = [
+        (&[], true),
+        (&[19, 23], true),
+        (&[27, 31], false),
+        (&[19, 23, 27, 31], false),
+    ];
+    for (gone, passes) in cases {
+        let mut tag = whole.clone();
+        tag[8] = 2;
+        tag[166] = 0;
+        for entry in gone {
+            tag[*entry] = 0;
+        }
+        let found = found(&tag);
+        let right = if passes {
+            found == passed
+        } else {
+            breaks(&found, "6.2.3")
+        };
+        if !right {
+            wrong.push(format!("two colours, without {gone:?}: {found:?}"));
         }
     }
     // The matrix is there with the curves before it, and the table with those before that. Each
@@ -2332,20 +2359,23 @@ fn what_inks_become_has_a_number_for_each_colour() {
     let samples = |more: &str| format!("/FunctionType 0 /Domain [0 1] {more}");
     let range = "/Range [0 1 0 1 0 1]";
     let sized = format!("{range} /Size [2] /BitsPerSample 8");
+    // The function in object 8 has these entries and this data. Object 9 is a profile with three
+    // colours, and object 10 a function that is made of itself.
+    let painted = |part: u8, space: &str, entries: &str, data: &[u8]| {
+        let mut file = File::new(part, 'B');
+        file.resources += &format!("/ColorSpace << /C {space} >>");
+        file.content = "/C cs 0 0 9 9 re f /C cs 0 0 9 9 re f".into();
+        file.more = vec![
+            stream(entries, data),
+            stream("/N 3", ICC),
+            joined("10 0 R", "/Bounds [] /Encode [0 1]").into_bytes(),
+        ];
+        verdict(&file)
+    };
     let mut wrong = Vec::new();
-    // The colour, whether it fits, and the entries of the function in object 8. Object 9 is a
-    // profile with three colours, and object 10 a function that is made of itself.
-    let mut check = |what: &str, space: String, entries: &str, passes: bool| {
+    let mut check_data = |what: &str, space: &str, entries: &str, data: &[u8], passes: bool| {
         for (part, clause) in [(1, "6.2.3.4"), (2, "6.2.4.4"), (3, "6.2.4.4")] {
-            let mut file = File::new(part, 'B');
-            file.resources += &format!("/ColorSpace << /C {space} >>");
-            file.content = "/C cs 0 0 9 9 re f".into();
-            file.more = vec![
-                stream(entries, "{ dup dup }"),
-                stream("/N 3", ICC),
-                joined("10 0 R", "/Bounds [] /Encode [0 1]").into_bytes(),
-            ];
-            let found = verdict(&file);
+            let found = painted(part, space, entries, data);
             let right = if passes {
                 found == Check::Passed(format!("{part}b"))
             } else {
@@ -2355,6 +2385,10 @@ fn what_inks_become_has_a_number_for_each_colour() {
                 wrong.push(format!("{what}, part {part}: {found:?}"));
             }
         }
+    };
+
+    let mut check = |what: &str, space: String, entries: &str, passes: bool| {
+        check_data(what, &space, entries, b"{ dup dup }", passes);
     };
 
     // From one number to another by a power. Without its ends it goes from 0 to 1, for one colour.
@@ -2402,6 +2436,27 @@ fn what_inks_become_has_a_number_for_each_colour() {
         ("a range that is none", GRAY, "/N 1 /Range 1", false),
     ] {
         check(what, ink(space, &powers(more)), "", passes);
+    }
+
+    // Nothing is divided by zero, and a number below zero has no root.
+    for (domain, power, passes) in [
+        ("0 1", "-1", false),
+        ("-1 1", "-1", false),
+        ("-1 0", "-1", false),
+        ("-2 -1", "-1", true),
+        ("0.5 1", "-1", true),
+        ("0 1", "0", true),
+        ("-1 1", "2", true),
+        ("0 1", "0.5", true),
+        ("-1 1", "0.5", false),
+        ("-2 -1", "0.5", false),
+        ("-2 -1", "-0.5", false),
+        ("0 1", "-0.5", false),
+        ("0.5 1", "-0.5", true),
+    ] {
+        let function = format!("<< /FunctionType 2 /Domain [{domain}] /N {power} >>");
+        let what = format!("{domain} to the power of {power}");
+        check(&what, ink(GRAY, &function), "", passes);
     }
 
     // What the inks become.
@@ -2489,6 +2544,24 @@ fn what_inks_become_has_a_number_for_each_colour() {
             "/Bounds [/A] /Encode [0 1 0 1]",
             false,
         ),
+        (
+            "a bound at the start",
+            &pair,
+            "/Bounds [0] /Encode [0 1 0 1]",
+            false,
+        ),
+        (
+            "a bound at the end",
+            &pair,
+            "/Bounds [1] /Encode [0 1 0 1]",
+            false,
+        ),
+        (
+            "the same bound twice",
+            &three,
+            "/Bounds [0.5 0.5] /Encode [0 1 0 1 0 1]",
+            false,
+        ),
         ("a bound less", &pair, "/Bounds [] /Encode [0 1 0 1]", false),
         ("a bound more", &one, "/Bounds [0.5] /Encode [0 1]", false),
         ("no bounds", &one, "/Encode [0 1]", false),
@@ -2532,6 +2605,15 @@ fn what_inks_become_has_a_number_for_each_colour() {
         ),
     ] {
         check(what, rgb(&joined(functions, more)), MIX_ONE, passes);
+    }
+    // There is only one number to begin with, so there is no place for two functions.
+    for (functions, more, passes) in [
+        (&one, "/Bounds [] /Encode [0 1]", true),
+        (&pair, "/Bounds [0] /Encode [0 1 0 1]", false),
+    ] {
+        let function =
+            format!("<< /FunctionType 3 /Domain [0 0] /Functions [{functions}] {more} >>");
+        check(&format!("{more} at zero"), rgb(&function), "", passes);
     }
     check("many inside each other", rgb(&nested(8)), "", true);
     check("too many inside each other", rgb(&nested(9)), "", false);
@@ -2639,10 +2721,45 @@ fn what_inks_become_has_a_number_for_each_colour() {
     ] {
         check(what, rgb("8 0 R"), &entries, passes);
     }
-    let entries = format!("/FunctionType 0 {both} {range} /Size [2 3] /BitsPerSample 8");
-    check("samples of two inks", two("8 0 R"), &entries, true);
     let entries = format!("/FunctionType 0 {both} {range} /Size [2] /BitsPerSample 8");
     check("one size for two inks", two("8 0 R"), &entries, false);
+    let huge = "9999999999999999999";
+    let entries = format!("/FunctionType 0 {both} {range} /Size [{huge} {huge}] /BitsPerSample 32");
+    check("more samples than there are", two("8 0 R"), &entries, false);
+
+    // The samples follow each other without a gap, and all of them are there.
+    let entries = format!("/FunctionType 0 {both} {range} /Size [2 3] /BitsPerSample 8");
+    for (size, passes) in [(17, false), (18, true), (19, true)] {
+        let what = format!("two inks with {size} bytes");
+        check_data(&what, &two("8 0 R"), &entries, &vec![0; size], passes);
+    }
+    for (bits, least) in [(1, 2), (2, 3), (4, 5), (8, 9), (12, 14), (16, 18), (32, 36)] {
+        let entries = samples(&format!("{range} /Size [3] /BitsPerSample {bits}"));
+        for (size, passes) in [(least - 1, false), (least, true)] {
+            let what = format!("samples of {bits} bits with {size} bytes");
+            check_data(&what, &rgb("8 0 R"), &entries, &vec![0; size], passes);
+        }
+    }
+    // What counts is how many there are when they are unpacked.
+    let entries = samples(&format!(
+        "{range} /Size [1] /BitsPerSample 8 /Filter /ASCIIHexDecode"
+    ));
+    check_data("digits", &rgb("8 0 R"), &entries, b"000000>", true);
+    check_data("digits less", &rgb("8 0 R"), &entries, b"0000>", false);
+    // Nobody knows how many there are when they can't be read, or are elsewhere.
+    for (more, expected) in [
+        ("/Filter /DCTDecode", Check::Incomplete),
+        (
+            "/F (a)",
+            Check::Violations(vec!["6.1.7.1 (stream /F)".into()]),
+        ),
+    ] {
+        let entries = samples(&format!("{sized} {more}"));
+        let found = painted(2, &rgb("8 0 R"), &entries, b"");
+        if found != expected {
+            wrong.push(format!("{more}: {found:?}"));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
