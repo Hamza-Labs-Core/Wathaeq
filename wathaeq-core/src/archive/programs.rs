@@ -174,10 +174,44 @@ fn cff2(data: &[u8], letters: usize) -> bool {
         let places = places(top, true)?;
         let (drawn, _) = index(data, places.letters?, true)?;
         let (fonts, _) = index(data, places.fonts?, true)?;
-        let chosen = fonts.len() == 1 || places.choice.is_some_and(|at| at < data.len());
+        let chosen = match places.choice {
+            Some(at) => chooses(data, at, letters, fonts.len()) == Some(true),
+            None => fonts.len() == 1,
+        };
         Some(drawn.len() == letters && !fonts.is_empty() && chosen)
     };
     read() == Some(true)
+}
+
+/// The list that says for each letter which of the fonts it is from.
+fn chooses(data: &[u8], at: usize, letters: usize, fonts: usize) -> Option<bool> {
+    // The bytes of the count, of the first letter of a range, and of its font.
+    let (count, first, font) = match *data.get(at)? {
+        0 => {
+            let each = part(data, at + 1, letters)?;
+            return Some(each.iter().all(|font| usize::from(*font) < fonts));
+        }
+        3 => (u16_at(data, at + 1)?, 2, 1),
+        4 => (u32_at(data, at + 1)?, 4, 2),
+        _ => return None,
+    };
+    let number = |bytes: &[u8]| bytes.iter().fold(0, |n, b| (n << 8) | usize::from(*b));
+    let begins = at + 1 + first;
+    let ranges = part(data, begins, count.checked_mul(first + font)?)?;
+    let end = number(part(data, begins + ranges.len(), first)?);
+    // The first range begins with the first letter, and each one ends where the next one begins.
+    let mut next = 0;
+    let follow = ranges
+        .chunks_exact(first + font)
+        .enumerate()
+        .all(|(n, range)| {
+            let (from, font) = range.split_at(first);
+            let from = number(from);
+            let right = if n == 0 { from == 0 } else { from >= next };
+            next = from + 1;
+            right && from < letters && number(font) < fonts
+        });
+    Some(count > 0 && follow && end == letters)
 }
 
 /// Where the parts of a compact font begin. Nothing begins at zero, where the font itself does.
@@ -331,19 +365,16 @@ fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
     let byte = |at: usize| tag.get(at).map(|b| usize::from(*b));
     let whole = match kind {
         b"XYZ " => tag.len() >= 20,
-        b"text" => tag.len() >= 8,
-        b"curv" => u32_at(tag, 8)?.checked_mul(2)?.checked_add(12)? <= tag.len(),
-        b"desc" => u32_at(tag, 8)?.checked_add(12)? <= tag.len(),
-        b"para" => {
-            let numbers = match u16_at(tag, 8)? {
-                0 => 1,
-                1 => 3,
-                2 => 4,
-                3 => 5,
-                4 => 7,
-                _ => return None,
-            };
-            u16_at(tag, 10)? == 0 && 12 + numbers * 4 <= tag.len()
+        // A zero ends the text.
+        b"text" => tag.get(8..)?.contains(&0),
+        b"curv" | b"para" => curve(tag).is_some(),
+        // The same text three times: in ASCII, in Unicode, and in a script of its own, which always
+        // has 67 bytes.
+        b"desc" => {
+            let unicode = u32_at(tag, 8)?.checked_add(12)?;
+            let count = u32_at(tag, unicode.checked_add(4)?)?;
+            let script = count.checked_mul(2)?.checked_add(8)?.checked_add(unicode)?;
+            byte(script.checked_add(2)?)? <= 67 && script.checked_add(70)? <= tag.len()
         }
         // A text for each language, with a list of where they are.
         b"mluc" => {
@@ -384,19 +415,74 @@ fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
         // The curves of what comes out have to be there. The matrix, the curves before it, the
         // table, and the curves before that need not.
         b"mAB " => {
-            if byte(8)? == 0 || byte(9)? == 0 || u16_at(tag, 10)? != 0 {
+            let (colours, others) = (byte(8)?, byte(9)?);
+            let known = 1..=16;
+            if !known.contains(&colours) || !known.contains(&others) || u16_at(tag, 10)? != 0 {
                 return None;
             }
-            let inside = |at: usize, least: usize| at >= 32 && part(tag, at, least).is_some();
-            let more = [(16, 48), (20, 1), (24, 20), (28, 1)];
-            inside(u32_at(tag, 12)?, 1)
-                && more.into_iter().all(|(entry, least)| {
-                    u32_at(tag, entry).is_some_and(|at| at == 0 || inside(at, least))
+            // Zero is the place of a part that is not there.
+            let may = |entry: usize, inside: &dyn Fn(usize) -> bool| {
+                u32_at(tag, entry).is_some_and(|at| at == 0 || (at >= 32 && inside(at)))
+            };
+            curves(tag, u32_at(tag, 12)?, others)
+                && may(16, &|at| part(tag, at, 48).is_some())
+                && may(20, &|at| curves(tag, at, others))
+                && may(24, &|at| {
+                    let grid = tag.get(at..);
+                    grid.and_then(|grid| is_grid(grid, colours, others)) == Some(true)
                 })
+                && may(28, &|at| curves(tag, at, colours))
         }
         _ => false,
     };
     Some(whole)
+}
+
+/// How many bytes the curve has that begins here, when all of them are there.
+fn curve(data: &[u8]) -> Option<usize> {
+    if tag_at(data, 4)? != [0; 4] {
+        return None;
+    }
+    let size = match &tag_at(data, 0)? {
+        b"curv" => u32_at(data, 8)?.checked_mul(2)?.checked_add(12)?,
+        b"para" if u16_at(data, 10)? == 0 => match u16_at(data, 8)? {
+            0 => 16,
+            1 => 24,
+            2 => 28,
+            3 => 32,
+            4 => 40,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (size <= data.len()).then_some(size)
+}
+
+/// As many curves as this follow each other after the head of a tag, with up to three bytes between
+/// them.
+fn curves(tag: &[u8], at: usize, count: usize) -> bool {
+    let mut next = at;
+    at >= 32
+        && (0..count).all(|_| {
+            let size = tag.get(next..).and_then(curve);
+            next += size.unwrap_or_default().next_multiple_of(4);
+            size.is_some()
+        })
+}
+
+/// A table that begins here: how many points it has for each colour, with room for 16 of them, how
+/// many bytes a number has, and a number of each other colour for all of the points.
+fn is_grid(data: &[u8], colours: usize, others: usize) -> Option<bool> {
+    let (points, rest) = part(data, 0, 20)?.split_at(16);
+    let size = match *rest {
+        [size @ (1 | 2), 0, 0, 0] => usize::from(size),
+        _ => return None,
+    };
+    let points = points.get(..colours)?;
+    let all = points
+        .iter()
+        .try_fold(others, |all, count| all.checked_mul(usize::from(*count)))?;
+    Some(all > 0 && all.checked_mul(size)?.checked_add(20)? <= data.len())
 }
 
 /// The facts of an ICC profile that matter for the file it is in.

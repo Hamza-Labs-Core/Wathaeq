@@ -193,7 +193,7 @@ struct Checker<'a> {
     /// Everything that names files which belong to it, whether it may or not.
     naming: Vec<Dict<'a>>,
     linked: HashSet<Id>,
-    /// The lists of properties that something on a page is marked with.
+    /// The lists of properties that say which files a part of a page has.
     used_properties: HashSet<Id>,
 }
 
@@ -531,7 +531,11 @@ impl<'a> Checker<'a> {
             }
             b"CalGray" | b"CalRGB" | b"Lab" => return Ink::Other,
             b"Indexed" | b"I" | b"Pattern" => parts.get(1),
-            b"Separation" => parts.get(2),
+            b"Separation" => {
+                let named = matches!(parts.get(1), Some(Object::Name(_)));
+                self.tint(parts.get(3), usize::from(named));
+                parts.get(2)
+            }
             b"DeviceN" => {
                 self.inks(&parts);
                 parts.get(2)
@@ -549,6 +553,13 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The function that says what this many inks look like in other colours.
+    fn tint(&mut self, function: Option<&Object<'_>>, inks: usize) {
+        if inks == 0 || !function.is_some_and(|function| is_function(function, inks)) {
+            self.fail("6.2.3.2", "6.2.4.2", "/ColorSpace");
+        }
+    }
+
     /// The names of a colour with many inks.
     fn inks(&mut self, parts: &[Object<'_>]) {
         let Some(Object::Array(names)) = parts.get(1) else {
@@ -556,6 +567,7 @@ impl<'a> Checker<'a> {
             return;
         };
         let names: Vec<Name<'_>> = names.filter_iter::<Name<'_>>().collect();
+        self.tint(parts.get(3), names.len());
         let most = if self.part == 1 { 8 } else { 32 };
         if names.len() > most {
             self.fail("6.1.12", "6.1.13", "/DeviceN");
@@ -744,36 +756,51 @@ impl<'a> Checker<'a> {
         );
     }
 
-    /// The files in the list of something that may have one. Each one is a file, and it is inside
-    /// this document.
+    /// The files in the list of something that may have one.
     fn link(&mut self, owner: &Dict<'_>) {
-        let list = owner.get::<Array<'_>>(b"AF");
-        let count = list.as_ref().map(|list| list.raw_iter().count());
-        let files = dicts(list);
+        self.belong(all_dicts(owner.get::<Array<'_>>(b"AF")));
+    }
+
+    /// Something that may have files has these. Each one is a file, and it is inside this document.
+    fn belong(&mut self, files: Option<Vec<Dict<'_>>>) {
         let inside = |file: &Dict<'_>| {
             let data = file.get::<Dict<'_>>(b"EF");
             data.is_some_and(|data| !streams(&data).is_empty())
         };
-        if count == Some(files.len()) && files.iter().all(inside) {
-            self.linked.extend(files.iter().map(identity));
-        } else {
-            self.fail("", "6.8", "/AF");
+        match files {
+            Some(files) if files.iter().all(inside) => {
+                self.linked.extend(files.iter().map(identity));
+            }
+            _ => self.fail("", "6.8", "/AF"),
         }
     }
 
-    /// Something on a page is marked with these properties: a list with a name, or one that is
-    /// written there itself.
+    /// A part of a page is marked as one that files belong to. They are in the properties, which
+    /// have a name or are written there themselves, or the name is that of the files.
     fn marked(&mut self, properties: &Object<'_>, place: &Place<'_, 'a>) {
         if self.part != 3 {
             return;
         }
         match properties {
             Object::Name(name) => {
-                let list = place.resources.properties.get::<Dict<'a>>(name);
-                self.used_properties.extend(list.as_ref().map(identity));
+                let named = place.resources.properties.get::<Object<'a>>(name);
+                if named.is_some() {
+                    self.inherited(place);
+                }
+                match named {
+                    Some(Object::Dict(list)) if list.contains_key(b"AF") => {
+                        self.used_properties.insert(identity(&list));
+                    }
+                    Some(Object::Dict(file)) => self.belong(Some(vec![file])),
+                    Some(Object::Array(files)) => {
+                        let files = all_dicts(Some(files));
+                        self.belong(files.filter(|files| !files.is_empty()));
+                    }
+                    _ => self.belong(None),
+                }
             }
-            Object::Dict(list) if list.contains_key(b"AF") => self.link(list),
-            _ => {}
+            Object::Dict(list) => self.link(list),
+            _ => self.belong(None),
         }
     }
 
@@ -1207,16 +1234,21 @@ impl<'a> Checker<'a> {
                         self.image(stream.dict(), place, state);
                     }
                 }
-                b"BDC" | b"DP" => {
-                    if let Some(properties) = last {
-                        self.marked(properties, place);
+                b"BDC" => {
+                    let mut operands = operation.operands();
+                    if let (Some(Object::Name(tag)), Some(properties)) =
+                        (operands.next(), operands.next())
+                    {
+                        if **tag == *b"AF" {
+                            self.marked(properties, place);
+                        }
                     }
                 }
                 END => ended = true,
                 b"w" | b"J" | b"j" | b"M" | b"d" | b"i" | b"cm" | b"m" | b"l" | b"c" | b"v"
                 | b"y" | b"h" | b"re" | b"n" | b"W" | b"W*" | b"BT" | b"ET" | b"Tc" | b"Tw"
                 | b"Tz" | b"TL" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*" | b"d0" | b"d1" | b"SC"
-                | b"sc" | b"MP" | b"BMC" | b"EMC" | b"BX" | b"EX" => {}
+                | b"sc" | b"MP" | b"DP" | b"BMC" | b"EMC" | b"BX" | b"EX" => {}
                 _ => self.fail("6.2.10", "6.2.2", "operator"),
             }
         }
@@ -1918,6 +1950,14 @@ impl Font<'_> {
     }
 }
 
+/// Nothing when there is no list, or when something else is in it.
+fn all_dicts(list: Option<Array<'_>>) -> Option<Vec<Dict<'_>>> {
+    let list = list?;
+    let count = list.raw_iter().count();
+    let found = dicts(Some(list));
+    (found.len() == count).then_some(found)
+}
+
 fn dicts(list: Option<Array<'_>>) -> Vec<Dict<'_>> {
     match list {
         Some(list) => list.filter_iter::<Dict<'_>>().collect(),
@@ -2115,6 +2155,35 @@ impl Profile {
             _ => None,
         }
     }
+}
+
+/// How many pairs of numbers are in this list, when each one goes from a lower to a higher number.
+fn pairs(dict: &Dict<'_>, key: &[u8]) -> Option<usize> {
+    let list = dict.get::<Array<'_>>(key)?;
+    let count = list.raw_iter().count();
+    let numbers: Vec<f64> = list.filter_iter::<Number>().map(|n| n.as_f64()).collect();
+    let (pairs, rest) = numbers.as_chunks::<2>();
+    let right = numbers.len() == count && rest.is_empty();
+    (right && pairs.iter().all(|[low, high]| low <= high)).then_some(pairs.len())
+}
+
+/// It is a function of this many numbers, of a kind that ISO 32000 has.
+fn is_function(function: &Object<'_>, inputs: usize) -> bool {
+    let (dict, right) = match function {
+        Object::Dict(dict) => {
+            let kind = number(dict, b"FunctionType");
+            (dict, matches!(kind, Some(2.0 | 3.0)))
+        }
+        // These have to say what comes out of them too.
+        Object::Stream(stream) => {
+            let dict = stream.dict();
+            let kind = number(dict, b"FunctionType");
+            let ends = pairs(dict, b"Range").is_some_and(|count| count > 0);
+            (dict, ends && matches!(kind, Some(0.0 | 4.0)))
+        }
+        _ => return false,
+    };
+    right && pairs(dict, b"Domain") == Some(inputs)
 }
 
 /// How many numbers a colour of this space has. `None` for one that can't stand for the colours of
