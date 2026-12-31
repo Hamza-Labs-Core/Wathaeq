@@ -1266,14 +1266,32 @@ fn buttons_with_the_same_words_are_not_mixed_up_in_data_files() {
     }
 }
 
-/// A group with these words, of which `value` is chosen. One button has to stay on, or not.
-fn worded(list: &str, stays: bool, value: &str) -> EditSession {
-    let count = list.matches('(').count();
-    let own = format!("/Opt [{list}] /V /{value}");
-    let bytes = painted("", &own, &["0", "1", "2"][..count], value);
+/// Radio buttons that can all be off, those of which one stays on, and check boxes.
+const LOOSE: u32 = 32768;
+const STAYS: u32 = 49152;
+const BOXES: u32 = 0;
+
+/// The group `paint.colour` with these flags, states and entries. `value` is chosen.
+fn flagged(flags: u32, own: &str, names: &[&str], value: &str) -> EditSession {
+    let bytes = painted("", &format!("{own} /V /{value}"), names, value);
     let file = String::from_utf8(bytes).unwrap();
-    let flags = if stays { "/Ff 49152" } else { "/Ff 32768" };
-    open(file.replace("/Ff 49152", flags).as_bytes())
+    // As long as before, for the places of the objects.
+    open(
+        file.replace("/Ff 49152", &format!("/Ff {flags:05}"))
+            .as_bytes(),
+    )
+}
+
+/// A group with these words, of which `value` is chosen.
+fn listed(list: &str, flags: u32, value: &str) -> EditSession {
+    let count = list.matches('(').count();
+    let own = format!("/Opt [{list}]");
+    flagged(flags, &own, &["0", "1", "2"][..count], value)
+}
+
+/// A radio group with these words. One button has to stay on, or not.
+fn worded(list: &str, stays: bool, value: &str) -> EditSession {
+    listed(list, if stays { STAYS } else { LOOSE }, value)
 }
 
 /// Take in the data, and tell what is chosen then and why anything was refused.
@@ -1361,41 +1379,39 @@ fn a_button_can_have_the_word_off() {
     }
 }
 
-#[test]
-fn a_button_without_words_is_told_apart_from_no_button() {
+/// No choice, the word Off and no words at all are three different things in data files.
+fn tells_apart(flags: u32) {
     let place = |state: &str| state.parse::<usize>().ok();
     for (list, states) in [
         ("(Off) ()", &["Off", "0", "1"][..]),
         ("(Off) () (Yes)", &["Off", "0", "1", "2"][..]),
     ] {
-        for stays in [false, true] {
-            for &from in states {
-                let full = worded(list, stays, from);
-                let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
-                let (in_xml, in_fdf) = match from {
-                    "Off" => (r#"<field name="paint.colour"/>"#, "/V /Off "),
-                    "0" => ("<value>Off</value>", "/V <FEFF004F00660066> "),
-                    "1" => ("<value></value>", "/V <FEFF> "),
-                    _ => ("<value>Yes</value>", "/V <FEFF005900650073> "),
-                };
-                assert!(xml.contains(in_xml), "{list} {from} {xml}");
-                assert!(fdf.contains(in_fdf), "{list} {from} {fdf}");
-                for data in [&xml, &fdf] {
-                    for &to in states {
-                        let want = if from == to {
-                            (0, place(from), vec![])
-                        } else if stays && from == "Off" {
-                            (0, place(to), vec![Rejection::Choice])
-                        } else {
-                            (1, place(from), vec![])
-                        };
-                        let taken = take_in(worded(list, stays, to), data.as_bytes());
-                        assert_eq!(taken, want, "{list} {stays} {to} {data}");
-                    }
+        for &from in states {
+            let full = listed(list, flags, from);
+            let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
+            let (in_xml, in_fdf) = match from {
+                "Off" => (r#"<field name="paint.colour"/>"#, "/V /Off "),
+                "0" => ("<value>Off</value>", "/V <FEFF004F00660066> "),
+                "1" => ("<value></value>", "/V <FEFF> "),
+                _ => ("<value>Yes</value>", "/V <FEFF005900650073> "),
+            };
+            assert!(xml.contains(in_xml), "{list} {from} {xml}");
+            assert!(fdf.contains(in_fdf), "{list} {from} {fdf}");
+            for data in [&xml, &fdf] {
+                for &to in states {
+                    let want = if from == to {
+                        (0, place(from), vec![])
+                    } else if flags == STAYS && from == "Off" {
+                        (0, place(to), vec![Rejection::Choice])
+                    } else {
+                        (1, place(from), vec![])
+                    };
+                    let taken = take_in(listed(list, flags, to), data.as_bytes());
+                    assert_eq!(taken, want, "{list} {flags} {to} {data}");
                 }
-                // A cell of a table has no way to tell them apart, whatever is chosen now.
-                assert!(export(&full, Format::Csv).is_err(), "{list} {from}");
             }
+            // A cell of a table has no way to tell them apart, whatever is chosen now.
+            assert!(export(&full, Format::Csv).is_err(), "{list} {from}");
         }
     }
 
@@ -1405,14 +1421,108 @@ fn a_button_without_words_is_told_apart_from_no_button() {
         ("(On) ()", "\"Off\"", "\"On\"", "\"\""),
     ] {
         for (value, cell) in [("Off", none), ("0", first), ("1", second)] {
-            let table = written(&worded(list, false, value), Format::Csv);
+            let table = written(&listed(list, flags, value), Format::Csv);
             assert!(table.ends_with(&format!("\r\n{cell}\r\n")), "{table}");
         }
     }
-    let data = written(&worded("(On) ()", false, "Off"), Format::Xfdf);
+    let data = written(&listed("(On) ()", flags, "Off"), Format::Xfdf);
     assert!(data.contains("<value>Off</value>"), "{data}");
-    let taken = take_in(worded("(On) ()", false, "1"), data.as_bytes());
-    assert_eq!(taken, (1, None, vec![]));
+    let taken = take_in(listed("(On) ()", flags, "1"), data.as_bytes());
+    let cleared = match flags {
+        STAYS => (0, Some(1), vec![Rejection::Choice]),
+        _ => (1, None, vec![]),
+    };
+    assert_eq!(taken, cleared);
+}
+
+#[test]
+fn a_button_without_words_is_told_apart_from_no_button() {
+    for flags in [LOOSE, STAYS] {
+        tells_apart(flags);
+    }
+}
+
+#[test]
+fn check_boxes_have_the_words_of_their_list_too() {
+    let edit = listed("(Off) ()", BOXES, "1");
+    let form = edit.form();
+    let boxes = field(&form, "colour");
+    assert_eq!((boxes.kind, boxes.on), (FieldKind::CheckBox, Some(1)));
+    // The words are for data files. On the page nothing names a check box but its label.
+    assert!(boxes.widgets.iter().all(|w| w.option.is_empty()));
+    tells_apart(BOXES);
+
+    // One box, with words of its own and without.
+    let own = "/Opt [<FEFF0646063906450021>]";
+    for (own, in_xml, in_fdf) in [
+        (own, "<value>نعم!</value>", "/V <FEFF0646063906450021> "),
+        ("", "<value>0</value>", "/V /0 "),
+    ] {
+        let with = |value: &str| flagged(BOXES, own, &["0"], value);
+        let (on, off) = (with("0"), with("Off"));
+        let (xml, fdf) = (written(&on, Format::Xfdf), written(&on, Format::Fdf));
+        assert!(xml.contains(in_xml), "{xml}");
+        assert!(fdf.contains(in_fdf), "{fdf}");
+        // The name of the state says it as well.
+        let named = [
+            xml.replace(in_xml, "<value>0</value>"),
+            fdf.replace(in_fdf, "/V /0 "),
+        ];
+        for data in [&xml, &fdf, &named[0], &named[1]] {
+            assert_eq!(take_in(with("Off"), data.as_bytes()), (1, Some(0), vec![]));
+            assert_eq!(take_in(with("0"), data.as_bytes()), (0, Some(0), vec![]));
+        }
+        for format in [Format::Xfdf, Format::Fdf] {
+            let data = written(&off, format);
+            assert_eq!(take_in(with("0"), data.as_bytes()), (1, None, vec![]));
+            assert_eq!(take_in(with("Off"), data.as_bytes()), (0, None, vec![]));
+        }
+        assert!(written(&off, Format::Csv).ends_with("\r\n\"Off\"\r\n"));
+
+        // The file has the state, not the words.
+        let mut copy = with("Off");
+        import(&mut copy, xml.as_bytes(), &font()).unwrap();
+        for mode in MODES {
+            let saved = radio_group(&copy.save_bytes(mode).unwrap());
+            assert_eq!(saved.value.as_deref(), Some("0"));
+            assert_eq!(saved.states, states(&[("0", true)]));
+        }
+    }
+
+    // The same words for two states do not say which one is meant.
+    let same = |value: &str| listed("(Same) (Same) (Other)", BOXES, value);
+    let (xml, fdf) = (
+        written(&same("1"), Format::Xfdf),
+        written(&same("1"), Format::Fdf),
+    );
+    assert!(fdf.contains("/V /1 "), "{fdf}");
+    assert_eq!(take_in(same("Off"), fdf.as_bytes()), (1, Some(1), vec![]));
+    let why = vec![Rejection::SameWords];
+    assert_eq!(take_in(same("Off"), xml.as_bytes()), (0, None, why));
+    assert_eq!(take_in(same("1"), xml.as_bytes()), (0, Some(1), vec![]));
+}
+
+#[test]
+fn check_boxes_that_go_together_can_have_different_words() {
+    let twins = |value: &str| flagged(BOXES, "/Opt [(One) (Two)]", &["Yes", "Yes"], value);
+    let xml = written(&twins("Yes"), Format::Xfdf);
+    assert!(xml.contains("<value>One</value>"), "{xml}");
+    for data in [
+        xml.clone(),
+        xml.replace("One", "Two"),
+        xml.replace("One", "Yes"),
+    ] {
+        // They are on already, whichever of them the words are for.
+        let taken = take_in(twins("Yes"), data.as_bytes());
+        assert_eq!(taken, (0, Some(0), vec![]), "{data}");
+
+        let mut edit = twins("Off");
+        let report = import(&mut edit, data.as_bytes(), &font()).unwrap();
+        assert_eq!((report.changed, report.rejected), (1, vec![]), "{data}");
+        let saved = radio_group(&edit.save_bytes(SaveMode::Incremental).unwrap());
+        assert_eq!(saved.value.as_deref(), Some("Yes"));
+        assert_eq!(saved.states, states(&[("Yes", true), ("Yes", true)]));
+    }
 }
 
 #[test]
