@@ -1271,9 +1271,10 @@ const LOOSE: u32 = 32768;
 const STAYS: u32 = 49152;
 const BOXES: u32 = 0;
 
-/// The group `paint.colour` with these flags, states and entries. `value` is chosen.
-fn flagged(flags: u32, own: &str, names: &[&str], value: &str) -> EditSession {
-    let bytes = painted("", &format!("{own} /V /{value}"), names, value);
+/// The group `paint.colour` with these flags, states and entries, and those of the group around
+/// it. `value` is chosen.
+fn flagged(flags: u32, above: &str, own: &str, names: &[&str], value: &str) -> EditSession {
+    let bytes = painted(above, &format!("{own} /V /{value}"), names, value);
     let file = String::from_utf8(bytes).unwrap();
     // As long as before, for the places of the objects.
     open(
@@ -1286,7 +1287,7 @@ fn flagged(flags: u32, own: &str, names: &[&str], value: &str) -> EditSession {
 fn listed(list: &str, flags: u32, value: &str) -> EditSession {
     let count = list.matches('(').count();
     let own = format!("/Opt [{list}]");
-    flagged(flags, &own, &["0", "1", "2"][..count], value)
+    flagged(flags, "", &own, &["0", "1", "2"][..count], value)
 }
 
 /// A radio group with these words. One button has to stay on, or not.
@@ -1379,15 +1380,16 @@ fn a_button_can_have_the_word_off() {
     }
 }
 
-/// No choice, the word Off and no words at all are three different things in data files.
-fn tells_apart(flags: u32) {
+/// No choice, the word Off and no words at all are three different things in data files. `group`
+/// makes a group with these words and this value, in which one button has to stay on or not.
+fn tells_apart(stays: bool, group: impl Fn(&str, &str) -> EditSession) {
     let place = |state: &str| state.parse::<usize>().ok();
     for (list, states) in [
         ("(Off) ()", &["Off", "0", "1"][..]),
         ("(Off) () (Yes)", &["Off", "0", "1", "2"][..]),
     ] {
         for &from in states {
-            let full = listed(list, flags, from);
+            let full = group(list, from);
             let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
             let (in_xml, in_fdf) = match from {
                 "Off" => (r#"<field name="paint.colour"/>"#, "/V /Off "),
@@ -1401,13 +1403,13 @@ fn tells_apart(flags: u32) {
                 for &to in states {
                     let want = if from == to {
                         (0, place(from), vec![])
-                    } else if flags == STAYS && from == "Off" {
+                    } else if stays && from == "Off" {
                         (0, place(to), vec![Rejection::Choice])
                     } else {
                         (1, place(from), vec![])
                     };
-                    let taken = take_in(listed(list, flags, to), data.as_bytes());
-                    assert_eq!(taken, want, "{list} {flags} {to} {data}");
+                    let taken = take_in(group(list, to), data.as_bytes());
+                    assert_eq!(taken, want, "{list} {to} {data}");
                 }
             }
             // A cell of a table has no way to tell them apart, whatever is chosen now.
@@ -1421,16 +1423,17 @@ fn tells_apart(flags: u32) {
         ("(On) ()", "\"Off\"", "\"On\"", "\"\""),
     ] {
         for (value, cell) in [("Off", none), ("0", first), ("1", second)] {
-            let table = written(&listed(list, flags, value), Format::Csv);
+            let table = written(&group(list, value), Format::Csv);
             assert!(table.ends_with(&format!("\r\n{cell}\r\n")), "{table}");
         }
     }
-    let data = written(&listed("(On) ()", flags, "Off"), Format::Xfdf);
+    let data = written(&group("(On) ()", "Off"), Format::Xfdf);
     assert!(data.contains("<value>Off</value>"), "{data}");
-    let taken = take_in(listed("(On) ()", flags, "1"), data.as_bytes());
-    let cleared = match flags {
-        STAYS => (0, Some(1), vec![Rejection::Choice]),
-        _ => (1, None, vec![]),
+    let taken = take_in(group("(On) ()", "1"), data.as_bytes());
+    let cleared = if stays {
+        (0, Some(1), vec![Rejection::Choice])
+    } else {
+        (1, None, vec![])
     };
     assert_eq!(taken, cleared);
 }
@@ -1438,7 +1441,7 @@ fn tells_apart(flags: u32) {
 #[test]
 fn a_button_without_words_is_told_apart_from_no_button() {
     for flags in [LOOSE, STAYS] {
-        tells_apart(flags);
+        tells_apart(flags == STAYS, |list, value| listed(list, flags, value));
     }
 }
 
@@ -1450,7 +1453,7 @@ fn check_boxes_have_the_words_of_their_list_too() {
     assert_eq!((boxes.kind, boxes.on), (FieldKind::CheckBox, Some(1)));
     // The words are for data files. On the page nothing names a check box but its label.
     assert!(boxes.widgets.iter().all(|w| w.option.is_empty()));
-    tells_apart(BOXES);
+    tells_apart(false, |list, value| listed(list, BOXES, value));
 
     // One box, with words of its own and without.
     let own = "/Opt [<FEFF0646063906450021>]";
@@ -1458,7 +1461,7 @@ fn check_boxes_have_the_words_of_their_list_too() {
         (own, "<value>نعم!</value>", "/V <FEFF0646063906450021> "),
         ("", "<value>0</value>", "/V /0 "),
     ] {
-        let with = |value: &str| flagged(BOXES, own, &["0"], value);
+        let with = |value: &str| flagged(BOXES, "", own, &["0"], value);
         let (on, off) = (with("0"), with("Off"));
         let (xml, fdf) = (written(&on, Format::Xfdf), written(&on, Format::Fdf));
         assert!(xml.contains(in_xml), "{xml}");
@@ -1504,7 +1507,7 @@ fn check_boxes_have_the_words_of_their_list_too() {
 
 #[test]
 fn check_boxes_that_go_together_can_have_different_words() {
-    let twins = |value: &str| flagged(BOXES, "/Opt [(One) (Two)]", &["Yes", "Yes"], value);
+    let twins = |value: &str| flagged(BOXES, "", "/Opt [(One) (Two)]", &["Yes", "Yes"], value);
     let xml = written(&twins("Yes"), Format::Xfdf);
     assert!(xml.contains("<value>One</value>"), "{xml}");
     for data in [
@@ -1523,6 +1526,160 @@ fn check_boxes_that_go_together_can_have_different_words() {
         assert_eq!(saved.value.as_deref(), Some("Yes"));
         assert_eq!(saved.states, states(&[("Yes", true), ("Yes", true)]));
     }
+}
+
+/// Ways to say nothing under `/Opt` in a group of `painted` with this many buttons: no entry, null,
+/// an object that is null, and one that is not there.
+fn no_list(buttons: usize) -> [String; 4] {
+    let last = format!("/Opt {} 0 R", 7 + 2 * buttons);
+    ["".into(), "/Opt null".into(), last, "/Opt 99 0 R".into()]
+}
+
+#[test]
+fn a_list_above_a_group_has_the_words_of_its_buttons() {
+    let numbers = ["0", "1", "2"];
+    for flags in [LOOSE, STAYS, BOXES] {
+        for way in 0..4 {
+            tells_apart(flags == STAYS, |list, value| {
+                let count = list.matches('(').count();
+                let (above, none) = (format!("/Opt [{list}]"), no_list(count));
+                flagged(flags, &above, &none[way], &numbers[..count], value)
+            });
+        }
+
+        // The nearest list counts, also when it does not fit. So does one above that does not.
+        for (above, own, words) in [
+            ("/Opt [(Off) ()]", "/Opt [(Near) (Far)]", "Far"),
+            ("/Opt [(Off) ()]", "/Opt []", "1"),
+            ("/Opt [(Off) ()]", "/Opt [(Near)]", "1"),
+            ("/Opt [(Off) ()]", "/Opt (Near)", "1"),
+            ("/Opt [(Off) () (Yes)]", "", "1"),
+            ("/Opt [(Off)]", "/Opt null", "1"),
+            ("/Opt null", "/Opt null", "1"),
+        ] {
+            let edit = flagged(flags, above, own, &numbers[..2], "1");
+            let xml = written(&edit, Format::Xfdf);
+            let value = format!("<value>{words}</value>");
+            assert!(xml.contains(&value), "{above} {own} {xml}");
+            let form = edit.form();
+            let shown = field(&form, "colour").widgets[1].option.as_str();
+            assert_eq!(shown, if flags == BOXES { "" } else { words });
+        }
+    }
+}
+
+#[test]
+fn a_list_above_a_group_is_not_changed_for_it() {
+    let above = format!("/Opt {COLOURS}");
+    for own in no_list(3) {
+        let bytes = painted(&above, &format!("{own} /V /2"), &["0", "1", "2"], "2");
+        let mut edit = open(&bytes);
+        assert_eq!(chosen(&edit.form(), "colour").as_deref(), Some(BLUE));
+        // Its places are those of these buttons, and it can be the list of other groups too.
+        for tool in [
+            FieldTool::RemoveOption(RED.into()),
+            FieldTool::RemoveOption(BLUE.into()),
+            FieldTool::RemoveOption("2".into()),
+            FieldTool::Field(button("Black")),
+            FieldTool::Field(button("أسود")),
+        ] {
+            let why = refused(&mut edit, 0, "paint.colour", tool);
+            assert_eq!(why, DesignProblem::Refused, "{own}");
+        }
+        // A new field would have it as well.
+        let tool = FieldTool::Field(button("Large"));
+        let why = refused(&mut edit, 0, "paint.size", tool);
+        assert_eq!(why, DesignProblem::Group);
+
+        // A button can move, by the words that are shown for it.
+        let tool = FieldTool::MoveOption(RED.into());
+        edit.design_field(0, "paint.colour", tool, at(200., 10.), false)
+            .unwrap();
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(radio_group(&saved), radio_group(&bytes));
+        assert_eq!(
+            chosen(&open(&saved).form(), "colour").as_deref(),
+            Some(BLUE)
+        );
+    }
+}
+
+#[test]
+fn a_list_of_null_is_no_list() {
+    for (above, own) in no_list(2).iter().zip(no_list(2)) {
+        let bytes = painted(above, &format!("{own} /V /Red"), &["Red", "Green"], "Red");
+        let mut edit = open(&bytes);
+        remove_option(&mut edit, "paint.colour", "Green");
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        let left = Group {
+            list: None,
+            value: Some("Red".into()),
+            start: None,
+            states: states(&[("Red", true)]),
+        };
+        assert_eq!(radio_group(&saved), left, "{own}");
+        // The list that the group needs now takes the place of null.
+        make(&mut edit, 0, "paint.colour", button(BLUE), at(200., 10.));
+        make(&mut edit, 0, "paint.name", plain(), at(200., 50.));
+        for mode in MODES {
+            let saved = edit.save_bytes(mode).unwrap();
+            let more = Group {
+                list: Some(words(&["Red", BLUE])),
+                value: Some("0".into()),
+                start: None,
+                states: states(&[("0", true), ("1", false)]),
+            };
+            assert_eq!(radio_group(&saved), more, "{own}");
+            assert_eq!(
+                chosen(&open(&saved).form(), "colour").as_deref(),
+                Some("Red")
+            );
+        }
+    }
+}
+
+/// Fields with these entries on one page, in a group with the entries `above`. Object 5 is `shared`.
+fn grouped(above: &str, shared: &str, fields: &[String]) -> Vec<u8> {
+    let kids: String = (0..fields.len())
+        .map(|i| format!("{} 0 R ", i + 6))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{kids}] >>"),
+        format!("<< /T (all) {above} /Kids [{kids}] >>"),
+        shared.into(),
+    ];
+    objects.extend(fields.iter().map(|own| {
+        format!("<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 10 30 30] {own} >>")
+    }));
+    pdf(&objects)
+}
+
+#[test]
+fn drop_downs_and_lists_have_the_choices_above_them() {
+    let above = "/Opt [[(a) (Amman)] [(c) (Cairo)]]";
+    for flags in [0, 131072] {
+        let nothing = ["", "/Opt null", "/Opt 5 0 R", "/Opt 99 0 R"];
+        let fields = nothing.iter().enumerate();
+        let fields: Vec<_> = fields
+            .map(|(i, own)| format!("/FT /Ch /Ff {flags} /T (city{i}) {own}"))
+            .collect();
+        let form = open(&grouped(above, "null", &fields)).form();
+        assert_eq!(form.fields.len(), 4);
+        for f in &form.fields {
+            assert_eq!(f.options, ["Amman", "Cairo"], "{}", f.label);
+            assert!(!f.read_only);
+        }
+    }
+}
+
+#[test]
+fn a_long_list_above_many_boxes_does_not_use_up_the_form() {
+    let long = format!("[{}]", "(AB) ".repeat(4096));
+    let boxes: Vec<_> = (0..1000).map(|i| format!("/FT /Btn /T (b{i})")).collect();
+    let form = open(&grouped("/Opt 5 0 R", &long, &boxes)).form();
+    assert_eq!(form.fields.len(), boxes.len());
 }
 
 #[test]
@@ -1979,7 +2136,7 @@ fn a_box_is_drawn_again_for_its_new_size() {
     let days = list(&["Sunday", "Monday", "Tuesday"], true);
     let cases = [
         (plain(), Some(text("hello")), "(hello) Tj"),
-        (plain(), Some(text("سارة")), "Tj"),
+        (plain(), Some(text("سارة")), "BT\n"),
         (plain(), None, ""),
         (several, Some(text("one\ntwo")), "(two) Tj"),
         (tick, Some(FieldValue::On(Some(0))), " f Q"),
