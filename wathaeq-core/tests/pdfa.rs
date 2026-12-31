@@ -2550,10 +2550,23 @@ fn what_inks_become_has_a_number_for_each_colour() {
             "/Bounds [0] /Encode [0 1 0 1]",
             false,
         ),
+        // The last part has its end too, so that can be all there is of it.
         (
             "a bound at the end",
             &pair,
             "/Bounds [1] /Encode [0 1 0 1]",
+            true,
+        ),
+        (
+            "the last of two bounds at the end",
+            &three,
+            "/Bounds [0.5 1] /Encode [0 1 0 1 0 1]",
+            true,
+        ),
+        (
+            "two bounds at the end",
+            &three,
+            "/Bounds [1 1] /Encode [0 1 0 1 0 1]",
             false,
         ),
         (
@@ -2655,6 +2668,20 @@ fn what_inks_become_has_a_number_for_each_colour() {
         (
             "one decoded",
             samples(&format!("{sized} /Decode [0 1]")),
+            false,
+        ),
+        ("in lines", samples(&format!("{sized} /Order 1")), true),
+        ("in curves", samples(&format!("{sized} /Order 3")), true),
+        ("in order 2", samples(&format!("{sized} /Order 2")), false),
+        ("in order 0", samples(&format!("{sized} /Order 0")), false),
+        (
+            "in half an order",
+            samples(&format!("{sized} /Order 1.5")),
+            false,
+        ),
+        (
+            "in an order with a name",
+            samples(&format!("{sized} /Order /Linear")),
             false,
         ),
         (
