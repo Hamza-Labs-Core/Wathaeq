@@ -5,7 +5,7 @@ exclude = ["fuzz", "vendor/accesskit_winit"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.69"
+version = "0.1.70"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
