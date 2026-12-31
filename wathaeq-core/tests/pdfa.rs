@@ -19,6 +19,8 @@ struct File {
     catalog: String,
     intents: String,
     icc: Vec<u8>,
+    /// What the list of pages says beside its one page.
+    pages: String,
     page: String,
     resources: String,
     content: String,
@@ -54,6 +56,7 @@ impl File {
             catalog: "/OutputIntents [6 0 R]".into(),
             intents: "/DestOutputProfile 7 0 R".into(),
             icc: ICC.to_vec(),
+            pages: String::new(),
             page: String::new(),
             resources: String::new(),
             content: "0.2 0.4 0.6 rg 20 20 100 50 re f".into(),
@@ -88,7 +91,7 @@ impl File {
                 self.catalog
             )
             .into_bytes(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {} >>", self.pages).into_bytes(),
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
                  /Resources << {} >> {} >>",
@@ -516,8 +519,8 @@ fn fonts_are_in_the_file() {
 }
 
 /// A font whose letter is a box, with or without a note on what it means.
-fn boxed(level: char, name: &str, map: Option<&str>) -> Document {
-    let mut file = File::new(2, level);
+fn boxed((part, level): (u8, char), name: &str, map: Option<&str>) -> Document {
+    let mut file = File::new(part, level);
     file.resources += "/Font << /F 8 0 R >>";
     file.content = "0 0 0 rg BT /F 9 Tf (A) Tj ET".into();
     let unicode = if map.is_some() {
@@ -567,7 +570,7 @@ fn the_u_levels_know_what_every_letter_means() {
         ("another letter", 'U', Some(other), false),
         ("no letter", 'U', Some(zero), false),
     ] {
-        let doc = boxed(level, "box-1", map);
+        let doc = boxed((2, level), "box-1", map);
         let level = level.to_ascii_lowercase();
         let found = archive::validate_builtin(&doc, &AtomicBool::default());
         let right = |found: &Check| match found {
@@ -655,6 +658,20 @@ fn the_packet_is_written_as_the_rules_say() {
         ("a packet of another type", "6.7.2", "6.6.2.1", false, |f| {
             f.packet = "/Type /Metadata /Subtype /Text".into()
         }),
+        (
+            "a packet that is no stream",
+            "6.7.2",
+            "6.6.2.1",
+            false,
+            |f| f.page += "/Metadata << /Type /Metadata /Subtype /XML >>",
+        ),
+        (
+            "a packet that is not there",
+            "6.7.2",
+            "6.6.2.1",
+            false,
+            |f| f.page += "/Metadata 99 0 R",
+        ),
         // Part 1 wants to find it without unpacking anything.
         ("a packed packet", "6.7.2", "", false, |f| {
             f.packet += " /Filter /ASCIIHexDecode"
@@ -737,6 +754,28 @@ fn the_level_is_said_once_and_in_its_place() {
                  <pdfaid:conformance>U</pdfaid:conformance>",
             )],
         ),
+        // Together they would look like a level.
+        (
+            "all of it in the level",
+            vec![
+                (part, "<pdfaid:part></pdfaid:part>"),
+                (conformance, "<pdfaid:conformance>2B</pdfaid:conformance>"),
+            ],
+        ),
+        (
+            "all of it in the part",
+            vec![
+                (part, "<pdfaid:part>2b</pdfaid:part>"),
+                (conformance, "<pdfaid:conformance></pdfaid:conformance>"),
+            ],
+        ),
+        (
+            "a level that part 1 does not have",
+            vec![
+                (part, "<pdfaid:part>1</pdfaid:part>"),
+                (conformance, "<pdfaid:conformance>U</pdfaid:conformance>"),
+            ],
+        ),
         (
             "two envelopes",
             vec![(
@@ -766,6 +805,19 @@ fn the_level_is_said_once_and_in_its_place() {
     let found = verdict(&file);
     if !is_told(&found) {
         wrong.push(format!("in two descriptions: {found:?}"));
+    }
+    // A small letter is still that level, and breaks the rule on how it is written.
+    for (part, level, clause) in [
+        (1, 'b', "6.7.11"),
+        (2, 'b', "6.6.4"),
+        (2, 'u', "6.6.4"),
+        (3, 'b', "6.6.4"),
+        (3, 'u', "6.6.4"),
+    ] {
+        let found = verdict(&File::new(part, level));
+        if !breaks(&found, clause) {
+            wrong.push(format!("{part}{level}: {found:?}"));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -915,7 +967,7 @@ fn a_map_of_letters_is_read_to_its_end_or_not_believed() {
     ] {
         // The name of the letter says nothing, so only the map can.
         let found =
-            archive::validate_builtin(&boxed('U', "box-1", Some(map)), &AtomicBool::default());
+            archive::validate_builtin(&boxed((2, 'U'), "box-1", Some(map)), &AtomicBool::default());
         let right = if passes {
             found == Check::Passed("2u".into())
         } else {
@@ -1027,6 +1079,191 @@ fn a_collection_that_is_known_needs_no_map_and_others_do() {
         let found = verdict(&many(encoding, japan, None, "3042"));
         if matches!(found, Check::Passed(_)) {
             wrong.push(format!("{encoding}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn what_is_shown_in_a_known_encoding_has_to_be_letters() {
+    let japan = ("Adobe", "Japan1");
+    let mut wrong = Vec::new();
+    for part in [2, 3] {
+        let passed = Check::Passed(format!("{part}u"));
+        for (encoding, shown, passes) in [
+            ("/UniJIS-UTF16-H", "3042", true),
+            ("/UniJIS-UTF16-H", "D83DDE000041", true),
+            ("/UniJIS-UTF16-H", "30", false),
+            ("/UniJIS-UTF16-H", "304230", false),
+            ("/UniJIS-UTF16-H", "D800", false),
+            ("/UniJIS-UTF16-V", "DC00", false),
+            ("/UniJIS-UTF16-V", "3042D83D0041", false),
+            ("/UniJIS-UTF16-H", "0000", false),
+            ("/UniJIS-UTF16-H", "FEFF3042", false),
+            ("/UniJIS-UTF16-H", "FFFE", false),
+            ("/UniJIS-UCS2-H", "3042", true),
+            ("/UniJIS-UCS2-HW-V", "30420041", true),
+            ("/UniJIS-UCS2-H", "30", false),
+            // Pairs are only in the other one.
+            ("/UniJIS-UCS2-H", "D83DDE00", false),
+            ("/UniJIS-UCS2-HW-H", "D800", false),
+            ("/UniJIS-UCS2-V", "0000", false),
+            ("/UniJIS-UCS2-V", "FEFF", false),
+            ("/UniJIS-UCS2-V", "FFFE", false),
+        ] {
+            let mut file = many(encoding, japan, None, shown);
+            file.part = part;
+            let found = verdict(&file);
+            let right = if passes {
+                found == passed
+            } else {
+                breaks(&found, "6.2.11.7.2")
+            };
+            if !right {
+                wrong.push(format!("part {part}, {encoding}, {shown}: {found:?}"));
+            }
+        }
+        // Each string is one of its own, and a map does not make letters of half a code.
+        let mut halves = many("/UniJIS-UTF16-H", japan, None, "");
+        halves.content = "BT 3 Tr /F 9 Tf [<D83D> 9 <DE00>] TJ ET".into();
+        let map = Some("1 beginbfchar <0030> <0030> endbfchar");
+        for mut file in [halves, many("/UniJIS-UTF16-H", japan, map, "30")] {
+            file.part = part;
+            let found = verdict(&file);
+            if !breaks(&found, "6.2.11.7.2") {
+                wrong.push(format!("part {part}, {}: {found:?}", file.content));
+            }
+        }
+        // How these cut their bytes into codes is not in the file, and not known here.
+        for (encoding, order) in [
+            ("/90ms-RKSJ-H", "Japan1"),
+            ("/EUC-H", "Japan1"),
+            ("/H", "Japan1"),
+            ("/V", "Japan1"),
+            ("/GBK-EUC-H", "GB1"),
+            ("/ETen-B5-H", "CNS1"),
+            ("/KSC-EUC-V", "Korea1"),
+        ] {
+            for (shown, expected) in [("82A0", &Check::Incomplete), ("", &passed)] {
+                let mut file = many(encoding, ("Adobe", order), None, shown);
+                file.part = part;
+                let found = verdict(&file);
+                if found != *expected {
+                    wrong.push(format!("part {part}, {encoding}, <{shown}>: {found:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_name_of_a_letter_is_a_letter_that_there_is() {
+    let mut wrong = Vec::new();
+    for part in [2, 3] {
+        for (name, passes) in [
+            ("A", true),
+            ("uni0041", true),
+            ("uni00410042", true),
+            ("u0041", true),
+            ("u1F600", true),
+            ("u10FFFF", true),
+            ("uniD800", false),
+            ("uni0041D800", false),
+            ("uni0000", false),
+            ("uniFEFF", false),
+            ("uniFFFE", false),
+            ("uni00410", false),
+            ("uD800", false),
+            ("u0000", false),
+            ("u110000", false),
+            ("u00041", false),
+            ("u01F600", false),
+        ] {
+            let doc = boxed((part, 'U'), name, None);
+            let found = archive::validate_builtin(&doc, &AtomicBool::default());
+            let right = if passes {
+                found == Check::Passed(format!("{part}u"))
+            } else {
+                breaks(&found, "6.2.11.7.2")
+            };
+            if !right {
+                wrong.push(format!("part {part}, {name}: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_range_of_letters_has_only_letters_between_its_ends() {
+    let mut wrong = Vec::new();
+    for (what, map, passes) in [
+        (
+            "a range",
+            "1 beginbfrange <0000> <1000> <3000> endbfrange",
+            true,
+        ),
+        (
+            "second halves",
+            "1 beginbfrange <0000> <00FF> <D83DDC00> endbfrange",
+            true,
+        ),
+        // What is wrong in the first one is written over by the second one.
+        (
+            "a range with a hole",
+            "2 beginbfrange <0000> <2000> <D000> <07FF> <1000> <E000> endbfrange",
+            true,
+        ),
+        (
+            "a list with a hole",
+            "2 beginbfrange <0000> <0002> [<0041> <0000> <0043>] <0001> <0001> <0042> endbfrange",
+            true,
+        ),
+        (
+            "over all of the halves",
+            "1 beginbfrange <0000> <2000> <D000> endbfrange",
+            false,
+        ),
+        (
+            "over the first mark",
+            "1 beginbfrange <0000> <0002> <FEFE> endbfrange",
+            false,
+        ),
+        (
+            "over the second mark",
+            "1 beginbfrange <0000> <0002> <FFFD> endbfrange",
+            false,
+        ),
+        (
+            "past the second halves",
+            "1 beginbfrange <0000> <0400> <D83DDE00> endbfrange",
+            false,
+        ),
+        (
+            "past the last unit",
+            "1 beginbfrange <0000> <FFFF> <0041> endbfrange",
+            false,
+        ),
+        (
+            "a list that is too short",
+            "1 beginbfrange <0000> <0002> [<0041> <0042>] endbfrange",
+            false,
+        ),
+    ] {
+        let found = verdict(&many(
+            "/UniJIS-UTF16-H",
+            ("Adobe", "Japan1"),
+            Some(map),
+            "3042",
+        ));
+        let right = if passes {
+            found == Check::Passed("2u".into())
+        } else {
+            breaks(&found, "6.2.11.7.2")
+        };
+        if !right {
+            wrong.push(format!("{what}: {found:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1206,6 +1443,94 @@ fn a_font_program_has_all_of_its_parts() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The font with two wide letters of its four, and this many bytes for the widths.
+fn narrow(size: u8) -> Vec<u8> {
+    let mut font = TABLES.to_vec();
+    let entry = |name: &[u8; 4]| font.windows(4).position(|w| w == name).unwrap();
+    let (about, widths) = (entry(b"hhea"), entry(b"hmtx"));
+    let about = u32::from_be_bytes(font[about + 8..about + 12].try_into().unwrap()) as usize;
+    font[about + 34..about + 36].copy_from_slice(&[0, 2]);
+    font[widths + 12..widths + 16].copy_from_slice(&[0, 0, 0, size]);
+    font
+}
+
+/// A font with tables and one letter, which a compact font of the second version draws.
+fn second(compact: &[u8]) -> Vec<u8> {
+    let mut about = vec![0; 36];
+    about[35] = 1;
+    let tables: [(&[u8; 4], Vec<u8>); 5] = [
+        (b"CFF2", compact.to_vec()),
+        (b"head", vec![0; 54]),
+        (b"hhea", about),
+        (b"hmtx", vec![0; 4]),
+        (b"maxp", vec![0, 0, 0x50, 0, 0, 1]),
+    ];
+    let mut font = b"OTTO\0\x05\0\0\0\0\0\0".to_vec();
+    let mut data = Vec::new();
+    for (name, table) in &tables {
+        font.extend_from_slice(name.as_slice());
+        font.extend([0; 4]);
+        font.extend((12 + 16 * tables.len() as u32 + data.len() as u32).to_be_bytes());
+        font.extend((table.len() as u32).to_be_bytes());
+        data.extend_from_slice(table);
+    }
+    font.extend(data);
+    font
+}
+
+#[test]
+fn the_tables_of_a_font_hold_what_they_say() {
+    let found = |kind: &str, key: &str, entries: &str, program: &[u8]| {
+        let mut file = File::new(2, 'B');
+        printed(&mut file, kind, key, entries, program);
+        verdict(&file)
+    };
+    let widths = |size| found("TrueType", "FontFile2", "", &narrow(size));
+    assert_eq!(widths(12), Check::Passed("2b".into()));
+    for size in [8, 10, 11] {
+        let found = widths(size);
+        assert!(breaks(&found, "6.2.11.4.1"), "{size}: {found:?}");
+    }
+
+    // The header, the facts with the place of the letters, a list with nothing in it, and a list
+    // with one letter.
+    let whole = [
+        2, 0, 5, 0, 4, 28, 0, 13, 17, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 21,
+    ];
+    let compact = |program: &[u8]| {
+        let program = second(program);
+        found("Type1", "FontFile3", "/Subtype /OpenType", &program)
+    };
+    assert_eq!(compact(&whole), Check::Passed("2b".into()));
+    let mut wrong = Vec::new();
+    for (what, at, byte) in [
+        ("the first version", 0, 1),
+        ("another version", 1, 1),
+        ("a short header", 2, 4),
+        ("facts past the end", 4, 99),
+        ("no place of the letters", 8, 15),
+        ("a shared list past the end", 9, 1),
+        ("letters past the end", 7, 99),
+        ("no letters", 7, 9),
+        ("more letters than bytes", 13, 255),
+        ("a letter past the end", 19, 9),
+    ] {
+        let mut program = whole;
+        program[at] = byte;
+        let found = compact(&program);
+        if !breaks(&found, "6.2.11.4.1") {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
+    for size in [1, 4, 8, 12, 20] {
+        let found = compact(&whole[..size]);
+        if !breaks(&found, "6.2.11.4.1") {
+            wrong.push(format!("{size} bytes: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The colour profile with these bytes written over.
 fn profiled(at: usize, bytes: &[u8]) -> Vec<u8> {
     let mut icc = ICC.to_vec();
@@ -1243,6 +1568,80 @@ fn a_colour_profile_is_whole_and_fits_its_place() {
     }
 }
 
+/// Where the entry of this tag is in the list of the colour profile.
+fn tag(name: &[u8; 4]) -> usize {
+    let mut entries = (132..ICC.len()).step_by(12);
+    entries.find(|at| ICC[*at..].starts_with(name)).unwrap()
+}
+
+/// The profile with this for the first colour instead of its curves.
+fn table(kind: &[u8; 4], size: u8) -> Vec<u8> {
+    let mut icc = ICC.to_vec();
+    let at = tag(b"rXYZ");
+    icc[at..at + 4].copy_from_slice(b"A2B0");
+    icc[at + 4..at + 8].copy_from_slice(&(ICC.len() as u32).to_be_bytes());
+    icc[at + 8..at + 12].copy_from_slice(&[0, 0, 0, size]);
+    icc.extend_from_slice(kind);
+    icc.resize(ICC.len() + usize::from(size), 0);
+    let all = icc.len() as u32;
+    icc[..4].copy_from_slice(&all.to_be_bytes());
+    icc
+}
+
+#[test]
+fn the_tags_of_a_colour_profile_are_what_they_should_be() {
+    let mut wrong = Vec::new();
+    let mut check = |what: String, icc: Vec<u8>, passes: bool| {
+        let mut file = File::new(2, 'B');
+        file.icc = icc;
+        let found = verdict(&file);
+        let right = if passes {
+            found == Check::Passed("2b".into())
+        } else {
+            breaks(&found, "6.2.3")
+        };
+        if !right {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    };
+    for (name, kind, least) in [
+        (b"desc", b"text", 12),
+        (b"cprt", b"desc", 8),
+        (b"wtpt", b"curv", 20),
+        (b"rXYZ", b"curv", 20),
+        (b"gXYZ", b"para", 20),
+        (b"bXYZ", b"text", 20),
+        (b"rTRC", b"XYZ ", 12),
+        (b"gTRC", b"text", 12),
+        (b"bTRC", b"mluc", 12),
+    ] {
+        let what = String::from_utf8_lossy(name);
+        let entry = tag(name);
+        let start = u32::from_be_bytes(ICC[entry + 4..entry + 8].try_into().unwrap()) as usize;
+        check(
+            format!("{what} of another kind"),
+            profiled(start, kind),
+            false,
+        );
+        check(
+            format!("{what} without its empty bytes"),
+            profiled(start + 7, &[1]),
+            false,
+        );
+        for (size, passes) in [(least, true), (least - 1, false)] {
+            let icc = profiled(entry + 8, &[0, 0, 0, size]);
+            check(format!("{what} with {size} bytes"), icc, passes);
+        }
+    }
+    for (kind, least) in [(b"mft1", 48), (b"mft2", 52), (b"mAB ", 32)] {
+        let what = String::from_utf8_lossy(kind);
+        check(format!("a table {what}"), table(kind, least), true);
+        check(format!("half of {what}"), table(kind, least - 1), false);
+    }
+    check("a table back".into(), table(b"mBA ", 60), false);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The page has its own colours instead of those of a device, and no intent.
 fn own_colours() -> File {
     let mut file = File::new(2, 'B');
@@ -1262,6 +1661,22 @@ fn colours_that_stand_for_those_of_a_device_have_to_fit() {
         }),
         ("Lab", "6.2.3.3", "6.2.4.3", false, |f| {
             f.resources += "/ColorSpace << /DefaultRGB [/Lab << /WhitePoint [0.95 1 1.09] >>] >>";
+        }),
+        // Inks are of a device too, whatever they are mixed from.
+        ("an ink for grey", "6.2.3.3", "6.2.4.3", false, |f| {
+            f.resources += "/ColorSpace << /DefaultGray [/Separation /Black /DeviceGray 8 0 R] >>";
+            f.more.push(stream(
+                "/FunctionType 4 /Domain [0 1] /Range [0 1]",
+                "{ 1 exch sub }",
+            ));
+        }),
+        ("three inks", "6.2.3.3", "6.2.4.3", false, |f| {
+            f.resources += "/ColorSpace << /DefaultRGB \
+                            [/DeviceN [/Cyan /Magenta /Yellow] /DeviceRGB 8 0 R] >>";
+            f.more.push(stream(
+                "/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]",
+                "{ }",
+            ));
         }),
         ("a broken profile", "6.2.3.2", "6.2.4.2", false, |f| {
             f.resources += "/ColorSpace << /DefaultRGB [/ICCBased 8 0 R] >>";
@@ -1445,6 +1860,109 @@ fn files_that_belong_to_the_document_are_named_in_a_list() {
 }
 
 #[test]
+fn files_belong_only_to_some_parts_of_the_document() {
+    const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
+    const IMAGE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                         /ColorSpace /DeviceGray /BitsPerComponent 8";
+    // Object 8 is the file. What is added here begins with object 10.
+    let cases: [(&str, bool, fn(&mut File)); 19] = [
+        ("the document", true, |f| f.catalog += " /AF [8 0 R]"),
+        ("a page", true, |f| f.page += "/AF [8 0 R]"),
+        ("a picture", true, |f| {
+            f.resources += "/XObject << /X 10 0 R >>";
+            f.more.push(stream(&format!("{IMAGE} /AF [8 0 R]"), "a"));
+        }),
+        ("the mask of a picture", true, |f| {
+            f.resources += "/XObject << /X 10 0 R >>";
+            f.more.push(stream(&format!("{IMAGE} /SMask 11 0 R"), "a"));
+            f.more.push(stream(&format!("{IMAGE} /AF [8 0 R]"), "a"));
+        }),
+        ("a form", true, |f| {
+            f.resources += "/XObject << /X 10 0 R >>";
+            f.more.push(stream(&format!("{FORM} /AF [8 0 R]"), ""));
+        }),
+        ("a form in a form that is in itself", true, |f| {
+            f.resources += "/XObject << /X 10 0 R >>";
+            let inside = "/Resources << /XObject << /X 10 0 R /Y 11 0 R >> >>";
+            f.more.push(stream(&format!("{FORM} {inside}"), ""));
+            f.more.push(stream(&format!("{FORM} /AF [8 0 R]"), ""));
+        }),
+        ("a note", true, |f| {
+            f.page += "/Annots [<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] /F 4 \
+                       /AP << /N 10 0 R >> /AF [8 0 R] >>]";
+            f.more.push(stream(FORM, ""));
+        }),
+        ("the look of a note", true, |f| {
+            f.page += "/Annots [<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] /F 4 \
+                       /AP << /N 10 0 R >> >>]";
+            f.more.push(stream(&format!("{FORM} /AF [8 0 R]"), ""));
+        }),
+        ("a list of properties", true, |f| {
+            f.resources += "/Properties << /P << /AF [8 0 R] >> >>";
+            f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("a part of the structure that goes around", true, |f| {
+            f.catalog += " /StructTreeRoot 10 0 R";
+            f.more.extend([
+                b"<< /Type /StructTreeRoot /K 11 0 R >>".to_vec(),
+                b"<< /Type /StructElem /S /Document /P 10 0 R /K [3 12 0 R 11 0 R] >>".to_vec(),
+                b"<< /S /P /P 11 0 R /AF [8 0 R] >>".to_vec(),
+            ]);
+        }),
+        ("a font", false, |f| {
+            f.resources += "/Font << /F 10 0 R >>";
+            f.more.push(
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /AF [8 0 R] >>".to_vec(),
+            );
+        }),
+        ("the document information", false, |f| {
+            f.trailer += " /Info 10 0 R";
+            f.more.push(b"<< /Title (a) /AF [8 0 R] >>".to_vec());
+        }),
+        ("an action", false, |f| {
+            f.catalog += " /OpenAction << /Type /Action /S /GoTo /D [3 0 R /Fit] /AF [8 0 R] >>";
+        }),
+        ("a graphics state", false, |f| {
+            f.resources += "/ExtGState << /G << /AF [8 0 R] >> >>";
+        }),
+        ("the list of pages", false, |f| f.pages += "/AF [8 0 R]"),
+        ("the root of the structure", false, |f| {
+            f.catalog += " /StructTreeRoot << /Type /StructTreeRoot /AF [8 0 R] >>";
+        }),
+        ("a place in the structure", false, |f| {
+            f.catalog += " /StructTreeRoot << /Type /StructTreeRoot \
+                          /K << /Type /MCR /MCID 0 /Pg 3 0 R /AF [8 0 R] >> >>";
+        }),
+        ("something that nothing leads to", false, |f| {
+            f.more.push(b"<< /AF [8 0 R] >>".to_vec());
+        }),
+        ("a picture that nothing leads to", false, |f| {
+            f.more.push(stream(&format!("{IMAGE} /AF [8 0 R]"), "a"));
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, passes, change) in cases {
+        let mut file = File::new(3, 'B');
+        file.attach("/AFRelationship /Data", MODIFIED, b"canary");
+        change(&mut file);
+        // The file belongs to the document too, so only the other place can be wrong.
+        if !passes {
+            file.catalog += " /AF [8 0 R]";
+        }
+        let found = verdict(&file);
+        let expected = if passes {
+            Check::Passed("3b".into())
+        } else {
+            Check::Violations(vec!["6.8 (/AF)".into()])
+        };
+        if found != expected {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn a_drawing_or_a_colour_made_of_itself_is_no_pass() {
     let form = |inside: &str| {
         stream(
@@ -1475,13 +1993,7 @@ fn a_drawing_or_a_colour_made_of_itself_is_no_pass() {
 
     let mut turns = File::new(2, 'B');
     turns.resources += "/ColorSpace << /DefaultRGB 8 0 R >>";
-    turns
-        .more
-        .push(b"[/DeviceN [/Cyan /Magenta /Yellow] /DeviceRGB 9 0 R]".to_vec());
-    turns.more.push(stream(
-        "/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]",
-        "{ }",
-    ));
+    turns.more.push(b"[/DeviceRGB]".to_vec());
 
     for (what, file) in [
         ("a form in itself", alone),

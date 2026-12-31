@@ -8,7 +8,7 @@ use slint::{ComponentHandle, Model};
 use std::path::PathBuf;
 use std::rc::Rc;
 use wathaeq_core::{
-    measure_text, Allowed, EditSession, Limits, PageSize, Protection, Rect, SaveMode,
+    measure_text, Allowed, Document, EditSession, Limits, PageSize, Protection, Rect, SaveMode,
 };
 use wathaeq_slint::{CompareRow, Comparing, TabSet, ViewerWindow};
 
@@ -784,6 +784,32 @@ fn only_letters_that_changed_hide_a_drawing() {
         let (words, pictures, ..) =
             edited(photo(SHADES, "water"), photo([190, 140, 90, 40], "gas"));
         assert_eq!((words, pictures), (1, 1));
+    });
+}
+
+#[test]
+fn a_line_just_below_a_word_that_changed_is_not_called_the_same() {
+    on_ui_thread(|| {
+        let words = |word: &str| lines(700, &["The tenant pays for all of the", word]);
+        // The lowest place that the letters of the other word take, from the top of the page.
+        let bottom = ["water", "gas"].map(|word| {
+            let doc = Document::open(drawn(&words(word), SHADES), Limits::attachment()).unwrap();
+            let text = doc.page_text(0).unwrap();
+            let ends = text.glyphs.iter().map(|g| g.rect.y + g.rect.h);
+            ends.fold(0.0, f32::max)
+        });
+        // Two points further down begins a line, which is one point thick.
+        let y = 842.0 - bottom[0].max(bottom[1]) - 3.0;
+        let page = |wide: i32, word: &str| {
+            let line = format!("0.2 g 74 {y} {wide} 1 re f 0 g ");
+            drawn(&(line + &words(word)), SHADES)
+        };
+        let (words, pictures, unsure, uncompared) = edited(page(6, "water"), page(14, "gas"));
+        assert_eq!((words, uncompared), (1, 0));
+        assert!(pictures > 0 || unsure > 0, "the other line is not told");
+        // The same line leaves nothing open.
+        let same = edited(page(14, "water"), page(14, "gas"));
+        assert_eq!(same, (1, 0, 0, 0));
     });
 }
 

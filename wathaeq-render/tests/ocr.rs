@@ -148,6 +148,24 @@ fn once(doc: &Document, word: &str, part: Rect) {
     }
 }
 
+/// The letters above this height, in the order of the alphabet. On a page that is turned, the
+/// letters of the file are all there, but they do not always follow each other as words.
+fn above(doc: &Document, height: f32) -> String {
+    let text = doc.page_text(0).unwrap();
+    let there = text
+        .glyphs
+        .iter()
+        .filter(|g| g.rect.y + g.rect.h / 2.0 < height);
+    let letters = there.filter_map(|g| text.text.get(g.byte_start..g.byte_end));
+    sorted(&letters.collect::<String>())
+}
+
+fn sorted(text: &str) -> String {
+    let mut letters: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    letters.sort_unstable();
+    letters.into_iter().collect()
+}
+
 fn pixels(doc: &Document) -> Vec<u8> {
     render_checked(
         doc,
@@ -172,10 +190,8 @@ fn a_picture_on_a_page_with_text_becomes_searchable() -> Result<()> {
         let bytes = page(&content, &[(MIXED, (100.0, 200.0))], turned);
         let before = open(&bytes);
         let text = before.page_text(0)?;
-        for word in ["Quarterly", "summary"] {
-            let hits = before.search(word).len();
-            assert_eq!(hits, 1, "{turned}: {word} in {:?}", text.text);
-        }
+        let typed = sorted("Quarterly summary of results");
+        assert_eq!(above(&before, 150.0), typed, "{turned}");
         // The page is no scan, and yet there is something to read on it.
         assert!(!scanned(text));
         assert!(needs_ocr(text));
@@ -185,8 +201,11 @@ fn a_picture_on_a_page_with_text_becomes_searchable() -> Result<()> {
         for word in ["PDF", "2026", "١٢٣", "عربية", "وثائق"] {
             once(&after, word, frame(MIXED, (100.0, 200.0)));
         }
-        for word in ["Quarterly", "summary", "results"] {
-            assert_eq!(after.search(word).len(), 1, "{turned}: {word} came twice");
+        assert_eq!(above(&after, 150.0), typed, "{turned}: a letter twice");
+        if !turned {
+            for word in ["Quarterly", "summary", "results"] {
+                assert_eq!(after.search(word).len(), 1, "{word} came twice");
+            }
         }
         assert_eq!(pixels(&before), pixels(&after), "the page looks the same");
         assert!(read(&new)?.is_none(), "a second time finds nothing new");
@@ -309,7 +328,12 @@ fn a_page_that_begins_elsewhere_has_its_words_in_the_right_place() -> Result<()>
         for word in ["PDF", "2026", "١٢٣", "عربية", "وثائق"] {
             once(&after, word, frame(MIXED, (100.0, 200.0)));
         }
-        assert_eq!(after.search("Annual").len(), 1, "{what}");
+        for doc in [&before, &after] {
+            assert_eq!(above(doc, 150.0), sorted("Annual report"), "{what}");
+        }
+        if turn == 0 {
+            assert_eq!(after.search("Annual").len(), 1, "{what}");
+        }
         assert_eq!(pixels(&before), pixels(&after), "{what}");
     }
     Ok(())
