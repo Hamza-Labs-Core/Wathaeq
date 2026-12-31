@@ -457,6 +457,8 @@ fn import_summary(report: &wathaeq_core::forms::exchange::Report, rtl: bool) -> 
             (Rejection::Ambiguous, true) => "اسم الحقل مكرّر.".into(),
             (Rejection::Choice, false) => "The value is not an allowed choice.".into(),
             (Rejection::Choice, true) => "القيمة ليست من الخيارات المسموح بها.".into(),
+            (Rejection::SameWords, false) => "Several buttons have this option.".into(),
+            (Rejection::SameWords, true) => "هذا الخيار مشترك بين عدة أزرار.".into(),
             (Rejection::Type, false) => "The value does not match the field type.".into(),
             (Rejection::Type, true) => "القيمة لا تناسب نوع الحقل.".into(),
             (Rejection::Field(FieldProblem::ReadOnly), false) => "This field is read-only.".into(),

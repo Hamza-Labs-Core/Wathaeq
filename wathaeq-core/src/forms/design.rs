@@ -908,23 +908,58 @@ impl Sheet<'_> {
         if state.is_none() || boxes.len() < 2 || boxes.iter().any(twin) {
             return Ok(());
         }
+        let refused = || Error::FieldDesign(DesignProblem::Refused);
         let node = &nodes[group];
         let mut dict = changes.load(node.id, &node.dict)?;
-        let was = |key: &[u8]| match dict.dict_get(key) {
-            Some(V::Name(n)) => Some(n) == state.as_ref(),
-            _ => false,
-        };
-        let (value, start) = (was(b"V"), was(b"DV"));
-        if value {
-            dict.dict_set(b"V", V::name(b"Off"));
+        let mut changed = false;
+        for key in [&b"V"[..], b"DV"] {
+            let Some((held, own)) = self.held(&dict, group, key)? else {
+                continue;
+            };
+            if state.as_ref() != Some(&held) {
+                continue;
+            }
+            // What the groups above say is about other fields too, so it stays as it is.
+            if !own {
+                return Err(refused());
+            }
+            if key == b"V" {
+                dict.dict_set(key, V::name(b"Off"));
+            } else {
+                let mut above = self.tree.chain(group).skip(1);
+                if above.any(|n| n.dict.contains_key(key)) {
+                    return Err(refused());
+                }
+                dict.dict_remove(key);
+            }
+            changed = true;
         }
-        if start {
-            dict.dict_remove(b"DV");
-        }
-        if value || start {
+        if changed {
             changes.store(node.id, dict);
         }
         Ok(())
+    }
+
+    /// The state that a radio group names under `key`, and whether it says so itself. Otherwise a
+    /// group above it does. `dict` is the group as it will be.
+    fn held(&self, dict: &V, group: usize, key: &[u8]) -> Result<Option<(Vec<u8>, bool)>> {
+        let (node, own) = match dict.dict_get(key) {
+            Some(V::Name(state)) => return Ok(Some((state.clone(), true))),
+            Some(V::Null) => return Ok(None),
+            Some(_) => (&self.tree.nodes[group], true),
+            None => {
+                let mut above = self.tree.chain(group).skip(1);
+                match above.find(|n| n.dict.contains_key(key)) {
+                    Some(node) => (node, false),
+                    None => return Ok(None),
+                }
+            }
+        };
+        match node.dict.get::<HObject<'_>>(key) {
+            None | Some(HObject::Null(_)) => Ok(None),
+            Some(HObject::Name(state)) => Ok(Some((state.as_ref().to_vec(), own))),
+            Some(_) => Err(DesignProblem::Refused.into()),
+        }
     }
 
     /// Name the states of these buttons of a radio group after their places. What is chosen, and
@@ -937,28 +972,28 @@ impl Sheet<'_> {
             let place = states.iter().position(|s| s == state)?;
             Some(place.to_string().into_bytes())
         };
-        if states.iter().all(|s| new(s).as_ref() == Some(s)) {
-            return Ok(());
-        }
         let node = &nodes[group];
         let mut dict = changes.load(node.id, &node.dict)?;
+        // This comes first: a value can be wrong when all buttons keep their names.
         for key in [&b"V"[..], b"DV"] {
-            let state = match dict.dict_get(key) {
-                Some(V::Name(state)) if state != b"Off" => state,
-                Some(V::Name(_) | V::Null) => continue,
-                None if !self
-                    .tree
-                    .chain(group)
-                    .skip(1)
-                    .any(|n| n.dict.contains_key(key)) =>
-                {
-                    continue
-                }
-                // Not in the group, so it would come to mean another button.
-                _ => return Err(refused()),
+            let Some((state, own)) = self.held(&dict, group, key)? else {
+                continue;
             };
-            let state = new(state).ok_or_else(refused)?;
-            dict.dict_set(key, V::Name(state));
+            if state == b"Off" {
+                continue;
+            }
+            let name = new(&state).ok_or_else(refused)?;
+            if name == state {
+                continue;
+            }
+            // Not in the group, so it would come to mean another button.
+            if !own {
+                return Err(refused());
+            }
+            dict.dict_set(key, V::Name(name));
+        }
+        if states.iter().all(|s| new(s).as_ref() == Some(s)) {
+            return Ok(());
         }
         changes.store(node.id, dict);
         for (place, (button, was)) in boxes.iter().zip(&states).enumerate() {
@@ -1420,6 +1455,10 @@ impl Design<'_> {
         let listed = tree.listed(sheet.doc, group)?;
         if !tree.buttons(sheet.doc.limits(), group, option).is_empty() {
             return Err(DesignProblem::OptionTaken.into());
+        }
+        // A longer list could not be read again.
+        if tree.boxes(group).len() >= MAX_OPTIONS {
+            return Err(DesignProblem::Refused.into());
         }
         let (list, state) = sheet.enlist(changes, group, option, listed)?;
         name_button(&mut button, &state);
