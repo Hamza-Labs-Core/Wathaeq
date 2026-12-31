@@ -285,6 +285,12 @@ fn lineage<'a>(dict: &HDict<'a>) -> Vec<HDict<'a>> {
     out
 }
 
+/// What a dictionary has under `key`. Null, and what points to nothing, is the same as no entry.
+fn entry<'a>(dict: &HDict<'a>, key: &[u8]) -> Option<HObject<'a>> {
+    dict.get::<HObject<'a>>(key)
+        .filter(|object| !matches!(object, HObject::Null(_)))
+}
+
 /// Reads text of a form, up to one limit for the whole form. Fields can share objects, so a
 /// small file could otherwise ask for the same long text thousands of times.
 struct Reader {
@@ -401,30 +407,32 @@ impl Reader {
             .collect()
     }
 
-    /// What the buttons of a group stand for, by the order of its buttons. `None` for a
-    /// group without a list of its own, or with one that does not fit its buttons. Then the names
-    /// of the states are all there is.
-    fn exports(&self, group: &HDict<'_>, id: ObjId) -> Option<Vec<(ObjId, String)>> {
-        let list = group.get::<HArray<'_>>(b"Opt")?;
-        let count = list.raw_iter().take(MAX_OPTIONS + 1).count();
+    /// What the buttons of a group stand for, by the order of its buttons. The first of `chain` is
+    /// the group, and the others are those it inherits from. `None` without a list, or with one
+    /// that does not fit the buttons. Then the names of the states are all there is.
+    fn exports(&self, chain: &[HDict<'_>], id: ObjId) -> Option<Vec<(ObjId, String)>> {
+        let group = chain.first()?;
+        let list = chain.iter().find_map(|d| entry(d, b"Opt"))?.into_array()?;
+        let kids = match entry(group, b"Kids") {
+            Some(kids) => Some(kids.into_array()?),
+            None => None,
+        };
+        // Many groups can inherit the same long list, so each reads no more than it has buttons.
+        let most = MAX_OPTIONS + 1;
+        let count = kids
+            .as_ref()
+            .map_or(1, |kids| kids.raw_iter().take(most).count());
         self.charge(16 * count)?;
-        let words = list
-            .iter::<HString<'_>>()
-            .take(count)
-            .map(|s| self.decode(s.as_bytes()))
-            .collect::<Option<Vec<_>>>()?;
-        let buttons = if group.contains_key(b"Kids") {
-            let kids = group.get::<HArray<'_>>(b"Kids")?;
-            let ids = kids.raw_iter().take(count + 1).map(|kid| match kid {
+        if count == most || list.raw_iter().take(count + 1).count() != count {
+            return None;
+        }
+        let buttons: Vec<_> = if let Some(kids) = kids {
+            let ids = kids.raw_iter().map(|kid| match kid {
                 MaybeRef::Ref(r) => obj_id(r.into()),
                 MaybeRef::NotRef(_) => None,
             });
             let ids = ids.collect::<Option<Vec<_>>>()?;
-            let states: Vec<_> = kids
-                .iter::<HDict<'_>>()
-                .take(count + 1)
-                .map(|kid| on_state(&kid))
-                .collect();
+            let states: Vec<_> = kids.iter::<HDict<'_>>().map(|kid| on_state(&kid)).collect();
             if states.len() != ids.len() {
                 return None;
             }
@@ -432,7 +440,11 @@ impl Reader {
         } else {
             vec![(id, on_state(group))]
         };
-        if count > MAX_OPTIONS || words.len() != count || buttons.len() != count {
+        let words = list
+            .iter::<HString<'_>>()
+            .map(|s| self.decode(s.as_bytes()))
+            .collect::<Option<Vec<_>>>()?;
+        if words.len() != count {
             return None;
         }
         // A state with the number of another button may mean the option of that one.
@@ -839,7 +851,11 @@ fn read_form(doc: &Document) -> Vec<RawField> {
             });
             let export = if matches!(kind, FieldKind::Radio | FieldKind::CheckBox) {
                 let known = exports.entry(holder_id).or_insert_with(|| {
-                    let list = reader.exports(holder, holder_id);
+                    // The group is read afresh. `holder` was reached from this box, and nothing
+                    // that was read on the way to an object can be read again from there.
+                    let group = ObjectIdentifier::new(holder_id.0, i32::from(holder_id.1));
+                    let group = xref.get::<HDict<'_>>(group);
+                    let list = group.and_then(|g| reader.exports(&lineage(&g), holder_id));
                     list.unwrap_or_default().into_iter().collect()
                 });
                 known.get(&id).cloned()

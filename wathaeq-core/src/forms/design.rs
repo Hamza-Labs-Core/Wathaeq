@@ -665,7 +665,7 @@ impl<'a> Tree<'a> {
             return Vec::new();
         }
         let node = &self.nodes[group];
-        let listed = Reader::new(limits).exports(&node.dict, node.id);
+        let listed = Reader::new(limits).exports(&lineage(&node.dict), node.id);
         let mut boxes = self.boxes(group);
         boxes.retain(|i| match &listed {
             Some(all) => all
@@ -677,16 +677,25 @@ impl<'a> Tree<'a> {
     }
 
     /// The options of a radio group that has them in a list, by the order of its buttons. Refused
-    /// when it is not certain which button each of them belongs to.
+    /// when it is not certain which button each of them belongs to, or when the list is that of a
+    /// group above. Other fields can have that one too.
     fn listed(&self, doc: &Document, group: usize) -> Result<Option<Listed>> {
-        let mut chain = self.chain(group);
-        if self.kind(group) != "radio" || !chain.any(|n| n.dict.contains_key(b"Opt")) {
+        if self.kind(group) != "radio" {
             return Ok(None);
         }
         let refused = || Error::FieldDesign(DesignProblem::Refused);
         let node = &self.nodes[group];
+        let above = lineage(&node.dict);
+        if entry(&node.dict, b"Opt").is_none() {
+            let lists = |dict: &HDict<'_>| entry(dict, b"Opt").is_some();
+            // What a field inherits from and what holds it should be the same, but need not be.
+            if above.iter().any(lists) || self.chain(group).any(|n| lists(&n.dict)) {
+                return Err(refused());
+            }
+            return Ok(None);
+        }
         let words = Reader::new(doc.limits())
-            .exports(&node.dict, node.id)
+            .exports(&above, node.id)
             .ok_or_else(refused)?;
         let boxes = self.boxes(group);
         let same = |(i, (id, _)): (&usize, &(ObjId, String))| self.nodes[*i].id == *id;
@@ -1118,7 +1127,7 @@ impl Sheet<'_> {
                 b"MaxLen",
                 b"WathaeqISODate",
             ];
-            let speaks = |n: &Node<'_>| says.iter().any(|key| n.dict.contains_key(key));
+            let speaks = |n: &Node<'_>| says.iter().any(|key| entry(&n.dict, key).is_some());
             if !self.tree.is_group(at) || self.tree.chain(at).any(speaks) {
                 return Err(DesignProblem::Group.into());
             }
