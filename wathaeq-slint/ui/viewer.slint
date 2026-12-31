@@ -1733,8 +1733,9 @@ export component WathaeqViewer inherits Rectangle {
             if e.text == Key.Tab && !e.modifiers.shift && keys.has-focus && link-keys.enter() {
                 return accept;
             }
+            // In the designer it goes from one control to the next.
             if e.text == Key.Tab && !e.modifiers.shift && Forms.available && !root.organize-mode
-                && !root.update-installing && Forms.go(1) {
+                && (keys.has-focus || !Forms.designing) && !root.update-installing && Forms.go(1) {
                 return accept;
             }
             if e.text == Key.PageDown {
@@ -2606,6 +2607,8 @@ export component WathaeqViewer inherits Rectangle {
 
         if Forms.designing && Markup.available && !root.organize-mode && root.pages > 0: FormDesigner {
             enabled: !root.update-installing;
+            // Without the toolbar.
+            room: root.height - 48px;
             closed => { keys.focus(); }
         }
         if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {

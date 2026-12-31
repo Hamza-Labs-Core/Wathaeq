@@ -1606,6 +1606,10 @@ impl Desk {
             }
             Err(err) => {
                 drop(s);
+                if let (Action::Design(..), Error::FieldDesign(problem)) = (&action, &err) {
+                    super::forms::design_refused(win, *problem);
+                    return false;
+                }
                 let text = match action {
                     Action::Attach(..) | Action::Detach(_) => if rtl { "تعذّر تعديل المرفق. تحقّق من حجم الملف والأذونات." } else { "Could not change the attachment. Check the file size and permissions." }.to_string(),
                     Action::Import(..)=>if rtl {"تعذّر استيراد التعليقات. تحقّق من الملف والصفحات."}else{"Cannot import comments. Check the file and page numbers."}.to_string(),

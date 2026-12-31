@@ -12,8 +12,8 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use wathaeq_core::{
-    read_date, write_date, EditNotice, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form,
-    FormField, Quad, Rect,
+    read_date, write_date, DesignProblem, EditNotice, FieldDesign, FieldFormat, FieldId, FieldKind,
+    FieldProblem, FieldShape, FieldTool, FieldValue, Form, FormField, Quad, Rect,
 };
 
 /// Letters the file's own fonts do not have, such as Arabic, are drawn with this one.
@@ -141,6 +141,11 @@ impl Session {
                 h: r.h,
                 kind: kind_number(field.kind),
                 label: field.label.as_str().into(),
+                option: field
+                    .widgets
+                    .get(widget)
+                    .map_or("", |w| w.option.as_str())
+                    .into(),
                 text: if field.kind == FieldKind::List {
                     field
                         .items
@@ -174,7 +179,9 @@ impl Session {
             .enumerate()
             .filter(|(_, (f, w))| {
                 // A group of radio buttons counts once.
-                *w == 0 && self.forms.form.fields[*f].required && self.forms.form.fields[*f].is_empty()
+                *w == 0
+                    && self.forms.form.fields[*f].required
+                    && self.forms.form.fields[*f].is_empty()
             })
             .map(|(place, _)| place)
     }
@@ -265,6 +272,167 @@ fn problem_text(problem: &FieldProblem, rtl: bool) -> String {
     }
 }
 
+/// Why a field could not be made or changed. Names are left out: they may say too much on a
+/// picture of the window.
+fn design_text(problem: DesignProblem, rtl: bool) -> &'static str {
+    match (problem, rtl) {
+        (DesignProblem::Name, false) => {
+            "Enter a name of up to 256 bytes, with words between the periods."
+        }
+        (DesignProblem::Name, true) => "أدخل اسمًا لا يزيد على 256 بايت، مع كلمة بين كل نقطتين.",
+        (DesignProblem::Depth, false) => "Use at most 16 parts in a name.",
+        (DesignProblem::Depth, true) => "استخدم 16 جزءًا على الأكثر في الاسم.",
+        (DesignProblem::Taken, false) => "Another field already uses this name.",
+        (DesignProblem::Taken, true) => "يستخدم حقل آخر هذا الاسم.",
+        (DesignProblem::Group, false) => {
+            "This name clashes with a group or with a field of another kind. Choose another name."
+        }
+        (DesignProblem::Group, true) => {
+            "يتعارض هذا الاسم مع مجموعة أو مع حقل من نوع آخر. اختر اسمًا آخر."
+        }
+        (DesignProblem::Missing, false) => "There is no such field or option on this page.",
+        (DesignProblem::Missing, true) => "لا يوجد حقل أو خيار كهذا في هذه الصفحة.",
+        (DesignProblem::OptionNeeded, false) => {
+            "This group has several buttons. Enter the option of one of them."
+        }
+        (DesignProblem::OptionNeeded, true) => "في هذه المجموعة عدة أزرار. أدخل خيار أحدها.",
+        (DesignProblem::Option, false) => "Enter an option for this button. It can't be “Off”.",
+        (DesignProblem::Option, true) => "أدخل خيارًا لهذا الزر. لا يمكن استخدام «Off».",
+        (DesignProblem::OptionTaken, false) => "This group already has a button for that option.",
+        (DesignProblem::OptionTaken, true) => "في هذه المجموعة زر لهذا الخيار.",
+        (DesignProblem::Choices, false) => {
+            "Enter the choices with commas between them, each only once."
+        }
+        (DesignProblem::Choices, true) => "أدخل الخيارات مفصولة بفواصل، كل خيار مرة واحدة.",
+        (DesignProblem::MaxLength, false) => {
+            "Enter the maximum length as a whole number above zero."
+        }
+        (DesignProblem::MaxLength, true) => "أدخل الحد الأقصى للأحرف رقمًا صحيحًا أكبر من صفر.",
+        (DesignProblem::Description, false) => "Use a shorter description on one line.",
+        (DesignProblem::Description, true) => "استخدم وصفًا أقصر في سطر واحد.",
+        (DesignProblem::Position, false) => {
+            "The field must be inside the page, with a width and a height."
+        }
+        (DesignProblem::Position, true) => "يجب أن يكون الحقل داخل الصفحة وله عرض وارتفاع.",
+        (_, false) => "This form can't be changed here. Check the document's permissions.",
+        (_, true) => "لا يمكن تغيير هذا النموذج هنا. تحقّق من أذونات المستند.",
+    }
+}
+
+/// Say why a field was not made or changed: beside its name while the designer is open.
+fn say_design(win: &ViewerWindow, words: &str) {
+    let ui = win.global::<Forms>();
+    ui.set_problem(words.into());
+    ui.set_at_design(true);
+    win.set_error_text(if ui.get_designing() { "" } else { words }.into());
+}
+
+/// The document did not take the change.
+pub(crate) fn design_refused(win: &ViewerWindow, problem: DesignProblem) {
+    say_design(win, design_text(problem, win.get_rtl()));
+}
+
+/// Digits of Arabic as those a number is read from.
+fn plain_digits(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '٠'..='٩' => char::from(b'0' + (c as u32 - 0x660) as u8),
+            '۰'..='۹' => char::from(b'0' + (c as u32 - 0x6f0) as u8),
+            '٫' => '.',
+            _ => c,
+        })
+        .collect()
+}
+
+/// The place in points: left, top, width and height.
+fn place_from(text: &str) -> Option<Rect> {
+    let digits = plain_digits(text);
+    let numbers: Option<Vec<f32>> = digits
+        .split_whitespace()
+        .map(|n| n.parse::<f32>().ok().filter(|n| n.is_finite()))
+        .collect();
+    match numbers?[..] {
+        [x, y, w, h] => Some(Rect { x, y, w, h }),
+        _ => None,
+    }
+}
+
+/// What was asked for in the designer belongs to the last document, and so does what was wrong.
+pub(crate) fn reset_design(win: &ViewerWindow) {
+    let ui = win.global::<Forms>();
+    ui.set_problem("".into());
+    ui.set_at_design(false);
+    ui.set_design_kind(0);
+    ui.set_design_name("".into());
+    ui.set_design_about("".into());
+    ui.set_design_choices("".into());
+    ui.set_design_option("".into());
+    ui.set_design_limit("".into());
+    ui.set_design_left("36".into());
+    ui.set_design_top("36".into());
+    ui.set_design_width("144".into());
+    ui.set_design_height("24".into());
+    ui.set_design_required(false);
+    ui.set_design_read_only(false);
+    ui.set_design_multiline(false);
+    ui.set_design_multiple(false);
+    ui.set_design_editable(false);
+}
+
+/// What the designer asks for, from the number of its tool. `None` for a number it does not have.
+fn design_tool(
+    ui: &Forms<'_>,
+    kind: i32,
+    options: &str,
+) -> Option<Result<FieldTool, DesignProblem>> {
+    let option = options.trim();
+    let choices = || {
+        options
+            .split([',', '،'])
+            .map(|s| s.trim().to_string())
+            .collect::<Vec<_>>()
+    };
+    let shape = match kind {
+        0 => FieldShape::Text {
+            multiline: ui.get_design_multiline(),
+        },
+        1 => FieldShape::Tick,
+        2 => FieldShape::Combo {
+            options: choices(),
+            editable: ui.get_design_editable(),
+        },
+        3 => FieldShape::Date,
+        4 => FieldShape::Signature,
+        5 if option.is_empty() => return Some(Ok(FieldTool::Move)),
+        5 => return Some(Ok(FieldTool::MoveOption(option.into()))),
+        6 if option.is_empty() => return Some(Ok(FieldTool::Remove)),
+        6 => return Some(Ok(FieldTool::RemoveOption(option.into()))),
+        7 => FieldShape::Radio {
+            option: option.into(),
+        },
+        8 => FieldShape::List {
+            options: choices(),
+            multiple: ui.get_design_multiple(),
+        },
+        _ => return None,
+    };
+    let limit = plain_digits(ui.get_design_limit().trim());
+    let max_len = match kind {
+        0 if !limit.is_empty() => match limit.parse::<usize>() {
+            Ok(most) => Some(most),
+            Err(_) => return Some(Err(DesignProblem::MaxLength)),
+        },
+        _ => None,
+    };
+    Some(Ok(FieldTool::Field(FieldDesign {
+        shape,
+        description: ui.get_design_about().trim().into(),
+        required: ui.get_design_required(),
+        read_only: ui.get_design_read_only(),
+        max_len,
+    })))
+}
+
 fn import_summary(report: &wathaeq_core::forms::exchange::Report, rtl: bool) -> String {
     use std::fmt::Write;
     use wathaeq_core::forms::exchange::Rejection;
@@ -289,6 +457,8 @@ fn import_summary(report: &wathaeq_core::forms::exchange::Report, rtl: bool) -> 
             (Rejection::Ambiguous, true) => "اسم الحقل مكرّر.".into(),
             (Rejection::Choice, false) => "The value is not an allowed choice.".into(),
             (Rejection::Choice, true) => "القيمة ليست من الخيارات المسموح بها.".into(),
+            (Rejection::SameWords, false) => "Several buttons have this option.".into(),
+            (Rejection::SameWords, true) => "هذا الخيار مشترك بين عدة أزرار.".into(),
             (Rejection::Type, false) => "The value does not match the field type.".into(),
             (Rejection::Type, true) => "القيمة لا تناسب نوع الحقل.".into(),
             (Rejection::Field(FieldProblem::ReadOnly), false) => "This field is read-only.".into(),
@@ -315,10 +485,16 @@ pub(crate) fn fits(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
     let Action::Fill(id, value) = action else {
         return true;
     };
-    let checked = desk.parts.state.borrow().edit.check_field(*id, value, font());
+    let checked = desk
+        .parts
+        .state
+        .borrow()
+        .edit
+        .check_field(*id, value, font());
     if let Ok(Err(problem)) = checked {
         let ui = win.global::<Forms>();
         ui.set_problem(problem_text(&problem, win.get_rtl()).into());
+        ui.set_at_design(false);
         ui.set_bar(true);
         return false;
     }
@@ -361,7 +537,9 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
         super::markup::sync_rows(model, fresh.remove(page).unwrap_or_default());
     }
     for (page, rows) in fresh {
-        models.borrow_mut().insert(page, Rc::new(VecModel::from(rows)));
+        models
+            .borrow_mut()
+            .insert(page, Rc::new(VecModel::from(rows)));
         added = true;
     }
     if added {
@@ -459,7 +637,11 @@ pub(crate) fn run(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
             ui.set_problem("".into());
             win.set_error_text("".into());
             // The field shows the value as it was understood.
-            let open = s.forms.focused.and_then(|p| s.field_at(p)).map(|(f, _)| f.id);
+            let open = s
+                .forms
+                .focused
+                .and_then(|p| s.field_at(p))
+                .map(|(f, _)| f.id);
             if matches!(action, Action::Fill(id, _) if open == Some(*id)) {
                 s.forms.edited = None;
             }
@@ -472,6 +654,7 @@ pub(crate) fn run(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
         }
         Ok(Err(problem)) => {
             ui.set_problem(problem_text(&problem, rtl).into());
+            ui.set_at_design(false);
             ui.set_bar(true);
             false
         }
@@ -834,66 +1017,71 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     });
     let f = Rc::clone(&filler);
     ui.on_design(move |kind, name, options, position| {
-        use wathaeq_core::FieldTool;
         let Some(win) = f.window() else { return };
-        let tool = match kind {
-            0 => FieldTool::Text,
-            1 => FieldTool::Tick,
-            2 => FieldTool::Choice(
-                options
-                    .split([',', '،'])
-                    .map(|s| s.trim().to_string())
-                    .collect(),
-            ),
-            3 => FieldTool::Date,
-            4 => FieldTool::Signature,
-            5 => FieldTool::Move,
-            6 => FieldTool::Remove,
-            _ => return,
-        };
-        let digits: String = position
-            .chars()
-            .map(|c| match c {
-                '٠'..='٩' => char::from(b'0' + (c as u32 - 0x660) as u8),
-                '۰'..='۹' => char::from(b'0' + (c as u32 - 0x6f0) as u8),
-                '٫' => '.',
-                _ => c,
-            })
-            .collect();
-        let mut numbers = digits
-            .split_whitespace()
-            .map(|n| n.parse::<f32>().unwrap_or(f32::NAN));
-        let mut next = || numbers.next().unwrap_or(f32::NAN);
-        let rect = Rect {
-            x: next(),
-            y: next(),
-            w: next(),
-            h: next(),
-        };
-        if kind != 6
-            && (numbers.next().is_some()
-                || ![rect.x, rect.y, rect.w, rect.h]
-                    .iter()
-                    .all(|n| n.is_finite()))
-        {
-            win.set_error_text(
-                if win.get_rtl() {
-                    "أدخل المسافة من اليسار ومن الأعلى ثم العرض والارتفاع بالنقاط."
-                } else {
-                    "Enter left, top, width and height in points, separated by spaces."
-                }
-                .into(),
-            );
+        let ui = win.global::<Forms>();
+        ui.set_problem("".into());
+        ui.set_at_design(false);
+        let Some(tool) = design_tool(&ui, kind, &options) else {
             return;
-        }
+        };
+        let page = (win.get_current_page() - 1).max(0) as usize;
+        let place = place_from(&position);
+        // Numbers and switches only: names, descriptions and options belong to the document.
+        tracing::info!(
+            page,
+            kind,
+            hierarchical = name.contains('.'),
+            depth = name.split('.').count(),
+            options_count = match &tool {
+                Ok(FieldTool::Field(FieldDesign {
+                    shape: FieldShape::List { options, .. } | FieldShape::Combo { options, .. },
+                    ..
+                })) => options.len(),
+                Ok(FieldTool::Field(FieldDesign {
+                    shape: FieldShape::Radio { .. },
+                    ..
+                })) => 1,
+                _ => 0,
+            },
+            required = ui.get_design_required(),
+            read_only = ui.get_design_read_only(),
+            multiline = ui.get_design_multiline(),
+            multiple = ui.get_design_multiple(),
+            editable = ui.get_design_editable(),
+            has_max_len = !ui.get_design_limit().trim().is_empty(),
+            valid_settings = tool.is_ok(),
+            valid_place = place.is_some(),
+            rtl = win.get_rtl(),
+            "asked for a change to the form layout"
+        );
+        let tool = match tool {
+            Ok(tool) => tool,
+            Err(problem) => return design_refused(&win, problem),
+        };
+        let rect = match place {
+            Some(rect) => rect,
+            // What goes needs no place.
+            None if kind == 6 => Rect {
+                x: 0.,
+                y: 0.,
+                w: 0.,
+                h: 0.,
+            },
+            None => {
+                return say_design(
+                    &win,
+                    if win.get_rtl() {
+                        "أدخل المسافة من اليسار ومن الأعلى ثم العرض والارتفاع بالنقاط."
+                    } else {
+                        "Enter left, top, width and height in points."
+                    },
+                );
+            }
+        };
         if f.commit() {
             f.focus(None);
-            f.desk.request(Action::Design(
-                (win.get_current_page() - 1).max(0) as usize,
-                name.to_string(),
-                tool,
-                rect,
-            ));
+            f.desk
+                .request(Action::Design(page, name.to_string(), tool, rect));
         }
     });
     let boxes = Rc::clone(&desk.parts.state.borrow().forms.boxes);
@@ -906,8 +1094,9 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     });
     ui.on_is_letter(|text| {
         // Arrows and the like come as private characters.
-        text.chars()
-            .any(|c| c == '\n' || c == '\r' || !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c))
+        text.chars().any(|c| {
+            c == '\n' || c == '\r' || !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c)
+        })
     });
     let f = Rc::clone(&filler);
     ui.on_focus(move |place| {
@@ -1025,7 +1214,10 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
         let next = {
             let s = f.desk.parts.state.borrow();
             let from = s.forms.focused.map_or(0, |p| p + 1);
-            let next = s.missing().find(|p| *p >= from).or_else(|| s.missing().next());
+            let next = s
+                .missing()
+                .find(|p| *p >= from)
+                .or_else(|| s.missing().next());
             next
         };
         if next.is_some() {

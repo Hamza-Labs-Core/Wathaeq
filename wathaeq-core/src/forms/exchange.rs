@@ -24,6 +24,8 @@ pub enum Rejection {
     Ambiguous,
     Type,
     Choice,
+    /// Several buttons of the group have these words, and nothing says which one is meant.
+    SameWords,
     Field(FieldProblem),
 }
 
@@ -45,6 +47,27 @@ fn option(field: &RawField, i: usize) -> String {
     }
 }
 
+/// Whether a button of the group stands for these words.
+fn has_words(field: &RawField, words: &str) -> bool {
+    field.widgets.iter().any(|w| w.option() == words)
+}
+
+/// Whether the data says that no button is on. The state `Off` always does. The word does unless
+/// it is that of a button. In such a group a value without words means it, unless a button has
+/// none either. A button field without any value always means it.
+fn is_off(field: &RawField, data: &Data) -> bool {
+    match data {
+        Data::State(name) => name == b"Off",
+        Data::Text(values) => match values.as_slice() {
+            [one] if one == "Off" => !has_words(field, "Off"),
+            [one] if one.is_empty() => has_words(field, "Off") && !has_words(field, ""),
+            _ => false,
+        },
+        Data::NoValue => matches!(field.kind, FieldKind::CheckBox | FieldKind::Radio),
+        _ => false,
+    }
+}
+
 fn values(field: &RawField, value: &FieldValue) -> Result<Vec<String>> {
     Ok(match value {
         FieldValue::Text(text) => vec![field
@@ -52,12 +75,16 @@ fn values(field: &RawField, value: &FieldValue) -> Result<Vec<String>> {
             .iter()
             .position(|(_, shown)| shown == text)
             .map_or_else(|| text.clone(), |i| option(field, i))],
-        FieldValue::On(on) => {
-            let name = on
-                .and_then(|i| field.widgets.get(i))
-                .map_or(b"Off".as_slice(), |w| w.on.as_slice());
-            vec![std::str::from_utf8(name).map_err(|_| invalid())?.to_owned()]
-        }
+        FieldValue::On(on) => vec![match on.and_then(|i| field.widgets.get(i)) {
+            None if has_words(field, "Off") => String::new(),
+            None => "Off".into(),
+            Some(RawWidget {
+                export: Some(text), ..
+            }) => text.clone(),
+            Some(w) => std::str::from_utf8(&w.on)
+                .map_err(|_| invalid())?
+                .to_owned(),
+        }],
         FieldValue::Items(indices) => indices.iter().map(|&i| option(field, i)).collect(),
     })
 }
@@ -135,16 +162,37 @@ pub fn export(edit: &EditSession, format: Format) -> Result<Vec<u8>> {
             let data = values(&f, current)?;
             match format {
                 Format::Csv => {
+                    // A cell cannot tell a button without words from no button at all.
+                    if matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio)
+                        && has_words(&f, "Off")
+                        && has_words(&f, "")
+                    {
+                        return Err(invalid());
+                    }
                     csv_cell(&mut out, &f.name, seen.len() == 1);
                     csv_cell(&mut record, &data.join("\n"), seen.len() == 1);
                 }
                 Format::Fdf => {
                     write!(out, "<< /T {} /V ", hex(&f.name)).unwrap();
                     match current {
-                        FieldValue::On(_) => {
-                            let mut encoded = vec![b'/'];
-                            name_token(&mut encoded, data[0].as_bytes());
-                            out.push_str(std::str::from_utf8(&encoded).map_err(|_| invalid())?);
+                        FieldValue::On(on) => {
+                            let button = on.and_then(|i| f.widgets.get(i));
+                            // The words of an option are text, the state of a button is a name.
+                            // Words that another button has too would not say which one it is.
+                            let clear = |w: &RawWidget| {
+                                let same = |o: &RawWidget| o.on == w.on || o.export != w.export;
+                                w.export.is_some() && f.widgets.iter().all(same)
+                            };
+                            if button.is_some_and(clear) {
+                                out.push_str(&hex(&data[0]));
+                            } else {
+                                let mut encoded = vec![b'/'];
+                                name_token(
+                                    &mut encoded,
+                                    button.map_or(b"Off".as_slice(), |w| w.on.as_slice()),
+                                );
+                                out.push_str(std::str::from_utf8(&encoded).map_err(|_| invalid())?);
+                            }
                         }
                         FieldValue::Items(_) if data.len() != 1 => {
                             out.push('[');
@@ -156,6 +204,10 @@ pub fn export(edit: &EditSession, format: Format) -> Result<Vec<u8>> {
                         _ => out.push_str(&hex(&data[0].replace('\n', "\r"))),
                     }
                     out.push_str(" >>\n");
+                }
+                // Any words could be those of a button here, so there is no value at all.
+                Format::Xfdf if *current == FieldValue::On(None) && has_words(&f, "Off") => {
+                    write!(out, r#"<field name="{}"/>"#, xml_text(&f.name)?).unwrap();
                 }
                 Format::Xfdf => {
                     write!(out, r#"<field name="{}">"#, xml_text(&f.name)?).unwrap();
@@ -193,6 +245,8 @@ enum Data {
     Text(Vec<String>),
     List(Vec<String>),
     State(Vec<u8>),
+    /// A field of an XFDF file that has no value, not even an empty one.
+    NoValue,
     Invalid,
 }
 
@@ -251,7 +305,7 @@ impl Batch {
             if !values.is_empty() {
                 self.push(name, Data::Text(values))?;
             } else if !kids {
-                self.push(name, Data::Invalid)?;
+                self.push(name, Data::NoValue)?;
             }
         }
         Some(())
@@ -382,27 +436,53 @@ impl<'a> Fdf<'a> {
     }
 }
 
-fn incoming(f: &RawField, data: Data) -> std::result::Result<FieldValue, Rejection> {
+/// The value for a field that has the value `now`.
+fn incoming(
+    f: &RawField,
+    now: &FieldValue,
+    data: Data,
+) -> std::result::Result<FieldValue, Rejection> {
     if f.read_only || f.calculated {
         return Err(Rejection::Field(FieldProblem::ReadOnly));
     }
     if matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio) {
-        let name = match data {
-            Data::State(n) => n,
-            Data::Text(mut v) if v.len() == 1 => v.remove(0).into_bytes(),
-            _ => return Err(Rejection::Type),
-        };
-        if name == b"Off" {
+        if is_off(f, &data) {
             if f.kind == FieldKind::Radio && f.flags & NO_OFF != 0 {
                 return Err(Rejection::Choice);
             }
             return Ok(FieldValue::On(None));
         }
-        let at = f
-            .widgets
-            .iter()
-            .position(|w| w.on == name)
-            .ok_or(Rejection::Choice)?;
+        let (name, is_state) = match data {
+            Data::State(n) => (n, true),
+            Data::Text(mut v) if v.len() == 1 => (v.remove(0).into_bytes(), false),
+            _ => return Err(Rejection::Type),
+        };
+        let state = |w: &RawWidget| w.on == name;
+        let words = |w: &RawWidget| w.export.as_deref().map(str::as_bytes) == Some(name.as_slice());
+        let all = |is: &dyn Fn(&RawWidget) -> bool| -> Vec<usize> {
+            (0..f.widgets.len())
+                .filter(|i| is(&f.widgets[*i]))
+                .collect()
+        };
+        // The words of one option can be the name of the state of another.
+        let mut found = if is_state { all(&state) } else { all(&words) };
+        if found.is_empty() {
+            found = if is_state { all(&words) } else { all(&state) };
+        }
+        let at = *found.first().ok_or(Rejection::Choice)?;
+        // Of several that fit, the one that is chosen stays. So does one that is on with them.
+        let together = f.kind == FieldKind::CheckBox || f.flags & UNISON != 0;
+        let fits = |i: usize| {
+            let same = |k: &usize| f.widgets.get(i).is_some_and(|w| w.on == f.widgets[*k].on);
+            found.contains(&i) || together && found.iter().any(same)
+        };
+        if matches!(now, FieldValue::On(Some(i)) if fits(*i)) {
+            return Ok(now.clone());
+        }
+        let twin = |i: &usize| f.widgets[*i].on == f.widgets[at].on;
+        if !found.iter().all(twin) {
+            return Err(Rejection::SameWords);
+        }
         return Ok(FieldValue::On(Some(at)));
     }
     let mut values = match data {
@@ -448,6 +528,14 @@ fn incoming(f: &RawField, data: Data) -> std::result::Result<FieldValue, Rejecti
         return Err(Rejection::Type);
     }
     Ok(FieldValue::Text(text))
+}
+
+/// A radio group without a choice stays without one. Taking a choice back is another matter.
+fn nothing_chosen(field: &RawField, now: &FieldValue, data: &Data) -> bool {
+    field.kind == FieldKind::Radio
+        && !field.read_only
+        && *now == FieldValue::On(None)
+        && is_off(field, data)
 }
 
 /// Validate the whole input before editing. Valid entries and dependent calculations are one
@@ -500,7 +588,12 @@ pub fn import(edit: &mut EditSession, bytes: &[u8], font: &Arc<[u8]>) -> Result<
             Some(None) => Rejection::Ambiguous,
             Some(Some(id)) => {
                 let field = &fields[&id.source][id.field];
-                match incoming(field, data) {
+                let entries = &edit.current.marks.entries.values;
+                let now = entries.get(&(id.source, id.field)).unwrap_or(&field.value);
+                if nothing_chosen(field, now, &data) {
+                    continue;
+                }
+                match incoming(field, now, data) {
                     Err(why) => why,
                     Ok(value) => match edit.prepare_field(id, field, value, font, true)? {
                         Err(why) => Rejection::Field(why),

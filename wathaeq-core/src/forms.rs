@@ -21,7 +21,7 @@ use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
     convert_dict_preserving_refs, convert_maybe_ref_preserving, PdfBuilder, PdfVal,
 };
-pub use design::FieldTool;
+pub use design::{DesignProblem, FieldDesign, FieldShape, FieldTool};
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Stream as HStream, String as HString,
@@ -133,6 +133,8 @@ pub struct FormWidget {
     pub quad: Quad,
     /// First box of the field that is switched on and off together with this one.
     pub twin: usize,
+    /// What a radio button stands for. Empty for other boxes.
+    pub option: String,
 }
 
 /// A field as shown to the person filling in the form.
@@ -207,7 +209,19 @@ struct RawWidget {
     id: ObjId,
     rect: [f64; 4],
     on: Vec<u8>,
+    /// What a radio button or check box stands for, when its field has a list of that.
+    export: Option<String>,
     hidden: bool,
+}
+
+impl RawWidget {
+    /// What a button stands for, for people and for data files.
+    fn option(&self) -> String {
+        match &self.export {
+            Some(text) => text.clone(),
+            None => String::from_utf8_lossy(&self.on).into_owned(),
+        }
+    }
 }
 
 struct RawField {
@@ -269,6 +283,12 @@ fn lineage<'a>(dict: &HDict<'a>) -> Vec<HDict<'a>> {
         }
     }
     out
+}
+
+/// What a dictionary has under `key`. Null, and what points to nothing, is the same as no entry.
+fn entry<'a>(dict: &HDict<'a>, key: &[u8]) -> Option<HObject<'a>> {
+    dict.get::<HObject<'a>>(key)
+        .filter(|object| !matches!(object, HObject::Null(_)))
 }
 
 /// Reads text of a form, up to one limit for the whole form. Fields can share objects, so a
@@ -386,6 +406,63 @@ impl Reader {
             })
             .collect()
     }
+
+    /// What the buttons of a group stand for, by the order of its buttons. The first of `chain` is
+    /// the group, and the others are those it inherits from. `None` without a list, or with one
+    /// that does not fit the buttons. Then the names of the states are all there is.
+    fn exports(&self, chain: &[HDict<'_>], id: ObjId) -> Option<Vec<(ObjId, String)>> {
+        let group = chain.first()?;
+        let list = chain.iter().find_map(|d| entry(d, b"Opt"))?.into_array()?;
+        let kids = match entry(group, b"Kids") {
+            Some(kids) => Some(kids.into_array()?),
+            None => None,
+        };
+        // Many groups can inherit the same long list, so each reads no more than it has buttons.
+        let most = MAX_OPTIONS + 1;
+        let count = kids
+            .as_ref()
+            .map_or(1, |kids| kids.raw_iter().take(most).count());
+        self.charge(16 * count)?;
+        if count == most || list.raw_iter().take(count + 1).count() != count {
+            return None;
+        }
+        let buttons: Vec<_> = if let Some(kids) = kids {
+            let ids = kids.raw_iter().map(|kid| match kid {
+                MaybeRef::Ref(r) => obj_id(r.into()),
+                MaybeRef::NotRef(_) => None,
+            });
+            let ids = ids.collect::<Option<Vec<_>>>()?;
+            let states: Vec<_> = kids.iter::<HDict<'_>>().map(|kid| on_state(&kid)).collect();
+            if states.len() != ids.len() {
+                return None;
+            }
+            ids.into_iter().zip(states).collect()
+        } else {
+            vec![(id, on_state(group))]
+        };
+        let words = list
+            .iter::<HString<'_>>()
+            .map(|s| self.decode(s.as_bytes()))
+            .collect::<Option<Vec<_>>>()?;
+        if words.len() != count {
+            return None;
+        }
+        // A state with the number of another button may mean the option of that one.
+        let clear = buttons.iter().enumerate().all(|(i, (_, state))| {
+            let named = state.as_deref().and_then(place_in_list);
+            named
+                .and_then(|k| words.get(k))
+                .is_none_or(|w| *w == words[i])
+        });
+        clear.then(|| buttons.into_iter().map(|b| b.0).zip(words).collect())
+    }
+}
+
+/// The place in the list of options that the name of a state is the number of.
+fn place_in_list(state: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(state).ok()?;
+    let place = text.parse::<usize>().ok()?;
+    (place.to_string() == text).then_some(place)
 }
 
 fn unix_lines(s: &str) -> String {
@@ -595,6 +672,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
     let xref = doc.raw_pdf().xref();
     let mut fields: Vec<RawField> = Vec::new();
     let mut by_name: HashMap<(String, FieldKind), usize> = HashMap::new();
+    let mut exports: HashMap<ObjId, HashMap<ObjId, String>> = HashMap::new();
     let mut seen = 0usize;
     for (page, raw) in doc.raw_pdf().pages().iter().enumerate() {
         let Some(annots) = raw.raw().get::<HArray<'_>>(b"Annots") else {
@@ -771,6 +849,19 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 });
                 fields.len() - 1
             });
+            let export = if matches!(kind, FieldKind::Radio | FieldKind::CheckBox) {
+                let known = exports.entry(holder_id).or_insert_with(|| {
+                    // The group is read afresh. `holder` was reached from this box, and nothing
+                    // that was read on the way to an object can be read again from there.
+                    let group = ObjectIdentifier::new(holder_id.0, i32::from(holder_id.1));
+                    let group = xref.get::<HDict<'_>>(group);
+                    let list = group.and_then(|g| reader.exports(&lineage(&g), holder_id));
+                    list.unwrap_or_default().into_iter().collect()
+                });
+                known.get(&id).cloned()
+            } else {
+                None
+            };
             if reader.spent() {
                 // The last field may be cut short.
                 fields.truncate(index);
@@ -804,6 +895,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 id,
                 rect,
                 on,
+                export,
                 hidden: !shown || rect[2] - rect[0] < 1.0 || rect[3] - rect[1] < 1.0,
             });
         }
@@ -2261,6 +2353,11 @@ impl EditSession {
                                 *names.entry(&w.on).or_insert(i)
                             } else {
                                 i
+                            },
+                            option: if f.kind == FieldKind::Radio {
+                                w.option()
+                            } else {
+                                String::new()
                             },
                         }
                     })

@@ -4,14 +4,39 @@ When a PDF has fields to fill in, a bar over the page says **This is a form you 
 
 ## Make a fillable form
 
-1. Go to the page and choose **Edit form** or press <kbd>Ctrl+Shift+F</kbd>. Give the field a unique, descriptive name without periods. Screen readers announce this name.
-2. Choose **Text**, **Check box**, **Drop-down**, **Date** or **Signature**. For a drop-down, enter choices separated by commas.
-3. Enter four numbers separated by spaces. For example, `36 72 144 24` puts a box 36 points from the left and 72 from the top, 144 points wide and 24 high. There are 72 points in an inch. Choose **Add**.
-4. To change a box, enter its exact name on the same page. Choose **Move field**, enter the new position and size, then choose **Move**. To delete it, choose **Remove field** and **Remove**. Undo reverses either change.
+1. Go to the page and choose **Edit form** or press <kbd>Ctrl+Shift+F</kbd>.
+2. Choose the kind of field: **Text**, **Check box**, **Radio button**, **List box**, **Drop-down**, **Date** or **Signature**. With the keyboard, <kbd>←</kbd> and <kbd>→</kbd> go through the kinds, and <kbd>Tab</kbd> goes on to the entries.
+3. Enter a **Field name**. Every field needs its own. Periods put fields into groups, such as `applicant.address.city`. Wathaeq makes the groups for you, up to 16 parts in one name.
+4. Enter a **Description** if you like. Screen readers announce it instead of the name.
+5. Set the position and size in points: from the left, from the top, the width and the height. There are 72 points in an inch. For example, 36, 72, 144 and 24 put a box half an inch from the left and an inch from the top, two inches wide.
+6. Choose **Add field**. If something is wrong, the reason shows below the name and the page stays as it was.
 
 Close the editor, try <kbd>Tab</kbd> and save a copy. Fields run across each row, starting at the right when you edit in Arabic. No scripts are needed. Other readers show dates as text such as `2027-03-25`. A signature field is a box for a digital signature. Save the file and open the saved one to [sign in it](15-sign-with-a-picture.md#sign-in-a-signature-box).
 
-Use an unsigned, unprotected PDF. Editing supports individual fields on existing PDF pages. Grouped fields and Adobe XFA forms cannot be rearranged here.
+### What a field asks for
+
+- **Required.** The form bar counts the field until it is filled in.
+- **Read-only.** The field shows its value, and nobody can change it while filling in the form.
+- **Several lines.** For longer answers in a text field.
+- **Maximum length.** The most characters a text field takes. Leave it empty for any number.
+- **Several choices.** More than one line of a list box can be chosen.
+- **Allow other text.** People can also type an answer that is not in the drop-down.
+
+For a list box or a drop-down, enter the **Choices** with commas between them, each only once.
+
+### Radio buttons
+
+Only one radio button of a group can be chosen. Give all of them the same field name, such as `payment.method`, and give each its own **Option**, such as `Card` or `Cash`. Add them one at a time, on one page or on several. The group is one field, so **Required** is about the whole group.
+
+### Move or remove a field
+
+1. Go to the page of the field and enter its exact name.
+2. Choose **Move field**, enter the new position and size, then choose **Move**. Or choose **Remove field**, then **Remove**.
+3. For one radio button, enter its **Option** too. If you remove the button that was chosen, nothing is chosen in the group. Without an option, the whole group goes, on other pages too.
+
+Groups that have no fields left go as well. **Undo** reverses each change.
+
+Use an unsigned, unprotected PDF. Adobe XFA forms cannot be rearranged here.
 
 ## Fill in the fields
 
