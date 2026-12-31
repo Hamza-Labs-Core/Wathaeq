@@ -2958,8 +2958,10 @@ fn files_belong_only_to_some_parts_of_the_document() {
     const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
     const IMAGE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
                          /ColorSpace /DeviceGray /BitsPerComponent 8";
+    /// Where the file belongs, whether it may, and what makes it so.
+    type Place = (&'static str, bool, fn(&mut File));
     // Object 8 is the file. What is added here begins with object 10.
-    let cases: [(&str, bool, fn(&mut File)); 38] = [
+    let cases: [Place; 38] = [
         ("the document", true, |f| f.catalog += " /AF [8 0 R]"),
         ("a page", true, |f| f.page += "/AF [8 0 R]"),
         ("a picture", true, |f| {
