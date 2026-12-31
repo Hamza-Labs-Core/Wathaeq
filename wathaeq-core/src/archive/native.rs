@@ -533,11 +533,11 @@ impl<'a> Checker<'a> {
             b"Indexed" | b"I" | b"Pattern" => parts.get(1),
             b"Separation" => {
                 let named = matches!(parts.get(1), Some(Object::Name(_)));
-                self.tint(parts.get(3), usize::from(named));
+                self.tint(&parts, usize::from(named), place);
                 parts.get(2)
             }
             b"DeviceN" => {
-                self.inks(&parts);
+                self.inks(&parts, place);
                 parts.get(2)
             }
             name if parts.len() == 1 => return self.named_color(name, place, depth),
@@ -553,21 +553,154 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The function that says what this many inks look like in other colours.
-    fn tint(&mut self, function: Option<&Object<'_>>, inks: usize) {
-        if inks == 0 || !function.is_some_and(|function| is_function(function, inks)) {
-            self.fail("6.2.3.2", "6.2.4.2", "/ColorSpace");
+    /// The colour says what this many inks look like in other colours, by a function that gives a
+    /// number for each of those.
+    fn tint(&mut self, parts: &[Object<'_>], inks: usize, place: &Place<'_, 'a>) {
+        let others = parts.get(2).and_then(|space| self.others(space, place, 0));
+        let right = match (others, parts.get(3)) {
+            (Some(others), Some(function)) if inks > 0 => {
+                self.is_function(function, inks, others, 0)
+            }
+            _ => false,
+        };
+        // When there was no time to look at all of it, nobody knows whether it is right.
+        if !right && self.operations > 0 {
+            self.fail("6.2.3.4", "6.2.4.4", "/ColorSpace");
         }
     }
 
+    /// How many numbers a colour has in the space that inks are changed to. `None` for a space
+    /// that can't be used for that: ISO 32000 leaves out patterns, lists of colours and other inks.
+    fn others(&mut self, space: &Object<'_>, place: &Place<'_, 'a>, depth: usize) -> Option<usize> {
+        let (kind, alone) = match space {
+            Object::Name(name) => (name.clone(), true),
+            Object::Array(items) => {
+                let kind = items.filter_iter::<Object<'_>>().next();
+                let Some(Object::Name(name)) = kind else {
+                    return None;
+                };
+                (name, items.raw_iter().nth(1).is_none())
+            }
+            _ => return None,
+        };
+        match kind.as_ref() {
+            b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" => components(space),
+            b"Pattern" => None,
+            // Every other name alone is one that the page gives to a space.
+            name if alone => {
+                let named = place.resources.color_spaces.get::<Object<'a>>(name)?;
+                self.inherited(place);
+                if depth >= 8 {
+                    return None;
+                }
+                self.others(&named, place, depth + 1)
+            }
+            b"CalGray" | b"CalRGB" | b"ICCBased" => components(space),
+            b"Lab" => Some(3),
+            _ => None,
+        }
+    }
+
+    /// It is a function from this many numbers to that many, of a kind that ISO 32000 has, and with
+    /// all that this kind needs. What a program does, and the samples themselves, are not looked at.
+    fn is_function(
+        &mut self,
+        function: &Object<'_>,
+        inputs: usize,
+        outputs: usize,
+        depth: usize,
+    ) -> bool {
+        // A few functions can lead to each other in very many ways, so each one counts.
+        self.operations = self.operations.saturating_sub(1);
+        if self.operations == 0 || (self.operations.is_multiple_of(1024) && self.stopped()) {
+            self.unread = true;
+            return false;
+        }
+        let (dict, streamed) = match function {
+            Object::Dict(dict) => (dict, false),
+            Object::Stream(stream) => (stream.dict(), true),
+            _ => return false,
+        };
+        let Some(domain) = ranges(dict, b"Domain", inputs) else {
+            return false;
+        };
+        // Those with a stream have to say what comes out of them. The others may.
+        let ends = if dict.contains_key(b"Range") {
+            ranges(dict, b"Range", outputs).is_some()
+        } else {
+            !streamed
+        };
+        if !ends {
+            return false;
+        }
+        match (number(dict, b"FunctionType"), streamed) {
+            (Some(0.0), true) => {
+                let whole = |size: &f64| *size >= 1.0 && size.fract() == 0.0;
+                let sizes = numbers(dict, b"Size", inputs);
+                let bits = number(dict, b"BitsPerSample");
+                // These may go from a higher to a lower number.
+                let may = |key: &[u8], count: usize| {
+                    !dict.contains_key(key) || numbers(dict, key, count).is_some()
+                };
+                sizes.is_some_and(|sizes| sizes.iter().all(whole))
+                    && matches!(
+                        bits,
+                        Some(1.0 | 2.0 | 4.0 | 8.0 | 12.0 | 16.0 | 24.0 | 32.0)
+                    )
+                    && may(b"Encode", 2 * inputs)
+                    && may(b"Decode", 2 * outputs)
+            }
+            (Some(2.0), false) => {
+                // An end that is not there is one number, 0 or 1.
+                let end = |key: &[u8]| {
+                    if dict.contains_key(key) {
+                        numbers(dict, key, outputs).is_some()
+                    } else {
+                        outputs == 1
+                    }
+                };
+                inputs == 1
+                    && number(dict, b"N").is_some_and(f64::is_finite)
+                    && end(b"C0")
+                    && end(b"C1")
+            }
+            (Some(3.0), false) => depth < 8 && self.is_joined(dict, &domain, outputs, depth),
+            (Some(4.0), true) => true,
+            _ => false,
+        }
+    }
+
+    /// The functions that this one is made of are right, and it says where each one begins.
+    fn is_joined(&mut self, dict: &Dict<'_>, domain: &[f64], outputs: usize, depth: usize) -> bool {
+        let (&[low, high], Some(list)) = (domain, dict.get::<Array<'_>>(b"Functions")) else {
+            return false;
+        };
+        let count = list.raw_iter().count();
+        if count == 0 || numbers(dict, b"Encode", 2 * count).is_none() {
+            return false;
+        }
+        let Some(bounds) = numbers(dict, b"Bounds", count - 1) else {
+            return false;
+        };
+        let inside = bounds.iter().all(|bound| (low..=high).contains(bound));
+        if !inside || !bounds.is_sorted() {
+            return false;
+        }
+        let functions: Vec<Object<'_>> = list.filter_iter::<Object<'_>>().collect();
+        functions.len() == count
+            && functions
+                .iter()
+                .all(|function| self.is_function(function, 1, outputs, depth + 1))
+    }
+
     /// The names of a colour with many inks.
-    fn inks(&mut self, parts: &[Object<'_>]) {
+    fn inks(&mut self, parts: &[Object<'_>], place: &Place<'_, 'a>) {
         let Some(Object::Array(names)) = parts.get(1) else {
             self.unread = true;
             return;
         };
         let names: Vec<Name<'_>> = names.filter_iter::<Name<'_>>().collect();
-        self.tint(parts.get(3), names.len());
+        self.tint(parts, names.len(), place);
         let most = if self.part == 1 { 8 } else { 32 };
         if names.len() > most {
             self.fail("6.1.12", "6.1.13", "/DeviceN");
@@ -1234,21 +1367,23 @@ impl<'a> Checker<'a> {
                         self.image(stream.dict(), place, state);
                     }
                 }
-                b"BDC" => {
+                b"BDC" | b"BMC" | b"MP" | b"DP" => {
                     let mut operands = operation.operands();
-                    if let (Some(Object::Name(tag)), Some(properties)) =
-                        (operands.next(), operands.next())
-                    {
-                        if **tag == *b"AF" {
-                            self.marked(properties, place);
-                        }
+                    let files =
+                        matches!(operands.next(), Some(Object::Name(tag)) if **tag == *b"AF");
+                    match operands.next() {
+                        _ if !files => {}
+                        Some(properties) if operator == b"BDC" => self.marked(properties, place),
+                        // Files belong to a part of the page, not to a point, and it names them.
+                        _ if self.part == 3 => self.fail("", "6.8", "/AF"),
+                        _ => {}
                     }
                 }
                 END => ended = true,
                 b"w" | b"J" | b"j" | b"M" | b"d" | b"i" | b"cm" | b"m" | b"l" | b"c" | b"v"
                 | b"y" | b"h" | b"re" | b"n" | b"W" | b"W*" | b"BT" | b"ET" | b"Tc" | b"Tw"
                 | b"Tz" | b"TL" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*" | b"d0" | b"d1" | b"SC"
-                | b"sc" | b"MP" | b"DP" | b"BMC" | b"EMC" | b"BX" | b"EX" => {}
+                | b"sc" | b"EMC" | b"BX" | b"EX" => {}
                 _ => self.fail("6.2.10", "6.2.2", "operator"),
             }
         }
@@ -2157,33 +2292,27 @@ impl Profile {
     }
 }
 
-/// How many pairs of numbers are in this list, when each one goes from a lower to a higher number.
-fn pairs(dict: &Dict<'_>, key: &[u8]) -> Option<usize> {
+/// The numbers in this list, when there are as many as this and nothing else is in it.
+fn numbers(dict: &Dict<'_>, key: &[u8], count: usize) -> Option<Vec<f64>> {
     let list = dict.get::<Array<'_>>(key)?;
-    let count = list.raw_iter().count();
-    let numbers: Vec<f64> = list.filter_iter::<Number>().map(|n| n.as_f64()).collect();
-    let (pairs, rest) = numbers.as_chunks::<2>();
-    let right = numbers.len() == count && rest.is_empty();
-    (right && pairs.iter().all(|[low, high]| low <= high)).then_some(pairs.len())
+    if list.raw_iter().take(count + 1).count() != count {
+        return None;
+    }
+    let numbers = list.filter_iter::<Number>().map(|n| n.as_f64());
+    let numbers: Vec<f64> = numbers.filter(|n| n.is_finite()).collect();
+    (numbers.len() == count).then_some(numbers)
 }
 
-/// It is a function of this many numbers, of a kind that ISO 32000 has.
-fn is_function(function: &Object<'_>, inputs: usize) -> bool {
-    let (dict, right) = match function {
-        Object::Dict(dict) => {
-            let kind = number(dict, b"FunctionType");
-            (dict, matches!(kind, Some(2.0 | 3.0)))
-        }
-        // These have to say what comes out of them too.
-        Object::Stream(stream) => {
-            let dict = stream.dict();
-            let kind = number(dict, b"FunctionType");
-            let ends = pairs(dict, b"Range").is_some_and(|count| count > 0);
-            (dict, ends && matches!(kind, Some(0.0 | 4.0)))
-        }
-        _ => return false,
-    };
-    right && pairs(dict, b"Domain") == Some(inputs)
+/// The same for pairs of numbers, when each one goes from a lower to a higher number.
+fn ranges(dict: &Dict<'_>, key: &[u8], pairs: usize) -> Option<Vec<f64>> {
+    let numbers = numbers(dict, key, 2 * pairs)?;
+    let rises = |[low, high]: &[f64; 2]| low <= high;
+    numbers
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .all(rises)
+        .then_some(numbers)
 }
 
 /// How many numbers a colour of this space has. `None` for one that can't stand for the colours of

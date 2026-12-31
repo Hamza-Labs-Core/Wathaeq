@@ -160,7 +160,7 @@ pub(super) fn cff(data: &[u8]) -> bool {
 
 /// The second version of a compact font, which is only inside a font with tables: the facts about
 /// it, a list that all of its parts share, as many letters as the tables say, and its fonts. When
-/// it has more than one of them, something says which letter is from which.
+/// it has more than one of them, and only then, something says which letter is from which.
 fn cff2(data: &[u8], letters: usize) -> bool {
     let read = || -> Option<bool> {
         let &[2, 0, start, ..] = data else {
@@ -174,11 +174,12 @@ fn cff2(data: &[u8], letters: usize) -> bool {
         let places = places(top, true)?;
         let (drawn, _) = index(data, places.letters?, true)?;
         let (fonts, _) = index(data, places.fonts?, true)?;
-        let chosen = match places.choice {
-            Some(at) => chooses(data, at, letters, fonts.len()) == Some(true),
-            None => fonts.len() == 1,
+        let chosen = match (fonts.len(), places.choice) {
+            (1, None) => true,
+            (2.., Some(at)) => chooses(data, at, letters, fonts.len()) == Some(true),
+            _ => false,
         };
-        Some(drawn.len() == letters && !fonts.is_empty() && chosen)
+        Some(drawn.len() == letters && chosen)
     };
     read() == Some(true)
 }
@@ -220,7 +221,7 @@ struct Places {
     letters: Option<usize>,
     /// The fonts that it is made of.
     fonts: Option<usize>,
-    /// Which of them each letter is from.
+    /// Which of them each letter is from. It is zero when the font names a place that can't be.
     choice: Option<usize>,
 }
 
@@ -243,7 +244,7 @@ fn places(mut facts: &[u8], second: bool) -> Option<Places> {
                 let number = last.take();
                 match rest.first()? {
                     36 => found.fonts = place(number),
-                    37 => found.choice = place(number),
+                    37 => found.choice = Some(place(number).unwrap_or_default()),
                     _ => {}
                 }
                 1
@@ -412,8 +413,8 @@ fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
             };
             table.checked_add(rest)? <= tag.len()
         }
-        // The curves of what comes out have to be there. The matrix, the curves before it, the
-        // table, and the curves before that need not.
+        // The curves of what comes out have to be there. The matrix, which is always for three
+        // colours, comes with the curves before it, and the table with the curves before that.
         b"mAB " => {
             let (colours, others) = (byte(8)?, byte(9)?);
             let known = 1..=16;
@@ -424,7 +425,11 @@ fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
             let may = |entry: usize, inside: &dyn Fn(usize) -> bool| {
                 u32_at(tag, entry).is_some_and(|at| at == 0 || (at >= 32 && inside(at)))
             };
-            curves(tag, u32_at(tag, 12)?, others)
+            let is_there = |entry: usize| u32_at(tag, entry).is_some_and(|at| at != 0);
+            is_there(16) == is_there(20)
+                && is_there(24) == is_there(28)
+                && (!is_there(16) || others == 3)
+                && curves(tag, u32_at(tag, 12)?, others)
                 && may(16, &|at| part(tag, at, 48).is_some())
                 && may(20, &|at| curves(tag, at, others))
                 && may(24, &|at| {
