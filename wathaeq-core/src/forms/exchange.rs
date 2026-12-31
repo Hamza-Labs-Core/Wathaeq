@@ -470,8 +470,13 @@ fn incoming(
             found = if is_state { all(&words) } else { all(&state) };
         }
         let at = *found.first().ok_or(Rejection::Choice)?;
-        // Of several that fit, the one that is chosen stays.
-        if matches!(now, FieldValue::On(Some(i)) if found.contains(i)) {
+        // Of several that fit, the one that is chosen stays. So does one that is on with them.
+        let together = f.kind == FieldKind::CheckBox || f.flags & UNISON != 0;
+        let fits = |i: usize| {
+            let same = |k: &usize| f.widgets.get(i).is_some_and(|w| w.on == f.widgets[*k].on);
+            found.contains(&i) || together && found.iter().any(same)
+        };
+        if matches!(now, FieldValue::On(Some(i)) if fits(*i)) {
             return Ok(now.clone());
         }
         let twin = |i: &usize| f.widgets[*i].on == f.widgets[at].on;

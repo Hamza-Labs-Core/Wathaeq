@@ -209,7 +209,7 @@ struct RawWidget {
     id: ObjId,
     rect: [f64; 4],
     on: Vec<u8>,
-    /// What a radio button stands for, when its group has a list of that.
+    /// What a radio button or check box stands for, when its field has a list of that.
     export: Option<String>,
     hidden: bool,
 }
@@ -401,7 +401,7 @@ impl Reader {
             .collect()
     }
 
-    /// What the buttons of a radio group stand for, by the order of its buttons. `None` for a
+    /// What the buttons of a group stand for, by the order of its buttons. `None` for a
     /// group without a list of its own, or with one that does not fit its buttons. Then the names
     /// of the states are all there is.
     fn exports(&self, group: &HDict<'_>, id: ObjId) -> Option<Vec<(ObjId, String)>> {
@@ -837,7 +837,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 });
                 fields.len() - 1
             });
-            let export = if kind == FieldKind::Radio {
+            let export = if matches!(kind, FieldKind::Radio | FieldKind::CheckBox) {
                 let known = exports.entry(holder_id).or_insert_with(|| {
                     let list = reader.exports(holder, holder_id);
                     list.unwrap_or_default().into_iter().collect()
