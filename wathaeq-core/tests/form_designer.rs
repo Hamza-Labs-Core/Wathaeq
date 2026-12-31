@@ -838,6 +838,8 @@ fn painted(above: &str, own: &str, names: &[&str], chosen: &str) -> Vec<u8> {
         // The looks can be an object of their own.
         objects.push(format!("<< /{name} 6 0 R /Off 6 0 R >>"));
     }
+    // The last object is nothing, for what points to it.
+    objects.push("null".into());
     pdf(&objects)
 }
 
@@ -1132,6 +1134,44 @@ fn a_value_above_the_group_does_not_outlive_its_button() {
 }
 
 #[test]
+fn a_value_of_null_is_no_value() {
+    let numbers = ["0", "1", "2"];
+    // Null itself, an object that is null, and one that is not there.
+    for null in ["null", "13 0 R", "99 0 R"] {
+        for (above, own, option) in [
+            // The starting value above means the green button, which gets another number.
+            ("/DV /1".to_string(), format!("/DV {null} /V /2"), RED),
+            ("/V /1".into(), format!("/V {null} /DV /2"), RED),
+            // It means the button that goes.
+            ("/DV /2".into(), format!("/DV {null} /V /0"), BLUE),
+            ("/V /2".into(), format!("/V {null}"), BLUE),
+        ] {
+            let own = format!("/Opt {COLOURS} {own}");
+            let bytes = painted(&above, &own, &numbers, "2");
+            let mut edit = open(&bytes);
+            let tool = FieldTool::RemoveOption(option.into());
+            let why = refused(&mut edit, 0, "paint.colour", tool);
+            assert_eq!(why, DesignProblem::Refused, "{above} {own}");
+        }
+        // Null hides nothing, and it is nothing to protect either.
+        for (above, own) in [
+            (format!("/V {null} /DV {null}"), "/V /0 /DV /2".to_string()),
+            ("/V /0".into(), format!("/V {null} /DV {null}")),
+            (format!("/V {null}"), format!("/V {null}")),
+        ] {
+            let own = format!("/Opt {COLOURS} {own}");
+            let mut edit = open(&painted(&above, &own, &numbers, "0"));
+            remove_option(&mut edit, "paint.colour", BLUE);
+            let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+            let left = radio_group(&saved);
+            assert_eq!(left.list, Some(words(&[RED, "Green"])), "{above} {own}");
+            assert_eq!(left.start, None);
+            assert_eq!(chosen(&open(&saved).form(), "colour").as_deref(), Some(RED));
+        }
+    }
+}
+
+#[test]
 fn a_group_has_no_more_options_than_can_be_read() {
     const MOST: usize = 4096;
     let numbers: Vec<String> = (0..MOST).map(|i| i.to_string()).collect();
@@ -1223,6 +1263,99 @@ fn buttons_with_the_same_words_are_not_mixed_up_in_data_files() {
         assert_eq!(on(&copy), Some(2));
         copy.undo();
         assert_eq!(on(&copy), Some(1));
+    }
+}
+
+#[test]
+fn a_button_can_have_the_word_off() {
+    /// A group with these words, of which `value` is chosen. One button has to stay on, or not.
+    fn with(list: &str, stays: bool, value: &str) -> EditSession {
+        let count = list.matches('(').count();
+        let own = format!("/Opt [{list}] /V /{value}");
+        let bytes = painted("", &own, &["0", "1", "2"][..count], value);
+        let file = String::from_utf8(bytes).unwrap();
+        let flags = if stays { "/Ff 49152" } else { "/Ff 32768" };
+        open(file.replace("/Ff 49152", flags).as_bytes())
+    }
+    /// Take in the data, and tell what is chosen then and why anything was refused.
+    fn take(mut edit: EditSession, data: &[u8]) -> (usize, Option<usize>, Vec<Rejection>) {
+        let report = import(&mut edit, data, &font()).unwrap();
+        let on = field(&edit.form(), "colour").on;
+        let why = report.rejected.into_iter().map(|(_, why)| why);
+        (report.changed, on, why.collect())
+    }
+    let written = |edit: &EditSession, format: Format| {
+        let data = export(edit, format).unwrap();
+        String::from_utf8(data).unwrap()
+    };
+    let in_hex = "<FEFF004F00660066>";
+    for stays in [false, true] {
+        // The word of one button only.
+        let one = "(Off) (On)";
+        let full = with(one, stays, "0");
+        let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
+        assert!(xml.contains("<value>Off</value>"), "{xml}");
+        assert!(fdf.contains(in_hex), "{fdf}");
+        for data in [&xml, &fdf, &fdf.replace(in_hex, "(Off)")] {
+            for value in ["1", "Off"] {
+                let taken = take(with(one, stays, value), data.as_bytes());
+                assert_eq!(taken, (1, Some(0), vec![]), "{value} {data}");
+            }
+            let taken = take(with(one, stays, "0"), data.as_bytes());
+            assert_eq!(taken, (0, Some(0), vec![]), "{data}");
+        }
+
+        // The word of two buttons.
+        let two = "(Off) (Off) (Other)";
+        let full = with(two, stays, "1");
+        let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
+        assert!(xml.contains("<value>Off</value>"), "{xml}");
+        assert!(fdf.contains("/V /1 "), "{fdf}");
+        let taken = take(with(two, stays, "2"), fdf.as_bytes());
+        assert_eq!(taken, (1, Some(1), vec![]));
+        for data in [&xml, &fdf.replace("/V /1 ", "/V (Off) ")] {
+            for (value, on) in [("2", Some(2)), ("Off", None)] {
+                let taken = take(with(two, stays, value), data.as_bytes());
+                assert_eq!(taken, (0, on, vec![Rejection::SameWords]), "{value} {data}");
+            }
+            for (value, on) in [("0", 0), ("1", 1)] {
+                let taken = take(with(two, stays, value), data.as_bytes());
+                assert_eq!(taken, (0, Some(on), vec![]), "{value} {data}");
+            }
+        }
+
+        // The name of the state is no word of a button: nothing is chosen.
+        let cleared = |on: usize| {
+            if stays {
+                (0, Some(on), vec![Rejection::Choice])
+            } else {
+                (1, None, vec![])
+            }
+        };
+        let state = fdf.replace("/V /1 ", "/V /Off ");
+        for list in [one, two] {
+            let taken = take(with(list, stays, "1"), state.as_bytes());
+            assert_eq!(taken, cleared(1), "{list}");
+            let taken = take(with(list, stays, "Off"), state.as_bytes());
+            assert_eq!(taken, (0, None, vec![]), "{list}");
+
+            // What is written for a group without a choice does not mean one of its buttons.
+            let none = with(list, stays, "Off");
+            for format in [Format::Xfdf, Format::Fdf] {
+                let data = written(&none, format);
+                let taken = take(with(list, stays, "Off"), data.as_bytes());
+                assert_eq!(taken, (0, None, vec![]), "{list} {data}");
+                let taken = take(with(list, stays, "1"), data.as_bytes());
+                assert_eq!(taken, cleared(1), "{list} {data}");
+            }
+        }
+
+        // Without such a button the word means what it always did.
+        let plain = "(On) (Other)";
+        let data = written(&with(plain, stays, "Off"), Format::Xfdf);
+        assert!(data.contains("<value>Off</value>"), "{data}");
+        let taken = take(with(plain, stays, "0"), data.as_bytes());
+        assert_eq!(taken, cleared(0));
     }
 }
 
