@@ -1535,6 +1535,28 @@ fn the_tables_of_a_font_hold_what_they_say() {
         assert!(breaks(&found, "6.2.11.4.1"), "a letter less: {found:?}");
     }
     let mut wrong = Vec::new();
+    // One font, and at its end that the letter is from it. Only more fonts than one have that.
+    let single = [
+        2, 0, 5, 0, 14, 28, 0, 23, 17, 28, 0, 31, 12, 36, 28, 0, 41, 12, 37, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 2, 21, 0, 0, 0, 1, 1, 1, 4, 139, 139, 18, 0, 0,
+    ];
+    for (what, at, byte, passes) in [
+        ("a choice of one", 18, 37, false),
+        ("a choice of one at the start", 16, 0, false),
+        ("one without a choice", 18, 38, true),
+    ] {
+        let mut program = single;
+        program[at] = byte;
+        let found = compact(&program, 1);
+        let right = if passes {
+            found == Check::Passed("2b".into())
+        } else {
+            breaks(&found, "6.2.11.4.1")
+        };
+        if !right {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
     for (what, at, byte) in [
         ("nothing that chooses", 18, 38),
         ("a choice at the start", 16, 0),
@@ -1970,11 +1992,9 @@ fn a_table_of_curves_in_a_colour_profile_has_all_of_its_parts() {
     assert_eq!(found(&whole), passed);
     let mut wrong = Vec::new();
     for (what, at, byte, passes) in [
-        ("no matrix", 19, 0, true),
-        ("no curves before it", 23, 0, true),
-        ("no table", 27, 0, true),
-        ("no first curves", 31, 0, true),
         ("two colours", 8, 2, true),
+        // A matrix is always for three.
+        ("two other colours", 9, 2, false),
         ("another kind", 1, b'B', false),
         ("no colours", 8, 0, false),
         ("four colours", 8, 4, false),
@@ -2023,6 +2043,35 @@ fn a_table_of_curves_in_a_colour_profile_has_all_of_its_parts() {
         let found = found(&whole[..size]);
         if !breaks(&found, "6.2.3") {
             wrong.push(format!("{size} bytes: {found:?}"));
+        }
+    }
+    // The matrix is there with the curves before it, and the table with those before that. Each
+    // pair can be missing, but not one of the two.
+    let parts = [
+        (19_usize, "matrix"),
+        (23, "curves"),
+        (27, "table"),
+        (31, "first"),
+    ];
+    for missing in 0..16_u8 {
+        let mut tag = whole.clone();
+        let mut what = String::from("without:");
+        let gone = parts.map(|(entry, name)| {
+            let gone = missing & (1_u8 << ((entry - 19) / 4)) != 0;
+            if gone {
+                tag[entry] = 0;
+                what += &format!(" {name}");
+            }
+            gone
+        });
+        let found = found(&tag);
+        let right = if gone[0] == gone[1] && gone[2] == gone[3] {
+            found == passed
+        } else {
+            breaks(&found, "6.2.3")
+        };
+        if !right {
+            wrong.push(format!("{what}: {found:?}"));
         }
     }
     // The last curves alone.
@@ -2241,7 +2290,7 @@ fn inks_say_what_they_look_like_in_other_colours() {
             false,
         ),
     ] {
-        for (part, clause) in [(1, "6.2.3.2"), (2, "6.2.4.2"), (3, "6.2.4.2")] {
+        for (part, clause) in [(1, "6.2.3.4"), (2, "6.2.4.4"), (3, "6.2.4.4")] {
             let mut file = File::new(part, 'B');
             file.resources += &format!("/ColorSpace << /C {space} >>");
             file.content = "/C cs 0 0 9 9 re f".into();
@@ -2257,6 +2306,343 @@ fn inks_say_what_they_look_like_in_other_colours() {
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn what_inks_become_has_a_number_for_each_colour() {
+    const GRAY: &str = "[/CalGray << /WhitePoint [0.95 1 1.09] >>]";
+    const LAB: &str = "[/Lab << /WhitePoint [0.95 1 1.09] >>]";
+    const ENDS: &str = "/C0 [1 1 1] /C1 [0 0 0]";
+    let ink = |space: &str, function: &str| format!("[/Separation /Black {space} {function}]");
+    let rgb = |function: &str| ink("/DeviceRGB", function);
+    let two = |function: &str| format!("[/DeviceN [/Cyan /Black] /DeviceRGB {function}]");
+    let powers = |more: &str| format!("<< /FunctionType 2 /Domain [0 1] {more} >>");
+    let one = powers(&format!("{ENDS} /N 1"));
+    let joined = |functions: &str, more: &str| {
+        format!("<< /FunctionType 3 /Domain [0 1] /Functions [{functions}] {more} >>")
+    };
+    let pair = format!("{one} {one}");
+    let three = format!("{pair} {one}");
+    let nested = |depth: usize| {
+        (0..depth).fold(one.clone(), |inside, _| {
+            joined(&inside, "/Bounds [] /Encode [0 1]")
+        })
+    };
+    let samples = |more: &str| format!("/FunctionType 0 /Domain [0 1] {more}");
+    let range = "/Range [0 1 0 1 0 1]";
+    let sized = format!("{range} /Size [2] /BitsPerSample 8");
+    let mut wrong = Vec::new();
+    // The colour, whether it fits, and the entries of the function in object 8. Object 9 is a
+    // profile with three colours, and object 10 a function that is made of itself.
+    let mut check = |what: &str, space: String, entries: &str, passes: bool| {
+        for (part, clause) in [(1, "6.2.3.4"), (2, "6.2.4.4"), (3, "6.2.4.4")] {
+            let mut file = File::new(part, 'B');
+            file.resources += &format!("/ColorSpace << /C {space} >>");
+            file.content = "/C cs 0 0 9 9 re f".into();
+            file.more = vec![
+                stream(entries, "{ dup dup }"),
+                stream("/N 3", ICC),
+                joined("10 0 R", "/Bounds [] /Encode [0 1]").into_bytes(),
+            ];
+            let found = verdict(&file);
+            let right = if passes {
+                found == Check::Passed(format!("{part}b"))
+            } else {
+                breaks(&found, clause)
+            };
+            if !right {
+                wrong.push(format!("{what}, part {part}: {found:?}"));
+            }
+        }
+    };
+
+    // From one number to another by a power. Without its ends it goes from 0 to 1, for one colour.
+    for (what, space, more, passes) in [
+        ("gray without ends", GRAY, "/N 1", true),
+        ("gray with ends", GRAY, "/C0 [1] /C1 [0] /N 1", true),
+        (
+            "gray with three ends",
+            GRAY,
+            "/C0 [1 1 1] /C1 [0 0 0] /N 1",
+            false,
+        ),
+        ("a power with a point", GRAY, "/N 1.5", true),
+        ("no power", GRAY, "", false),
+        ("a power that is a name", GRAY, "/N /A", false),
+        ("no ends", "/DeviceRGB", "/N 1", false),
+        ("no first end", "/DeviceRGB", "/C1 [0 0 0] /N 1", false),
+        ("no last end", "/DeviceRGB", "/C0 [1 1 1] /N 1", false),
+        (
+            "a short end",
+            "/DeviceRGB",
+            "/C0 [1 1] /C1 [0 0 0] /N 1",
+            false,
+        ),
+        (
+            "a name in an end",
+            "/DeviceRGB",
+            "/C0 [1 1 1] /C1 [0 /A 0 0] /N 1",
+            false,
+        ),
+        (
+            "a name for a number",
+            "/DeviceRGB",
+            "/C0 [1 1 1] /C1 [0 /A 0] /N 1",
+            false,
+        ),
+        ("a range", GRAY, "/N 1 /Range [0 1]", true),
+        (
+            "a range for three",
+            GRAY,
+            "/N 1 /Range [0 1 0 1 0 1]",
+            false,
+        ),
+        ("a range that goes back", GRAY, "/N 1 /Range [1 0]", false),
+        ("a range that is none", GRAY, "/N 1 /Range 1", false),
+    ] {
+        check(what, ink(space, &powers(more)), "", passes);
+    }
+
+    // What the inks become.
+    for (what, space, passes) in [
+        ("Lab", ink(LAB, &one), true),
+        ("a profile", ink("[/ICCBased 9 0 R]", &one), true),
+        (
+            "one number for a profile",
+            ink("[/ICCBased 9 0 R]", &powers("/N 1")),
+            false,
+        ),
+        ("three numbers for gray", ink(GRAY, &one), false),
+        ("three numbers for four", ink("/DeviceCMYK", &one), false),
+        ("a name", format!("{} /D {LAB}", ink("/D", &one)), true),
+        (
+            "the name of a name",
+            format!("{} /D /E /E {LAB}", ink("/D", &one)),
+            true,
+        ),
+        (
+            "the name of gray",
+            format!("{} /D {GRAY}", ink("/D", &one)),
+            false,
+        ),
+        ("a name that nothing has", ink("/D", &one), false),
+        (
+            "a name of itself",
+            format!("{} /D /D", ink("/D", &one)),
+            false,
+        ),
+        ("the ink itself", ink("/C", &one), false),
+        (
+            "a list",
+            ink("[/Indexed /DeviceRGB 0 <000000>]", &powers("/N 1")),
+            false,
+        ),
+        ("a pattern", ink("/Pattern", &powers("/N 1")), false),
+        (
+            "another ink",
+            ink(&ink(GRAY, &powers("/N 1")), &powers("/N 1")),
+            false,
+        ),
+        (
+            "other inks",
+            ink(
+                &format!("[/DeviceN [/Cyan] {GRAY} {}]", powers("/N 1")),
+                &powers("/N 1"),
+            ),
+            false,
+        ),
+    ] {
+        check(what, space, "", passes);
+    }
+
+    // One function after another.
+    for (what, functions, more, passes) in [
+        ("two parts", &pair, "/Bounds [0.5] /Encode [0 1 1 0]", true),
+        (
+            "three parts",
+            &three,
+            "/Bounds [0.5 0.7] /Encode [0 1 0 1 0 1]",
+            true,
+        ),
+        (
+            "bounds that go back",
+            &three,
+            "/Bounds [0.7 0.5] /Encode [0 1 0 1 0 1]",
+            false,
+        ),
+        (
+            "a bound past the end",
+            &pair,
+            "/Bounds [1.5] /Encode [0 1 0 1]",
+            false,
+        ),
+        (
+            "a bound before the start",
+            &pair,
+            "/Bounds [-1] /Encode [0 1 0 1]",
+            false,
+        ),
+        (
+            "a bound that is a name",
+            &pair,
+            "/Bounds [/A] /Encode [0 1 0 1]",
+            false,
+        ),
+        ("a bound less", &pair, "/Bounds [] /Encode [0 1 0 1]", false),
+        ("a bound more", &one, "/Bounds [0.5] /Encode [0 1]", false),
+        ("no bounds", &one, "/Encode [0 1]", false),
+        (
+            "half of the codes",
+            &pair,
+            "/Bounds [0.5] /Encode [0 1]",
+            false,
+        ),
+        ("no codes", &one, "/Bounds []", false),
+        ("no parts", &String::new(), "/Bounds [] /Encode []", false),
+        (
+            "a name for a part",
+            &format!("{one} /A"),
+            "/Bounds [0.5] /Encode [0 1 0 1]",
+            false,
+        ),
+        (
+            "a name with the parts",
+            &format!("{one} /A"),
+            "/Bounds [] /Encode [0 1]",
+            false,
+        ),
+        (
+            "a part for gray",
+            &powers("/N 1"),
+            "/Bounds [] /Encode [0 1]",
+            false,
+        ),
+        (
+            "a part of two numbers",
+            &format!("<< /FunctionType 2 /Domain [0 1 0 1] {ENDS} /N 1 >>"),
+            "/Bounds [] /Encode [0 1]",
+            false,
+        ),
+        (
+            "a program",
+            &"8 0 R".to_string(),
+            "/Bounds [] /Encode [0 1]",
+            true,
+        ),
+    ] {
+        check(what, rgb(&joined(functions, more)), MIX_ONE, passes);
+    }
+    check("many inside each other", rgb(&nested(8)), "", true);
+    check("too many inside each other", rgb(&nested(9)), "", false);
+    check("a function of itself", rgb("10 0 R"), "", false);
+
+    // These have one number only to begin with.
+    let both = "/Domain [0 1 0 1]";
+    for (what, function) in [
+        (
+            "a power of two inks",
+            format!("<< /FunctionType 2 {both} {ENDS} /N 1 >>"),
+        ),
+        (
+            "parts for two inks",
+            format!("<< /FunctionType 3 {both} /Functions [{one}] /Bounds [] /Encode [0 1] >>"),
+        ),
+    ] {
+        check(what, two(&function), "", false);
+    }
+
+    // Samples, and programs.
+    for (what, entries, passes) in [
+        ("samples", samples(&sized), true),
+        (
+            "samples that go back",
+            samples(&format!("{sized} /Encode [1 0] /Decode [1 0 1 0 1 0]")),
+            true,
+        ),
+        (
+            "half a code",
+            samples(&format!("{sized} /Encode [1]")),
+            false,
+        ),
+        (
+            "codes for two",
+            samples(&format!("{sized} /Encode [0 1 0 1]")),
+            false,
+        ),
+        (
+            "one decoded",
+            samples(&format!("{sized} /Decode [0 1]")),
+            false,
+        ),
+        (
+            "no size",
+            samples(&format!("{range} /BitsPerSample 8")),
+            false,
+        ),
+        (
+            "a size of none",
+            samples(&format!("{range} /Size [0] /BitsPerSample 8")),
+            false,
+        ),
+        (
+            "half a size",
+            samples(&format!("{range} /Size [1.5] /BitsPerSample 8")),
+            false,
+        ),
+        (
+            "two sizes",
+            samples(&format!("{range} /Size [2 2] /BitsPerSample 8")),
+            false,
+        ),
+        (
+            "a size in no list",
+            samples(&format!("{range} /Size 2 /BitsPerSample 8")),
+            false,
+        ),
+        ("no bits", samples(&format!("{range} /Size [2]")), false),
+        (
+            "five bits",
+            samples(&format!("{range} /Size [2] /BitsPerSample 5")),
+            false,
+        ),
+        (
+            "12 bits",
+            samples(&format!("{range} /Size [2] /BitsPerSample 12")),
+            true,
+        ),
+        (
+            "samples for gray",
+            samples("/Range [0 1] /Size [2] /BitsPerSample 8"),
+            false,
+        ),
+        (
+            "samples without a range",
+            samples("/Size [2] /BitsPerSample 8"),
+            false,
+        ),
+        (
+            "a program for gray",
+            "/FunctionType 4 /Domain [0 1] /Range [0 1]".into(),
+            false,
+        ),
+        (
+            "a program for four",
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1 0 1]".into(),
+            false,
+        ),
+        (
+            "a power in a stream",
+            format!("/FunctionType 2 /Domain [0 1] {range} {ENDS} /N 1"),
+            false,
+        ),
+    ] {
+        check(what, rgb("8 0 R"), &entries, passes);
+    }
+    let entries = format!("/FunctionType 0 {both} {range} /Size [2 3] /BitsPerSample 8");
+    check("samples of two inks", two("8 0 R"), &entries, true);
+    let entries = format!("/FunctionType 0 {both} {range} /Size [2] /BitsPerSample 8");
+    check("one size for two inks", two("8 0 R"), &entries, false);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -2429,7 +2815,7 @@ fn files_belong_only_to_some_parts_of_the_document() {
     const IMAGE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
                          /ColorSpace /DeviceGray /BitsPerComponent 8";
     // Object 8 is the file. What is added here begins with object 10.
-    let cases: [(&str, bool, fn(&mut File)); 33] = [
+    let cases: [(&str, bool, fn(&mut File)); 38] = [
         ("the document", true, |f| f.catalog += " /AF [8 0 R]"),
         ("a page", true, |f| f.page += "/AF [8 0 R]"),
         ("a picture", true, |f| {
@@ -2473,6 +2859,25 @@ fn files_belong_only_to_some_parts_of_the_document() {
         ("a list of properties for another mark", false, |f| {
             f.resources += "/Properties << /P << /AF [8 0 R] >> >>";
             f.content = "/Span /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        // Only what begins and ends can have files, and only when it says which.
+        ("files for one point", false, |f| {
+            f.resources += "/Properties << /P [8 0 R] >>";
+            f.content = "/AF /P DP 0 0 9 9 re f".into();
+        }),
+        ("a point without files", false, |f| {
+            f.content = "/AF MP 0 0 9 9 re f".into();
+        }),
+        ("a part without properties", false, |f| {
+            f.content = "/AF BMC 0 0 9 9 re f EMC".into();
+        }),
+        ("a part that forgets its properties", false, |f| {
+            f.content = "/AF BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("other marks", true, |f| {
+            f.catalog += " /AF [8 0 R]";
+            f.resources += "/Properties << /P << /MCID 0 >> >>";
+            f.content = "/A MP /A /P DP /A BMC 0 0 9 9 re f EMC".into();
         }),
         // The name can also be that of the file, or of the files.
         ("a file with a name", true, |f| {
@@ -2595,6 +3000,16 @@ fn files_belong_only_to_some_parts_of_the_document() {
     let found = verdict(&file);
     if !breaks(&found, "6.2.2") {
         wrong.push(format!("the names of the page: {found:?}"));
+    }
+    // Before part 3 the mark means nothing.
+    for content in ["/AF MP", "/AF /P DP", "/AF BMC EMC", "/AF BDC EMC"] {
+        let mut file = File::new(2, 'B');
+        file.resources += "/Properties << /P << /MCID 0 >> >>";
+        file.content = content.into();
+        let found = verdict(&file);
+        if found != Check::Passed("2b".into()) {
+            wrong.push(format!("{content}, part 2: {found:?}"));
+        }
     }
     // A drawing can't point to anything by its number, so this one can't be read.
     let mut file = File::new(3, 'B');
