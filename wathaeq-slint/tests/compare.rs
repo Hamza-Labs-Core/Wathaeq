@@ -637,15 +637,15 @@ fn only_what_was_compared_is_called_the_same() {
         assert_eq!(found, []);
         assert!(status.starts_with("The words are the same."), "{status}");
 
-        // The words of a page changed, so its photo was not compared.
+        // The words stand elsewhere, and so does a drawing: that was not compared.
         let folder = Folder::new("both");
-        let other = ["The tenant pays for all of the gas every month."];
-        let old = page(PHOTO.to_string() + &lines(700, &whole));
-        let new = page(PHOTO.to_string() + &lines(700, &other));
+        let bar = |wide: i32| format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+        let old = page(bar(40) + &lines(700, &whole));
+        let new = page(bar(90) + &lines(700, &words));
         let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
         let (ui, _tabs) = compared(false, old, new);
         let comparing = ui.global::<Comparing>();
-        assert_eq!(rows(&ui).len(), 1);
+        assert_eq!(rows(&ui).len(), 0);
         assert_eq!(comparing.get_uncompared(), 1);
         // Something can't be read, says the headline also beside the changes.
         comparing.set_incomplete(true);
@@ -656,6 +656,88 @@ fn only_what_was_compared_is_called_the_same() {
             "Not everything could be compared. Some text or pictures can't be read, so changes may be missing. Pages whose pictures and drawings were not compared: 1."
         )
         .is_some());
+    });
+}
+
+/// Two pages of which the words are not the same: how many changes of words and of pictures are
+/// listed, how many pages are uncertain, and how many were not compared.
+fn edited(old: Vec<u8>, new: Vec<u8>) -> (usize, usize, i32, i32) {
+    let folder = Folder::new("edited");
+    let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
+    let (ui, _tabs) = compared(false, old, new);
+    let comparing = ui.global::<Comparing>();
+    assert_eq!(comparing.get_problem(), "");
+    let found = rows(&ui);
+    let pictures = found.iter().filter(|row| row.picture).count();
+    let counts = (
+        found.len() - pictures,
+        pictures,
+        comparing.get_unsure() + comparing.get_scans(),
+        comparing.get_uncompared(),
+    );
+    let _ = ui.hide();
+    counts
+}
+
+#[test]
+fn pictures_on_a_page_with_other_words_are_compared_too() {
+    on_ui_thread(|| {
+        let water = ["The tenant pays for all of the water every month."];
+        let gas = ["The tenant pays for all of the gas every month."];
+        let longer = [
+            "The tenant pays for all of the gas",
+            "every month, and never later than that.",
+        ];
+        let photo = |words: &[&str], shades| {
+            let text = lines(700, words);
+            drawn(&(PHOTO.to_string() + &text), shades)
+        };
+        let (light, dark) = (SHADES, [190, 140, 90, 40]);
+
+        // The same photo, also when the words take another line.
+        for new in [&gas[..], &longer[..]] {
+            let (words, pictures, unsure, uncompared) =
+                edited(photo(&water, light), photo(new, light));
+            assert!(words > 0);
+            assert_eq!((pictures, unsure, uncompared), (0, 0, 0));
+        }
+        // Another photo beside the other word.
+        for (old, new) in [(light, dark), (dark, light)] {
+            let found = edited(photo(&water, old), photo(&gas, new));
+            assert_eq!(found, (1, 1, 0, 0));
+        }
+
+        // A longer bar in a chart, and a chart that is only on one of the pages.
+        let chart = |words: &[&str], wide: i32| {
+            let bar = format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+            drawn(&(bar + &lines(700, words)), SHADES)
+        };
+        assert_eq!(edited(chart(&water, 40), chart(&gas, 90)), (1, 1, 0, 0));
+        assert_eq!(edited(chart(&water, 40), chart(&gas, 40)), (1, 0, 0, 0));
+        let plain = drawn(&lines(700, &water), SHADES);
+        assert_eq!(edited(plain, chart(&gas, 90)), (1, 1, 0, 0));
+    });
+}
+
+#[test]
+fn what_other_words_hide_on_a_picture_is_not_called_the_same() {
+    on_ui_thread(|| {
+        let water = ["The tenant pays for all of the water every month."];
+        let gas = ["The tenant pays for all of the gas every month."];
+        // The words stand on the photo. What is under them can't be told.
+        let on_photo = |words: &[&str]| drawn(&(PHOTO.to_string() + &lines(450, words)), SHADES);
+        let found = edited(on_photo(&water), on_photo(&gas));
+        assert_eq!(found, (1, 0, 1, 0));
+
+        // A scan with its words behind it: the words are compared, and the scan as scans are.
+        let scan = |words: &[&str], shades| {
+            let sheet = "q 595 0 0 842 0 0 cm /Im1 Do Q ";
+            drawn(&format!("3 Tr {}{sheet}", lines(700, words)), shades)
+        };
+        let same = edited(scan(&water, SHADES), scan(&gas, SHADES));
+        assert_eq!(same, (1, 0, 0, 0));
+        let other = edited(scan(&water, SHADES), scan(&gas, [40, 90, 140, 191]));
+        assert_eq!(other, (1, 0, 1, 0));
     });
 }
 

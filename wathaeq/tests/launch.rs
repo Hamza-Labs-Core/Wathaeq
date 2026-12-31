@@ -285,7 +285,7 @@ fn books_comments_and_text_exports_use_the_same_cli_input_guards() {
 }
 
 #[test]
-fn archive_command_never_publishes_without_local_validation() {
+fn archive_command_checks_the_copy_itself_when_verapdf_is_missing() {
     let profile = Profile::new();
     let md = profile.0.join("archive.md");
     let archive = profile.0.join("archive.pdf");
@@ -298,9 +298,21 @@ fn archive_command_never_publishes_without_local_validation() {
         .arg(md)
         .output()
         .unwrap();
-    assert!(!result.status.success());
-    assert!(!archive.exists());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("PDF/A-2b"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    // Who checked is said, because the two do not look at the same things.
+    let said = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        said.contains("PDF/A-2b") && said.contains("built-in"),
+        "{said}"
+    );
+    assert!(!said.contains("veraPDF"), "{said}");
+    let bytes = std::fs::read(&archive).unwrap();
+    let doc = wathaeq_core::Document::open(bytes, wathaeq_core::Limits::attachment()).unwrap();
+    assert_eq!(
+        wathaeq_core::archive::validate_builtin(&doc, &Default::default()),
+        wathaeq_core::archive::Check::Passed("2b".into())
+    );
 }
 
 #[test]
