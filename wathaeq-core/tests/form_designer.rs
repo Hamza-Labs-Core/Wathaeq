@@ -8,7 +8,7 @@ use hayro_syntax::object::{
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use wathaeq_core::{
-    forms::exchange::{export, import, Format},
+    forms::exchange::{export, import, Format, Rejection},
     security::decode_pdf_string,
     DesignProblem, Document, EditSession, Error, FieldDesign, FieldFormat, FieldKind, FieldProblem,
     FieldShape, FieldTool, FieldValue, Form, FormField, Limits, Rect, SaveMode, MAX_FIELD_TEXT,
@@ -1084,6 +1084,146 @@ fn a_value_from_outside_the_group_is_not_turned_into_another() {
     let tool = FieldTool::Field(button("أزرق"));
     let why = refused(&mut open(&bytes), 0, "paint.colour", tool);
     assert_eq!(why, DesignProblem::Refused);
+}
+
+#[test]
+fn a_value_above_the_group_does_not_outlive_its_button() {
+    let own = format!("/Opt {COLOURS}");
+    let numbers = ["0", "1", "2"];
+    let latin = ["Red", "Green"];
+    for (above, own, names, option) in [
+        // The other buttons keep their numbers, and the value above would mean none of them.
+        ("/V /2", own.as_str(), &numbers[..], BLUE),
+        ("/DV /2", own.as_str(), &numbers[..], BLUE),
+        // It means none of them already.
+        ("/V /7", own.as_str(), &numbers[..], BLUE),
+        // Without a list too.
+        ("/V /Green", "", &latin[..], "Green"),
+        ("/DV /Green", "", &latin[..], "Green"),
+        // What the group gives up would let the one above through.
+        ("/DV /Red", "/DV /Green", &latin[..], "Green"),
+    ] {
+        let bytes = painted(above, own, names, names[0]);
+        let mut edit = open(&bytes);
+        let tool = FieldTool::RemoveOption(option.into());
+        let why = refused(&mut edit, 0, "paint.colour", tool);
+        assert_eq!(why, DesignProblem::Refused, "{above} {own}");
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(radio_group(&saved), radio_group(&bytes));
+    }
+    // One more button must not become the one that is chosen.
+    let mut edit = open(&painted("/V /3", &own, &numbers, "0"));
+    let tool = FieldTool::Field(button("Black"));
+    let why = refused(&mut edit, 0, "paint.colour", tool);
+    assert_eq!(why, DesignProblem::Refused);
+
+    // A value above that still means the same button is no reason to refuse, and neither is one
+    // that the group does not use.
+    let chosen_here = format!("{own} /V /0");
+    for (above, own) in [("/V /0", &own), ("/V /Off", &own), ("/V /2", &chosen_here)] {
+        let mut edit = open(&painted(above, own, &numbers, "0"));
+        remove_option(&mut edit, "paint.colour", BLUE);
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        let left = radio_group(&saved);
+        assert_eq!(left.list, Some(words(&[RED, "Green"])), "{above}");
+        assert_eq!(left.states, states(&[("0", true), ("1", false)]));
+        assert_eq!(chosen(&open(&saved).form(), "colour").as_deref(), Some(RED));
+    }
+}
+
+#[test]
+fn a_group_has_no_more_options_than_can_be_read() {
+    const MOST: usize = 4096;
+    let numbers: Vec<String> = (0..MOST).map(|i| i.to_string()).collect();
+    let numbers: Vec<&str> = numbers.iter().map(String::as_str).collect();
+    let list: String = (0..MOST - 1).map(|i| format!("(c{i}) ")).collect();
+    let own = format!("/Opt [{list}] /V /0");
+    let mut edit = open(&painted("", &own, &numbers[..MOST - 1], "0"));
+    // The last one that fits.
+    make(&mut edit, 0, "paint.colour", button("أخير"), at(200., 10.));
+    let form = edit.form();
+    let group = field(&form, "colour");
+    assert_eq!(group.widgets.len(), MOST);
+    assert!(group.widgets.iter().any(|w| w.option == "أخير"));
+    assert_eq!(chosen(&form, "colour").as_deref(), Some("c0"));
+    // Reading so many buttons takes long, so the form is read once and the file after that.
+    let full = |edit: &mut EditSession| {
+        let before = edit.save_bytes(SaveMode::Incremental).unwrap();
+        for option in ["Black", "أسود"] {
+            let tool = FieldTool::Field(button(option));
+            assert_eq!(
+                edit.design_field(0, "paint.colour", tool, at(10., 270.), false),
+                Err(Error::FieldDesign(DesignProblem::Refused))
+            );
+        }
+        assert!(edit.save_bytes(SaveMode::Incremental).unwrap() == before);
+    };
+    full(&mut edit);
+    // It can still be changed.
+    remove_option(&mut edit, "paint.colour", "أخير");
+    let left = radio_group(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    assert_eq!(left.list.unwrap().len(), MOST - 1);
+    assert_eq!(left.states.len(), MOST - 1);
+    assert_eq!(left.value.as_deref(), Some("0"));
+
+    // Without a list the options have the same end.
+    full(&mut open(&painted("", "", &numbers, "0")));
+}
+
+#[test]
+fn buttons_with_the_same_words_are_not_mixed_up_in_data_files() {
+    let with = |value: &str| {
+        let own = format!("/Opt [(Same) (Same) (Other)] /V /{value}");
+        open(&painted("", &own, &["0", "1", "2"], value))
+    };
+    let on = |edit: &EditSession| field(&edit.form(), "colour").on;
+    let full = with("1");
+    assert_eq!(on(&full), Some(1));
+
+    // The name of the state says which one.
+    let data = export(&full, Format::Fdf).unwrap();
+    let shown = String::from_utf8(data.clone()).unwrap();
+    assert!(shown.contains("/V /1 "), "{shown}");
+    for value in ["Off", "0", "2"] {
+        let mut copy = with(value);
+        let report = import(&mut copy, &data, &font()).unwrap();
+        assert_eq!((report.changed, report.rejected), (1, vec![]), "{value}");
+        assert_eq!(on(&copy), Some(1));
+        let bytes = copy.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(radio_group(&bytes).value.as_deref(), Some("1"));
+    }
+
+    // The words alone do not, so nothing is guessed.
+    let table = String::from_utf8(export(&full, Format::Csv).unwrap()).unwrap();
+    assert!(table.contains("\"Same\""), "{table}");
+    let xml = export(&full, Format::Xfdf).unwrap();
+    assert!(String::from_utf8_lossy(&xml).contains("<value>Same</value>"));
+    for data in [xml, shown.replace("/V /1 ", "/V (Same) ").into_bytes()] {
+        for (value, now) in [("Off", None), ("2", Some(2))] {
+            let mut copy = with(value);
+            let report = import(&mut copy, &data, &font()).unwrap();
+            let why = vec![("paint.colour".to_string(), Rejection::SameWords)];
+            assert_eq!((report.changed, report.rejected), (0, why), "{value}");
+            assert_eq!(on(&copy), now);
+        }
+        // One of the two that is chosen already has these words.
+        for (value, now) in [("0", 0), ("1", 1)] {
+            let mut copy = with(value);
+            let report = import(&mut copy, &data, &font()).unwrap();
+            assert_eq!((report.changed, report.rejected), (0, vec![]), "{value}");
+            assert_eq!(on(&copy), Some(now));
+        }
+    }
+
+    // Words that only one button has are enough.
+    let mut copy = full;
+    for format in [Format::Xfdf, Format::Fdf] {
+        let data = export(&with("2"), format).unwrap();
+        import(&mut copy, &data, &font()).unwrap();
+        assert_eq!(on(&copy), Some(2));
+        copy.undo();
+        assert_eq!(on(&copy), Some(1));
+    }
 }
 
 #[test]
