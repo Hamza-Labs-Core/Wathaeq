@@ -47,6 +47,26 @@ fn option(field: &RawField, i: usize) -> String {
     }
 }
 
+/// Whether a button of the group stands for these words.
+fn has_words(field: &RawField, words: &str) -> bool {
+    let mut all = field.widgets.iter().filter_map(|w| w.export.as_deref());
+    all.any(|text| text == words)
+}
+
+/// Whether the data says that no button is on. The state `Off` always does. The word does unless
+/// it is that of a button. In such a group a value without words means it.
+fn is_off(field: &RawField, data: &Data) -> bool {
+    match data {
+        Data::State(name) => name == b"Off",
+        Data::Text(values) => match values.as_slice() {
+            [one] if one == "Off" => !has_words(field, "Off"),
+            [one] if one.is_empty() => has_words(field, "Off") && !has_words(field, ""),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn values(field: &RawField, value: &FieldValue) -> Result<Vec<String>> {
     Ok(match value {
         FieldValue::Text(text) => vec![field
@@ -55,6 +75,7 @@ fn values(field: &RawField, value: &FieldValue) -> Result<Vec<String>> {
             .position(|(_, shown)| shown == text)
             .map_or_else(|| text.clone(), |i| option(field, i))],
         FieldValue::On(on) => vec![match on.and_then(|i| field.widgets.get(i)) {
+            None if has_words(field, "Off") => String::new(),
             None => "Off".into(),
             Some(RawWidget {
                 export: Some(text), ..
@@ -411,17 +432,17 @@ fn incoming(
         return Err(Rejection::Field(FieldProblem::ReadOnly));
     }
     if matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio) {
-        let (name, is_state) = match data {
-            Data::State(n) => (n, true),
-            Data::Text(mut v) if v.len() == 1 => (v.remove(0).into_bytes(), false),
-            _ => return Err(Rejection::Type),
-        };
-        if name == b"Off" {
+        if is_off(f, &data) {
             if f.kind == FieldKind::Radio && f.flags & NO_OFF != 0 {
                 return Err(Rejection::Choice);
             }
             return Ok(FieldValue::On(None));
         }
+        let (name, is_state) = match data {
+            Data::State(n) => (n, true),
+            Data::Text(mut v) if v.len() == 1 => (v.remove(0).into_bytes(), false),
+            _ => return Err(Rejection::Type),
+        };
         let state = |w: &RawWidget| w.on == name;
         let words = |w: &RawWidget| w.export.as_deref().map(str::as_bytes) == Some(name.as_slice());
         let all = |is: &dyn Fn(&RawWidget) -> bool| -> Vec<usize> {
@@ -492,12 +513,10 @@ fn incoming(
 
 /// A radio group without a choice stays without one. Taking a choice back is another matter.
 fn nothing_chosen(field: &RawField, now: &FieldValue, data: &Data) -> bool {
-    let off = match data {
-        Data::State(name) => name == b"Off",
-        Data::Text(values) => matches!(values.as_slice(), [one] if one == "Off"),
-        _ => false,
-    };
-    off && field.kind == FieldKind::Radio && !field.read_only && *now == FieldValue::On(None)
+    field.kind == FieldKind::Radio
+        && !field.read_only
+        && *now == FieldValue::On(None)
+        && is_off(field, data)
 }
 
 /// Validate the whole input before editing. Valid entries and dependent calculations are one

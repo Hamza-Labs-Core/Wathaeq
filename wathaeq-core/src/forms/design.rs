@@ -926,11 +926,12 @@ impl Sheet<'_> {
             if key == b"V" {
                 dict.dict_set(key, V::name(b"Off"));
             } else {
-                let mut above = self.tree.chain(group).skip(1);
-                if above.any(|n| n.dict.contains_key(key)) {
+                dict.dict_remove(key);
+                // One above would take its place.
+                let above = self.held(&dict, group, key)?;
+                if above.is_some_and(|(state, _)| state != b"Off") {
                     return Err(refused());
                 }
-                dict.dict_remove(key);
             }
             changed = true;
         }
@@ -941,25 +942,24 @@ impl Sheet<'_> {
     }
 
     /// The state that a radio group names under `key`, and whether it says so itself. Otherwise a
-    /// group above it does. `dict` is the group as it will be.
+    /// group above it does. `dict` is the group as it will be. A value of null is the same as none.
     fn held(&self, dict: &V, group: usize, key: &[u8]) -> Result<Option<(Vec<u8>, bool)>> {
-        let (node, own) = match dict.dict_get(key) {
+        // Its own dictionary comes first, unless there is nothing left in it.
+        let first = match dict.dict_get(key) {
             Some(V::Name(state)) => return Ok(Some((state.clone(), true))),
-            Some(V::Null) => return Ok(None),
-            Some(_) => (&self.tree.nodes[group], true),
-            None => {
-                let mut above = self.tree.chain(group).skip(1);
-                match above.find(|n| n.dict.contains_key(key)) {
-                    Some(node) => (node, false),
-                    None => return Ok(None),
-                }
-            }
+            None | Some(V::Null) => 1,
+            Some(_) => 0,
         };
-        match node.dict.get::<HObject<'_>>(key) {
-            None | Some(HObject::Null(_)) => Ok(None),
-            Some(HObject::Name(state)) => Ok(Some((state.as_ref().to_vec(), own))),
-            Some(_) => Err(DesignProblem::Refused.into()),
+        for (level, node) in self.tree.chain(group).enumerate().skip(first) {
+            match node.dict.get::<HObject<'_>>(key) {
+                None | Some(HObject::Null(_)) => {}
+                Some(HObject::Name(state)) => {
+                    return Ok(Some((state.as_ref().to_vec(), level == 0)));
+                }
+                Some(_) => return Err(DesignProblem::Refused.into()),
+            }
         }
+        Ok(None)
     }
 
     /// Name the states of these buttons of a radio group after their places. What is chosen, and
