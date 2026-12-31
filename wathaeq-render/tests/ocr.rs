@@ -35,12 +35,8 @@ fn frame(strip: &[u8], (x, y): (f32, f32)) -> Rect {
 /// its side and looks the same.
 fn page(content: &str, strips: &[(&[u8], (f32, f32))], turned: bool) -> Vec<u8> {
     let mut drawing = content.to_string();
-    let mut names = String::new();
-    let mut objects: Vec<Vec<u8>> = Vec::new();
     for (i, (strip, place)) in strips.iter().enumerate() {
         let r = frame(strip, *place);
-        let (w, h) = size(strip);
-        names += &format!("/Im{i} {} 0 R ", 6 + i);
         drawing += &if turned {
             format!(
                 "\nq 0 {} {} 0 {} {} cm /Im{i} Do Q",
@@ -58,6 +54,23 @@ fn page(content: &str, strips: &[(&[u8], (f32, f32))], turned: bool) -> Vec<u8> 
                 600.0 - r.y - r.h
             )
         };
+    }
+    let paper = if turned {
+        "/MediaBox [0 0 600 800] /Rotate 90"
+    } else {
+        "/MediaBox [0 0 800 600]"
+    };
+    let strips: Vec<&[u8]> = strips.iter().map(|s| s.0).collect();
+    sheet(paper, &drawing, &strips)
+}
+
+/// One page of this paper with this drawing, the font F1 and the strips as Im0 and on.
+fn sheet(paper: &str, drawing: &str, strips: &[&[u8]]) -> Vec<u8> {
+    let mut names = String::new();
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    for (i, strip) in strips.iter().enumerate() {
+        let (w, h) = size(strip);
+        names += &format!("/Im{i} {} 0 R ", 6 + i);
         let mut object = format!(
             "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray \
              /BitsPerComponent 8 /Length {} >>\nstream\n",
@@ -68,11 +81,6 @@ fn page(content: &str, strips: &[(&[u8], (f32, f32))], turned: bool) -> Vec<u8> 
         object.extend_from_slice(b"\nendstream");
         objects.push(object);
     }
-    let paper = if turned {
-        "/MediaBox [0 0 600 800] /Rotate 90"
-    } else {
-        "/MediaBox [0 0 800 600]"
-    };
     let mut all: Vec<Vec<u8>> = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
@@ -164,7 +172,10 @@ fn a_picture_on_a_page_with_text_becomes_searchable() -> Result<()> {
         let bytes = page(&content, &[(MIXED, (100.0, 200.0))], turned);
         let before = open(&bytes);
         let text = before.page_text(0)?;
-        assert!(text.text.contains("Quarterly summary"));
+        for word in ["Quarterly", "summary"] {
+            let hits = before.search(word).len();
+            assert_eq!(hits, 1, "{turned}: {word} in {:?}", text.text);
+        }
         // The page is no scan, and yet there is something to read on it.
         assert!(!scanned(text));
         assert!(needs_ocr(text));
@@ -228,5 +239,193 @@ fn a_page_without_pictures_is_left_alone() -> Result<()> {
     let text = doc.page_text(0)?;
     assert!(!scanned(text) && !needs_ocr(text));
     assert!(read(&bytes)?.is_none());
+    Ok(())
+}
+
+const TYPED: &str = "BT /F1 18 Tf 1 0 0 1 100 540 Tm (Annual report) Tj ET ";
+
+#[test]
+fn a_page_that_begins_elsewhere_has_its_words_in_the_right_place() -> Result<()> {
+    let (w, h) = size(MIXED);
+    let (w, h) = (w as f32 / DOTS, h as f32 / DOTS);
+    // The strip is seen 100 points from the left and 200 from the top of what is shown.
+    for (what, paper, left, top, turn) in [
+        ("the paper", "/MediaBox [50 70 850 670]", 50.0, 670.0, 0),
+        (
+            "a part of it",
+            "/MediaBox [-20 -30 900 700] /CropBox [30 40 830 640]",
+            30.0,
+            640.0,
+            0,
+        ),
+        (
+            "upside down",
+            "/MediaBox [50 70 850 670] /Rotate 180",
+            850.0,
+            70.0,
+            180,
+        ),
+        (
+            "on its side",
+            "/MediaBox [50 70 650 870] /Rotate 270",
+            650.0,
+            870.0,
+            270,
+        ),
+    ] {
+        // From a place as it is seen to one on the paper.
+        let put = |x: f32, y: f32| match turn {
+            0 => (left + x, top - y),
+            180 => (left - x, top + y),
+            _ => (left - y, top - x),
+        };
+        let along: (f32, f32) = match turn {
+            0 => (1.0, 0.0),
+            180 => (-1.0, 0.0),
+            _ => (0.0, -1.0),
+        };
+        // Up is a quarter to the left of along.
+        let up = (-along.1, along.0);
+        let (x, y) = put(100.0, 200.0 + h);
+        let (tx, ty) = put(100.0, 60.0);
+        let drawing = format!(
+            "BT /F1 18 Tf {} {} {} {} {tx} {ty} Tm (Annual report) Tj ET \
+             q {} {} {} {} {x} {y} cm /Im0 Do Q",
+            along.0,
+            along.1,
+            up.0,
+            up.1,
+            w * along.0,
+            w * along.1,
+            h * up.0,
+            h * up.1,
+        );
+        let bytes = sheet(paper, &drawing, &[MIXED]);
+        let before = open(&bytes);
+        let info = before.page_info(0)?;
+        assert_eq!((info.width, info.height), (800.0, 600.0), "{what}");
+        let new = read(&bytes)?.unwrap_or_else(|| panic!("{what}: no words"));
+        let after = open(&new);
+        for word in ["PDF", "2026", "١٢٣", "عربية", "وثائق"] {
+            once(&after, word, frame(MIXED, (100.0, 200.0)));
+        }
+        assert_eq!(after.search("Annual").len(), 1, "{what}");
+        assert_eq!(pixels(&before), pixels(&after), "{what}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_picture_at_a_size_between_the_dots_is_read() -> Result<()> {
+    let (w, h) = size(MIXED);
+    // A little larger than the page is drawn, and not beginning on a dot.
+    let by = 1.07 / DOTS;
+    let (w, h) = (w as f32 * by, h as f32 * by);
+    let (x, y) = (101.37, 203.61);
+    let drawing = format!("{TYPED} q {w} 0 0 {h} {x} {} cm /Im0 Do Q", 600.0 - y - h);
+    let bytes = sheet("/MediaBox [0 0 800 600]", &drawing, &[MIXED]);
+    let doc = open(&read(&bytes)?.expect("the picture has words"));
+    once(&doc, "2026", Rect { x, y, w, h });
+    Ok(())
+}
+
+#[test]
+fn only_what_is_seen_of_a_picture_is_read() -> Result<()> {
+    let r = frame(MIXED, (100.0, 200.0));
+    let draw = format!(
+        "{} 0 0 {} {} {} cm /Im0 Do",
+        r.w,
+        r.h,
+        r.x,
+        600.0 - r.y - r.h
+    );
+    let page = |clip: &str| {
+        let drawing = format!("{TYPED} q {clip} {draw} Q");
+        sheet("/MediaBox [0 0 800 600]", &drawing, &[MIXED])
+    };
+    // Nothing of it, and so nothing to read.
+    let hidden = page("700 20 50 50 re W n");
+    let doc = open(&hidden);
+    assert!(!needs_ocr(doc.page_text(0)?));
+    assert!(read(&hidden)?.is_none());
+    // The left side with the first words. Two frames leave what is in both.
+    let half = Rect { w: 88.0, ..r };
+    let clip = format!(
+        "0 0 {} 600 re W n {} 0 400 600 re W n",
+        half.x + half.w,
+        r.x - 10.0
+    );
+    let bytes = page(&clip);
+    let doc = open(&read(&bytes)?.expect("some of the words are seen"));
+    once(&doc, "2026", half);
+    for word in ["عربية", "وثائق"] {
+        assert_eq!(doc.search(word).len(), 0, "{word} is not seen");
+    }
+    Ok(())
+}
+
+#[test]
+fn signs_and_drawings_between_pictures_are_not_read() -> Result<()> {
+    let r = frame(MIXED, (100.0, 200.0));
+    let strip = format!(
+        "q {} 0 0 {} {} {} cm /Im0 Do Q ",
+        r.w,
+        r.h,
+        r.x,
+        600.0 - r.y - r.h
+    );
+    // A hundred small signs all over the page say nothing of where the words are.
+    let dots: String = (0..100)
+        .map(|n| {
+            let (x, y) = (20 + 75 * (n % 10), 20 + 58 * (n / 10));
+            format!("q 3 0 0 3 {x} {y} cm /Im1 Do Q ")
+        })
+        .collect();
+    let sign: &[u8] = &[1, 0, 1];
+    let bytes = sheet(
+        "/MediaBox [0 0 800 600]",
+        &format!("{TYPED} {dots} {strip}"),
+        &[MIXED, sign],
+    );
+    let doc = open(&read(&bytes)?.expect("the picture has words"));
+    for word in ["PDF", "2026", "عربية"] {
+        once(&doc, word, r);
+    }
+    assert_eq!(doc.search("Annual").len(), 1);
+
+    // More pictures than are read one by one: 70 small ones, and the page between them has the
+    // letters of the file, a drawing and nothing else.
+    let boxes: String = (0..70)
+        .map(|n| {
+            let (x, y) = (20 + 54 * (n % 14), 20 + 25 * (n / 14));
+            format!("q 9 0 0 9 {x} {y} cm /Im1 Do Q ")
+        })
+        .collect();
+    let lines = "0 g 300 460 4 30 re f 320 460 4 30 re f 340 460 20 4 re f 340 486 20 4 re f ";
+    let bytes = sheet(
+        "/MediaBox [0 0 800 600]",
+        &format!("{TYPED} {lines} {boxes} {strip}"),
+        &[MIXED, sign],
+    );
+    let doc = open(&read(&bytes)?.expect("the picture has words"));
+    once(&doc, "2026", r);
+    let text = doc.page_text(0)?;
+    let pictures: Vec<Rect> = text
+        .paints
+        .iter()
+        .filter(|p| matches!(p.1, wathaeq_core::text::SourcePaint::Image))
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(pictures.len(), 71);
+    for glyph in &text.glyphs {
+        let g = glyph.rect;
+        let (x, y) = (g.x + g.w / 2.0, g.y + g.h / 2.0);
+        let typed = (95.0..300.0).contains(&x) && (40.0..70.0).contains(&y);
+        // The box of a letter can be a little larger than its word.
+        let on_one = pictures.iter().any(|p| {
+            (p.x - 6.0..p.x + p.w + 6.0).contains(&x) && (p.y - 6.0..p.y + p.h + 6.0).contains(&y)
+        });
+        assert!(typed || on_one, "a letter at {x}, {y} is on no picture");
+    }
     Ok(())
 }

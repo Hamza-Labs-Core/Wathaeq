@@ -514,3 +514,183 @@ fn removing_for_good_also_removes_what_an_update_had_replaced() {
     assert!(text(&doc, 1).contains("Second leaf"));
     assert_eq!(doc.page_info(1).unwrap().rotation, 90);
 }
+
+/// Three pages with a word on each, and these titles as objects 11 and on. The first is 11.
+fn titled(items: &[String]) -> Vec<u8> {
+    let page = |content: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {content} 0 R \
+             /Resources << /Font << /F1 9 0 R >> >> >>"
+        )
+    };
+    let content = |n: usize| stream("", &format!("BT /F1 10 Tf 40 200 Td (leaf {n}) Tj ET"));
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
+        page(6),
+        page(7),
+        page(8),
+        content(1),
+        content(2),
+        content(3),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
+        "<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>".into(),
+    ];
+    objects.extend_from_slice(items);
+    pdf(&objects)
+}
+
+/// The file joined with itself, without titles of its own for the two.
+fn twice(doc: &Document) -> Document {
+    let part = || MergeInput::Pdf {
+        doc,
+        pages: None,
+        bookmark_title: String::new(),
+    };
+    let joined = open(&merge_sources(&[part(), part()], Limits::standalone()).unwrap());
+    assert_eq!(joined.page_count(), 6);
+    for page in 0..6 {
+        let text = text(&joined, page);
+        assert!(text.contains(&format!("leaf {}", page % 3 + 1)), "{text}");
+    }
+    joined
+}
+
+/// Each title inside the one before it.
+fn nested_titles(levels: usize) -> Vec<u8> {
+    let items: Vec<String> = (0..levels)
+        .map(|n| {
+            let inside = if n + 1 < levels {
+                format!("/First {0} 0 R /Last {0} 0 R /Count 1", 12 + n)
+            } else {
+                String::new()
+            };
+            let (parent, page) = (10 + n, 3 + n % 3);
+            format!(
+                "<< /Title (level {n}) /Parent {parent} 0 R /Dest [{page} 0 R /Fit] {inside} >>"
+            )
+        })
+        .collect();
+    titled(&items)
+}
+
+#[test]
+fn deeply_nested_titles_stay_with_their_pages() {
+    const LEVELS: usize = 60;
+    let doc = open(&nested_titles(LEVELS));
+    let expected: Vec<_> = (0..LEVELS)
+        .map(|n| entry(&format!("level {n}"), n, n % 3))
+        .collect();
+    assert_eq!(titles(&doc), expected);
+
+    let mut both = expected.clone();
+    both.extend((0..LEVELS).map(|n| entry(&format!("level {n}"), n, 3 + n % 3)));
+    assert_eq!(titles(&twice(&doc)), both);
+
+    // A part has the titles of its page, and they move up where those around them are gone.
+    let parts = split_every_n(&doc, 1).unwrap();
+    assert_eq!(parts.len(), 3);
+    for (page, part) in parts.iter().enumerate() {
+        let own: Vec<_> = (page..LEVELS)
+            .step_by(3)
+            .enumerate()
+            .map(|(depth, n)| entry(&format!("level {n}"), depth, 0))
+            .collect();
+        assert_eq!(titles(&open(part)), own);
+    }
+    let sections = split_by_bookmarks(&doc).unwrap();
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].0, "level 0");
+}
+
+#[test]
+fn titles_deeper_than_anybody_reads_end_somewhere() {
+    let doc = open(&nested_titles(3000));
+    let found = titles(&doc);
+    assert!(!found.is_empty() && found.len() < 3000);
+    assert_eq!(found[0], entry("level 0", 0, 0));
+    // Refused or done: it comes back, and what it makes is a file with the same pages.
+    let input = MergeInput::Pdf {
+        doc: &doc,
+        pages: None,
+        bookmark_title: "Deep".into(),
+    };
+    if let Ok(joined) = merge_sources(&[input], Limits::standalone()) {
+        assert_eq!(open(&joined).page_count(), 3);
+    }
+    if let Ok(parts) = split_every_n(&doc, 1) {
+        assert!(parts.iter().all(|part| open(part).page_count() == 1));
+    }
+}
+
+#[test]
+fn titles_that_lead_back_to_themselves_come_once() {
+    let doc = open(&titled(&[
+        "<< /Title (one) /Parent 10 0 R /Dest [3 0 R /Fit] /Next 12 0 R >>".into(),
+        // Its own child, and after it one that holds the first and comes before it again.
+        "<< /Title (two) /Parent 10 0 R /Dest [4 0 R /Fit] /First 12 0 R /Next 13 0 R >>".into(),
+        "<< /Title (three) /Parent 13 0 R /Dest [5 0 R /Fit] /First 11 0 R /Next 11 0 R >>".into(),
+    ]));
+    let own = [entry("one", 0, 0), entry("two", 0, 1), entry("three", 0, 2)];
+    assert_eq!(titles(&doc), own);
+    let joined = titles(&twice(&doc));
+    let again = own.iter().map(|(title, _, page)| {
+        let page = page.unwrap() + 3;
+        entry(title, 0, page)
+    });
+    let both: Vec<_> = own.iter().cloned().chain(again).collect();
+    assert_eq!(joined, both);
+
+    let sections = split_by_bookmarks(&doc).unwrap();
+    let names: Vec<_> = sections.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["one", "two", "three"]);
+    for ((name, bytes), leaf) in sections.iter().zip(1..) {
+        let part = open(bytes);
+        assert_eq!(titles(&part), [entry(name, 0, 0)]);
+        assert!(text(&part, 0).contains(&format!("leaf {leaf}")));
+    }
+}
+
+#[test]
+fn titles_that_lead_nowhere_never_get_a_page() {
+    let doc = open(&titled(&[
+        "<< /Title (whole) /Parent 10 0 R /Dest [3 0 R /Fit] /Next 12 0 R >>".into(),
+        // A page that is not in the file, one that is a font, and one after the last.
+        "<< /Title (gone) /Parent 10 0 R /Dest [99 0 R /Fit] /Next 13 0 R >>".into(),
+        "<< /Title (font) /Parent 10 0 R /Dest [9 0 R /Fit] /First 97 0 R /Next 14 0 R >>".into(),
+        "<< /Title (after) /Parent 10 0 R /Dest [77 /Fit] /Next 15 0 R >>".into(),
+        // A name that nobody gave, and an action without a place.
+        "<< /Title (name) /Parent 10 0 R /Dest (nowhere) /Next 16 0 R >>".into(),
+        "<< /Title (action) /Parent 10 0 R /A << /S /GoTo >> /Next 17 0 R >>".into(),
+        // The last one that can be read: the next is not there.
+        "<< /Title (last) /Parent 10 0 R /Dest [5 0 R /Fit] /Next 98 0 R >>".into(),
+    ]));
+    let placed = |doc: &Document| -> Vec<_> {
+        let all = titles(doc).into_iter();
+        all.filter(|(_, _, page)| page.is_some()).collect()
+    };
+    let own = [entry("whole", 0, 0), entry("last", 0, 2)];
+    assert_eq!(placed(&doc), own);
+    let both = [
+        entry("whole", 0, 0),
+        entry("last", 0, 2),
+        entry("whole", 0, 3),
+        entry("last", 0, 5),
+    ];
+    assert_eq!(placed(&twice(&doc)), both);
+
+    let sections = split_by_bookmarks(&doc).unwrap();
+    let pages: Vec<_> = sections
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), open(bytes).page_count()))
+        .collect();
+    assert_eq!(pages, [("whole", 2), ("last", 1)]);
+
+    // A title that is none ends the list, and the pages are all there.
+    let doc = open(&titled(&[
+        "<< /Title (whole) /Parent 10 0 R /Dest [3 0 R /Fit] /Next 12 0 R >>".into(),
+        "[1 2 3]".into(),
+    ]));
+    assert_eq!(titles(&doc), [entry("whole", 0, 0)]);
+    assert_eq!(placed(&twice(&doc)).len(), 2);
+}

@@ -413,12 +413,13 @@ fn an_archive_check_says_who_made_it_in_both_languages() {
             ui.invoke_run_command("archive".into());
             settle(ui.window());
             let portable = ui.global::<Portable>();
-            let who = match (full, rtl) {
-                (true, _) => "veraPDF",
-                (false, false) => "built-in",
-                (false, true) => "المدمج",
-            };
             for kind in ["check", "archive"] {
+                // The file names no profile that veraPDF could check it with, and the copy does.
+                let who = match (full && kind == "archive", rtl) {
+                    (true, _) => "veraPDF",
+                    (false, false) => "built-in",
+                    (false, true) => "المدمج",
+                };
                 portable.invoke_run(kind.into());
                 wait_until("the archive", || !portable.get_busy());
                 settle(ui.window());

@@ -285,14 +285,14 @@ fn books_comments_and_text_exports_use_the_same_cli_input_guards() {
 }
 
 #[test]
-fn archive_command_checks_the_copy_itself_when_verapdf_is_missing() {
+fn archive_command_checks_the_copy_itself_without_verapdf() {
     let profile = Profile::new();
     let md = profile.0.join("archive.md");
     let archive = profile.0.join("archive.pdf");
     std::fs::write(&md, "# Reading").unwrap();
     let result = profile
         .command()
-        .env("WATHAEQ_VERAPDF_JAR", profile.0.join("missing.jar"))
+        .env_remove("WATHAEQ_VERAPDF_JAR")
         .args(["export-pdfa", "-o"])
         .arg(&archive)
         .arg(md)
@@ -313,6 +313,42 @@ fn archive_command_checks_the_copy_itself_when_verapdf_is_missing() {
         wathaeq_core::archive::validate_builtin(&doc, &Default::default()),
         wathaeq_core::archive::Check::Passed("2b".into())
     );
+}
+
+#[test]
+fn archive_command_saves_nothing_when_the_verapdf_that_is_set_up_gives_no_answer() {
+    let profile = Profile::new();
+    let md = profile.0.join("archive.md");
+    std::fs::write(&md, "# Reading").unwrap();
+    let junk = profile.0.join("junk.jar");
+    std::fs::write(&junk, "no program").unwrap();
+    let cases = [
+        ("a missing file", profile.0.join("missing.jar"), true),
+        ("no whole path", "verapdf.jar".into(), true),
+        ("nothing", "".into(), true),
+        // With Java it starts and says nothing useful. Without Java it can't start.
+        ("no program", junk, false),
+    ];
+    for (n, (what, jar, is_known)) in cases.into_iter().enumerate() {
+        let archive = profile.0.join(format!("archive-{n}.pdf"));
+        let result = profile
+            .command()
+            .env("WATHAEQ_VERAPDF_JAR", jar)
+            .args(["export-pdfa", "-o"])
+            .arg(&archive)
+            .arg(&md)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{what}: {stderr}");
+        assert!(!archive.exists(), "{what}");
+        // The check of the app passed, and is not taken for both.
+        let said = String::from_utf8_lossy(&result.stdout);
+        assert!(!said.contains("built-in"), "{what}: {said}");
+        if is_known {
+            assert!(stderr.contains("WATHAEQ_VERAPDF_JAR"), "{what}: {stderr}");
+        }
+    }
 }
 
 #[test]

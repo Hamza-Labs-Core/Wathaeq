@@ -559,6 +559,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_passes_only_when_every_check_that_is_there_passes_it() {
+        use Validator::{BuiltIn, VeraPdf};
+        let passed = || Check::Passed("2b".into());
+        let broken =
+            |rules: &[&str]| Check::Violations(rules.iter().map(|r| (*r).into()).collect());
+        for (own, theirs, result, by) in [
+            // Without the other program the app answers alone.
+            (passed(), None, passed(), BuiltIn),
+            (broken(&["6.4"]), None, broken(&["6.4"]), BuiltIn),
+            (Check::Incomplete, None, Check::Incomplete, BuiltIn),
+            // One that is there has to answer, and its silence is no pass of the app.
+            (passed(), Some(passed()), passed(), VeraPdf),
+            (passed(), Some(broken(&["6.1"])), broken(&["6.1"]), VeraPdf),
+            (
+                passed(),
+                Some(Check::Incomplete),
+                Check::Incomplete,
+                VeraPdf,
+            ),
+            (broken(&["6.4"]), Some(passed()), broken(&["6.4"]), BuiltIn),
+            (
+                broken(&["6.4", "6.1"]),
+                Some(broken(&["6.1", "6.3"])),
+                broken(&["6.1", "6.3", "6.4"]),
+                VeraPdf,
+            ),
+            (
+                broken(&["6.4"]),
+                Some(Check::Incomplete),
+                broken(&["6.4"]),
+                BuiltIn,
+            ),
+            (
+                Check::Incomplete,
+                Some(passed()),
+                Check::Incomplete,
+                BuiltIn,
+            ),
+            (
+                Check::Incomplete,
+                Some(broken(&["6.1"])),
+                broken(&["6.1"]),
+                VeraPdf,
+            ),
+            (
+                Check::Incomplete,
+                Some(Check::Incomplete),
+                Check::Incomplete,
+                BuiltIn,
+            ),
+        ] {
+            let what = format!("{own:?} and {theirs:?}");
+            assert_eq!(combined(own, theirs), Validation { result, by }, "{what}");
+        }
+    }
+
+    #[test]
     fn only_a_complete_matching_report_can_pass() {
         let output = r#"<report><jobs><job>
           <validationReport profileName="PDF/A-2u validation profile" jobEndStatus="normal" isCompliant="true">
