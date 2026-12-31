@@ -1266,60 +1266,62 @@ fn buttons_with_the_same_words_are_not_mixed_up_in_data_files() {
     }
 }
 
+/// A group with these words, of which `value` is chosen. One button has to stay on, or not.
+fn worded(list: &str, stays: bool, value: &str) -> EditSession {
+    let count = list.matches('(').count();
+    let own = format!("/Opt [{list}] /V /{value}");
+    let bytes = painted("", &own, &["0", "1", "2"][..count], value);
+    let file = String::from_utf8(bytes).unwrap();
+    let flags = if stays { "/Ff 49152" } else { "/Ff 32768" };
+    open(file.replace("/Ff 49152", flags).as_bytes())
+}
+
+/// Take in the data, and tell what is chosen then and why anything was refused.
+fn take_in(mut edit: EditSession, data: &[u8]) -> (usize, Option<usize>, Vec<Rejection>) {
+    let report = import(&mut edit, data, &font()).unwrap();
+    let on = field(&edit.form(), "colour").on;
+    let why = report.rejected.into_iter().map(|(_, why)| why);
+    (report.changed, on, why.collect())
+}
+
+fn written(edit: &EditSession, format: Format) -> String {
+    String::from_utf8(export(edit, format).unwrap()).unwrap()
+}
+
 #[test]
 fn a_button_can_have_the_word_off() {
-    /// A group with these words, of which `value` is chosen. One button has to stay on, or not.
-    fn with(list: &str, stays: bool, value: &str) -> EditSession {
-        let count = list.matches('(').count();
-        let own = format!("/Opt [{list}] /V /{value}");
-        let bytes = painted("", &own, &["0", "1", "2"][..count], value);
-        let file = String::from_utf8(bytes).unwrap();
-        let flags = if stays { "/Ff 49152" } else { "/Ff 32768" };
-        open(file.replace("/Ff 49152", flags).as_bytes())
-    }
-    /// Take in the data, and tell what is chosen then and why anything was refused.
-    fn take(mut edit: EditSession, data: &[u8]) -> (usize, Option<usize>, Vec<Rejection>) {
-        let report = import(&mut edit, data, &font()).unwrap();
-        let on = field(&edit.form(), "colour").on;
-        let why = report.rejected.into_iter().map(|(_, why)| why);
-        (report.changed, on, why.collect())
-    }
-    let written = |edit: &EditSession, format: Format| {
-        let data = export(edit, format).unwrap();
-        String::from_utf8(data).unwrap()
-    };
     let in_hex = "<FEFF004F00660066>";
     for stays in [false, true] {
         // The word of one button only.
         let one = "(Off) (On)";
-        let full = with(one, stays, "0");
+        let full = worded(one, stays, "0");
         let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
         assert!(xml.contains("<value>Off</value>"), "{xml}");
         assert!(fdf.contains(in_hex), "{fdf}");
         for data in [&xml, &fdf, &fdf.replace(in_hex, "(Off)")] {
             for value in ["1", "Off"] {
-                let taken = take(with(one, stays, value), data.as_bytes());
+                let taken = take_in(worded(one, stays, value), data.as_bytes());
                 assert_eq!(taken, (1, Some(0), vec![]), "{value} {data}");
             }
-            let taken = take(with(one, stays, "0"), data.as_bytes());
+            let taken = take_in(worded(one, stays, "0"), data.as_bytes());
             assert_eq!(taken, (0, Some(0), vec![]), "{data}");
         }
 
         // The word of two buttons.
         let two = "(Off) (Off) (Other)";
-        let full = with(two, stays, "1");
+        let full = worded(two, stays, "1");
         let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
         assert!(xml.contains("<value>Off</value>"), "{xml}");
         assert!(fdf.contains("/V /1 "), "{fdf}");
-        let taken = take(with(two, stays, "2"), fdf.as_bytes());
+        let taken = take_in(worded(two, stays, "2"), fdf.as_bytes());
         assert_eq!(taken, (1, Some(1), vec![]));
         for data in [&xml, &fdf.replace("/V /1 ", "/V (Off) ")] {
             for (value, on) in [("2", Some(2)), ("Off", None)] {
-                let taken = take(with(two, stays, value), data.as_bytes());
+                let taken = take_in(worded(two, stays, value), data.as_bytes());
                 assert_eq!(taken, (0, on, vec![Rejection::SameWords]), "{value} {data}");
             }
             for (value, on) in [("0", 0), ("1", 1)] {
-                let taken = take(with(two, stays, value), data.as_bytes());
+                let taken = take_in(worded(two, stays, value), data.as_bytes());
                 assert_eq!(taken, (0, Some(on), vec![]), "{value} {data}");
             }
         }
@@ -1334,29 +1336,83 @@ fn a_button_can_have_the_word_off() {
         };
         let state = fdf.replace("/V /1 ", "/V /Off ");
         for list in [one, two] {
-            let taken = take(with(list, stays, "1"), state.as_bytes());
+            let taken = take_in(worded(list, stays, "1"), state.as_bytes());
             assert_eq!(taken, cleared(1), "{list}");
-            let taken = take(with(list, stays, "Off"), state.as_bytes());
+            let taken = take_in(worded(list, stays, "Off"), state.as_bytes());
             assert_eq!(taken, (0, None, vec![]), "{list}");
 
             // What is written for a group without a choice does not mean one of its buttons.
-            let none = with(list, stays, "Off");
+            let none = worded(list, stays, "Off");
             for format in [Format::Xfdf, Format::Fdf] {
                 let data = written(&none, format);
-                let taken = take(with(list, stays, "Off"), data.as_bytes());
+                let taken = take_in(worded(list, stays, "Off"), data.as_bytes());
                 assert_eq!(taken, (0, None, vec![]), "{list} {data}");
-                let taken = take(with(list, stays, "1"), data.as_bytes());
+                let taken = take_in(worded(list, stays, "1"), data.as_bytes());
                 assert_eq!(taken, cleared(1), "{list} {data}");
             }
         }
 
         // Without such a button the word means what it always did.
         let plain = "(On) (Other)";
-        let data = written(&with(plain, stays, "Off"), Format::Xfdf);
+        let data = written(&worded(plain, stays, "Off"), Format::Xfdf);
         assert!(data.contains("<value>Off</value>"), "{data}");
-        let taken = take(with(plain, stays, "0"), data.as_bytes());
+        let taken = take_in(worded(plain, stays, "0"), data.as_bytes());
         assert_eq!(taken, cleared(0));
     }
+}
+
+#[test]
+fn a_button_without_words_is_told_apart_from_no_button() {
+    let place = |state: &str| state.parse::<usize>().ok();
+    for (list, states) in [
+        ("(Off) ()", &["Off", "0", "1"][..]),
+        ("(Off) () (Yes)", &["Off", "0", "1", "2"][..]),
+    ] {
+        for stays in [false, true] {
+            for &from in states {
+                let full = worded(list, stays, from);
+                let (xml, fdf) = (written(&full, Format::Xfdf), written(&full, Format::Fdf));
+                let (in_xml, in_fdf) = match from {
+                    "Off" => (r#"<field name="paint.colour"/>"#, "/V /Off "),
+                    "0" => ("<value>Off</value>", "/V <FEFF004F00660066> "),
+                    "1" => ("<value></value>", "/V <FEFF> "),
+                    _ => ("<value>Yes</value>", "/V <FEFF005900650073> "),
+                };
+                assert!(xml.contains(in_xml), "{list} {from} {xml}");
+                assert!(fdf.contains(in_fdf), "{list} {from} {fdf}");
+                for data in [&xml, &fdf] {
+                    for &to in states {
+                        let want = if from == to {
+                            (0, place(from), vec![])
+                        } else if stays && from == "Off" {
+                            (0, place(to), vec![Rejection::Choice])
+                        } else {
+                            (1, place(from), vec![])
+                        };
+                        let taken = take_in(worded(list, stays, to), data.as_bytes());
+                        assert_eq!(taken, want, "{list} {stays} {to} {data}");
+                    }
+                }
+                // A cell of a table has no way to tell them apart, whatever is chosen now.
+                assert!(export(&full, Format::Csv).is_err(), "{list} {from}");
+            }
+        }
+    }
+
+    // With one of the two words there is another way to write that nothing is chosen.
+    for (list, none, first, second) in [
+        ("(Off) (On)", "\"\"", "\"Off\"", "\"On\""),
+        ("(On) ()", "\"Off\"", "\"On\"", "\"\""),
+    ] {
+        for (value, cell) in [("Off", none), ("0", first), ("1", second)] {
+            let table = written(&worded(list, false, value), Format::Csv);
+            assert!(table.ends_with(&format!("\r\n{cell}\r\n")), "{table}");
+        }
+    }
+    let data = written(&worded("(On) ()", false, "Off"), Format::Xfdf);
+    assert!(data.contains("<value>Off</value>"), "{data}");
+    let taken = take_in(worded("(On) ()", false, "1"), data.as_bytes());
+    assert_eq!(taken, (1, None, vec![]));
 }
 
 #[test]

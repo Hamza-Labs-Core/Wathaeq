@@ -839,6 +839,34 @@ fn rejected_values_are_all_reported_and_malformed_data_never_edits() {
 }
 
 #[test]
+fn a_field_without_a_value_only_clears_buttons() {
+    use wathaeq_core::forms::exchange::{import, Rejection};
+    let mut edit = open(&all_kinds());
+    for (label, value) in [
+        ("Full name", text("Sara")),
+        ("agree", FieldValue::On(Some(0))),
+        ("size", FieldValue::On(Some(1))),
+    ] {
+        assert_eq!(fill(&mut edit, label, value), Ok(true));
+    }
+    let before = edit.form();
+    let xfdf = br#"<xfdf><fields><field name="name"/><field name="city"/><field name="days"/>
+        <field name="agree"/><field name="size"></field></fields></xfdf>"#;
+    let report = import(&mut edit, xfdf, &font()).unwrap();
+    assert_eq!(report.changed, 2);
+    let rejected = ["name", "city", "days"].map(|name| (name.to_string(), Rejection::Type));
+    assert_eq!(report.rejected, rejected);
+    let after = edit.form();
+    for label in ["agree", "size"] {
+        assert_eq!(field(&after.fields, label).on, None, "{label}");
+    }
+    for label in ["Full name", "city", "days"] {
+        let (was, is) = (field(&before.fields, label), field(&after.fields, label));
+        assert_eq!((&was.text, &was.items), (&is.text, &is.items), "{label}");
+    }
+}
+
+#[test]
 fn spreadsheet_export_keeps_arabic_and_quotes_but_never_evaluates_answers() {
     use wathaeq_core::forms::exchange::{export, Format};
     let pdf = form("", "", 3, &[
