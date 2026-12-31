@@ -4,10 +4,16 @@ mod engine;
 use super::{render_checked, RenderOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wathaeq_core::{
-    overlay::recognized::RecognizedWord, EditSession, Error, PageText, Result, Written,
+    overlay::recognized::RecognizedWord, text::SourcePaint, EditSession, Error, PageText, Rect,
+    Result, Written,
 };
 
-/// Avoid adding a second text layer to a searchable document.
+/// More separate pictures than this on one page are read together.
+const MOST_PICTURES: usize = 64;
+/// A picture that is not this many points wide and high has no line of text.
+const SMALLEST: f32 = 8.0;
+
+/// The page is a picture, and has hardly a letter that can be searched.
 pub fn scanned(page: &PageText) -> bool {
     page.picture
         && page
@@ -17,6 +23,73 @@ pub fn scanned(page: &PageText) -> bool {
             .take(6)
             .count()
             < 6
+}
+
+/// Whether there may be words on the page that only a picture has. A page with letters is read
+/// too, when there are pictures between them. One that is only letters and drawings is not.
+pub fn needs_ocr(page: &PageText) -> bool {
+    scanned(page) || !pictures(page).is_empty()
+}
+
+/// The places of the pictures on a page. Those that touch are one, because scans come in strips.
+fn pictures(page: &PageText) -> Vec<Rect> {
+    // Without all of its letters nobody knows which words the page already has.
+    if page.truncated {
+        return Vec::new();
+    }
+    let mut found: Vec<Rect> = Vec::new();
+    for (place, paint) in &page.paints {
+        if !matches!(paint, SourcePaint::Image) {
+            continue;
+        }
+        let mut place = *place;
+        while let Some(at) = found.iter().position(|other| touch(other, &place)) {
+            place = around(found.swap_remove(at), place);
+        }
+        found.push(place);
+        if found.len() > MOST_PICTURES {
+            found = found.into_iter().reduce(around).into_iter().collect();
+        }
+    }
+    found.retain(|r| r.w >= SMALLEST && r.h >= SMALLEST);
+    found
+}
+
+fn touch(a: &Rect, b: &Rect) -> bool {
+    const GAP: f32 = 1.0;
+    a.x <= b.x + b.w + GAP
+        && b.x <= a.x + a.w + GAP
+        && a.y <= b.y + b.h + GAP
+        && b.y <= a.y + a.h + GAP
+}
+
+fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).max(b.x + b.w) - x,
+        h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+/// The page already has a letter in this place. The boxes of letters are higher than what is seen
+/// of them, so one that only reaches into the word from another line does not count.
+fn taken(page: &PageText, word: &Rect) -> bool {
+    page.glyphs.iter().any(|glyph| {
+        let r = &glyph.rect;
+        let w = (r.x + r.w).min(word.x + word.w) - r.x.max(word.x);
+        let h = (r.y + r.h).min(word.y + word.h) - r.y.max(word.y);
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let letter = page.text.get(glyph.byte_start..glyph.byte_end);
+        if letter.is_some_and(|s| s.trim().is_empty()) {
+            return false;
+        }
+        let middle = word.contains(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        middle || w * h >= 0.3 * (r.w * r.h).min(word.w * word.h)
+    })
 }
 
 /// Return a new PDF and the number of pages with new words, or nothing if none were found.
@@ -30,56 +103,104 @@ pub fn searchable(
     let doc = edit.live_document()?;
     let mut found = Vec::new();
     let mut remaining = doc.limits().max_total_decompressed_bytes;
+    let (mut read, mut kept, mut doubled) = (0_usize, 0_usize, 0_usize);
     for (i, &page) in pages.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
+        progress(i as f32 / (pages.len() + 1) as f32);
         let existing = doc.page_text_cancellable(page, stop)?;
-        if scanned(existing) {
-            let info = doc.page_info(page)?;
-            let scale = (2400. / info.width.max(info.height)).clamp(1., 3.);
-            let image = render_checked(&doc, page, scale, RenderOptions::default(), stop)?;
-            if image.partial {
+        let scan = scanned(existing);
+        let info = doc.page_info(page)?;
+        let places = if scan {
+            vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                w: info.width,
+                h: info.height,
+            }]
+        } else {
+            pictures(existing)
+        };
+        if places.is_empty() {
+            continue;
+        }
+        let scale = (2400. / info.width.max(info.height)).clamp(1., 3.);
+        let image = render_checked(&doc, page, scale, RenderOptions::default(), stop)?;
+        if image.partial {
+            if scan {
                 return Err(Error::InvalidPdf("incomplete scan".into()));
             }
-            let gray: Vec<_> = image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
+            // Its letters can be searched as before.
+            tracing::warn!(page = page + 1, "pictures of an incomplete page not read");
+            continue;
+        }
+        read += 1;
+        let (width, height) = (image.width as usize, image.height as usize);
+        let (sx, sy) = (
+            image.width as f32 / info.width,
+            image.height as f32 / info.height,
+        );
+        let mut words = Vec::new();
+        for place in places {
+            let dot = |at: f32, most: usize| (at.round().max(0.0) as usize).min(most);
+            let (left, right) = (
+                dot(place.x * sx, width),
+                dot((place.x + place.w) * sx, width),
+            );
+            let (top, bottom) = (
+                dot(place.y * sy, height),
+                dot((place.y + place.h) * sy, height),
+            );
+            if left >= right || top >= bottom {
+                continue;
+            }
+            let dots = image.rgba.as_chunks::<4>().0;
+            let gray: Vec<u8> = dots[top * width..bottom * width]
+                .chunks_exact(width)
+                .flat_map(|row| &row[left..right])
                 .map(|&[r, g, b, _]| ((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8)
                 .collect();
-            let mut words = Vec::new();
-            for word in engine::recognize(&gray, image.width as usize, stop) {
+            for word in engine::recognize(&gray, right - left, stop) {
                 let [l, t, r, b] = word.bounds;
-                let (w, h) = (image.width as f64, image.height as f64);
-                // A page number or short heading may already be selectable.
-                let overlaps = existing.glyphs.iter().any(|glyph| {
-                    let rect = glyph.rect;
-                    let sx = w / f64::from(info.width);
-                    let sy = h / f64::from(info.height);
-                    f64::from(rect.x) * sx < r as f64
-                        && f64::from(rect.x + rect.w) * sx > l as f64
-                        && f64::from(rect.y) * sy < b as f64
-                        && f64::from(rect.y + rect.h) * sy > t as f64
-                });
-                if overlaps || b > image.height as usize {
+                let [l, t, r, b] = [l + left, t + top, r + left, b + top];
+                if b > bottom {
+                    continue;
+                }
+                let seen = Rect {
+                    x: l as f32 / sx,
+                    y: t as f32 / sy,
+                    w: (r - l) as f32 / sx,
+                    h: (b - t) as f32 / sy,
+                };
+                if taken(existing, &seen) {
+                    doubled += 1;
                     continue;
                 }
                 remaining = remaining
                     .checked_sub(256 + word.text.len() * 32)
                     .ok_or_else(|| Error::BudgetExceeded("recognized text".into()))?;
+                let (w, h) = (width as f64, height as f64);
                 words.push(RecognizedWord {
                     text: word.text,
                     bounds: [l as f64 / w, t as f64 / h, r as f64 / w, b as f64 / h],
                 });
             }
-            if !words.is_empty() {
-                found.push((page, words))
-            }
         }
-        progress((i + 1) as f32 / (pages.len() + 1) as f32);
+        kept += words.len();
+        if !words.is_empty() {
+            found.push((page, words))
+        }
     }
+    progress(pages.len() as f32 / (pages.len() + 1) as f32);
+    tracing::info!(
+        pages = pages.len(),
+        read,
+        with_words = found.len(),
+        words = kept,
+        already_there = doubled,
+        "text recognition finished"
+    );
     if stop.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }

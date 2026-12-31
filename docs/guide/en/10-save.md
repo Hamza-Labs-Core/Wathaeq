@@ -129,7 +129,9 @@ When **Save As** points to a symbolic link, Wathaeq updates its target and keeps
 
 ## Check or save PDF/A
 
-Press <kbd>Ctrl+K</kbd> and choose **Check or save PDF/A**. Checking and conversion use Java and the local veraPDF 1.30.4 command-line validator. Set the environment variable `WATHAEQ_VERAPDF_JAR` to the full path of the trusted CLI JAR, then restart Wathaeq. The PDF stays on this computer.
+Press <kbd>Ctrl+K</kbd> and choose **Check or save PDF/A**. Wathaeq checks and converts files itself, and nothing else has to be installed. The PDF stays on this computer.
+
+The built-in check looks at the file structure, the metadata, colors, fonts, pictures, transparency, actions, layers and attached files. It does not compare the widths of letters with those in the font, look inside JPEG 2000 pictures, or check added kinds of metadata. For a check of every rule, install Java and the veraPDF 1.30.4 command-line validator. Set the environment variable `WATHAEQ_VERAPDF_JAR` to the full path of the trusted CLI JAR, then restart Wathaeq. Both checks are used then, and the result says which one it comes from.
 
 Choose **Check original PDF/A** to check the file as opened, before edits. The supported profiles are PDF/A-1b, 2b, 2u, 3b and 3u. A failed check lists the affected entries or rule numbers. An incomplete check means conformance is unknown.
 

@@ -1512,9 +1512,9 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 &mut |_| {},
             )
             .map_err(|e| e.to_string())?
-            .ok_or("No scanned text recognized")?;
+            .ok_or("No text recognized in scans or pictures")?;
             write_pdf_safely(&inputs, &out_path, &noted(copy))?;
-            Ok(format!("Recognized text on {count} scanned page(s)"))
+            Ok(format!("Recognized text on {count} page(s)"))
         }
         "rotate" => {
             let inp = require_single_input(subcmd, &inputs)?;
@@ -2101,7 +2101,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
         }
         "export-pdf" | "export-epub" | "export-cbz" | "export-pdfa" | "import-comments"
         | "export-comments" => {
-            use wathaeq_core::marks::exchange;
+            use wathaeq_core::{archive::Validator, marks::exchange};
             check_output_not_input(&inputs, &out_path)?;
             let input = if subcmd == "import-comments" {
                 if inputs.len() != 2 {
@@ -2144,13 +2144,18 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 "export-epub" => wathaeq_core::epub::export_epub(edit.base_document()),
                 "export-cbz" => wathaeq_render::formats::comic(edit.base_document(), &stop),
                 "export-pdfa" => wathaeq_render::formats::archive(&edit, allow_decrypt, &stop)
-                    .map(|archive| archive.bytes)
-                    .map_err(|_| {
-                        Error::InvalidPdf(
-                            "PDF/A-2b verification failed. Check Java and WATHAEQ_VERAPDF_JAR."
-                                .into(),
-                        )
-                    }),
+                    .map(|archive| {
+                        done = match archive.by {
+                            Validator::BuiltIn => {
+                                "Saved a new copy. It passes the built-in check for PDF/A-2b, which \
+                                 does not cover every rule"
+                            }
+                            Validator::VeraPdf => "Saved a new copy. veraPDF: it passes PDF/A-2b",
+                        }
+                        .into();
+                        archive.bytes
+                    })
+                    .map_err(|_| Error::InvalidPdf("PDF/A-2b verification failed".into())),
                 "export-comments" => {
                     let (rows, capped) = edit.marks();
                     if capped {

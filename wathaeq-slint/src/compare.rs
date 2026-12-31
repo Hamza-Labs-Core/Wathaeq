@@ -69,8 +69,8 @@ struct Found {
     scans: usize,
     /// Pages with a difference that is not certain enough to be listed.
     unsure: usize,
-    /// Pages whose pictures and drawings were not compared, because their words are different or
-    /// they have no page to compare with.
+    /// Pages whose pictures and drawings were not compared, because the same words and the drawings
+    /// are at other places, or because they have no page to compare with.
     uncompared: usize,
     /// On some pages the same words are at other places, or belong to no page of the other file.
     /// How they look was not compared.
@@ -816,6 +816,12 @@ impl Looking<'_> {
         texts.is_some_and(|(old, new)| same_drawings(old, new))
     }
 
+    /// One of the pages has drawings that `PageText::paints` does not tell of.
+    fn is_complex(&self, a: usize, b: usize) -> bool {
+        let texts = [self.text(0, a), self.text(1, b)];
+        texts.iter().flatten().any(|text| text.complex_paint)
+    }
+
     /// Something was drawn at one of these places on only one of the pages. The places themselves
     /// are not compared.
     fn has_other_drawing_at(&self, a: usize, b: usize, places: &[Rect]) -> bool {
@@ -1013,6 +1019,9 @@ enum How {
     All(f32),
     /// Only their pictures, because the words are at other places.
     Pictures,
+    /// Their pictures, and the drawings that only one of them has. Their words are not the same, and
+    /// are compared as words.
+    Edited,
     /// Only whether they are the same in every dot. Two scans of one sheet never lie the same, and
     /// what is different between them says nothing about the sheet.
     Scan,
@@ -1042,8 +1051,13 @@ impl Plan {
                 continue;
             };
             let pictured = has_picture(old) || has_picture(new) || !same_drawings(old, new);
+            let scan = || look.is_scan(0, a) || look.is_scan(1, b);
             if changed.contains(&(0, a)) || changed.contains(&(1, b)) {
-                self.uncompared += usize::from(pictured);
+                if pictured {
+                    let how = if scan() { How::Scan } else { How::Edited };
+                    self.pictures += 2;
+                    self.pairs.push((a, b, how));
+                }
                 continue;
             }
             let colored = recolored(old, new);
@@ -1053,7 +1067,7 @@ impl Plan {
             let same_places = look.same_places((a, b));
             let how = if !pictured {
                 same_places.then_some(How::All(QUICK))
-            } else if look.is_scan(0, a) || look.is_scan(1, b) {
+            } else if scan() {
                 Some(How::Scan)
             } else if same_places {
                 Some(How::All(FINE))
@@ -1275,6 +1289,24 @@ fn compare(
                     };
                     differences(sheets.0, sheets.1, listed, noted, cancel)?
                 }
+                How::Edited => {
+                    let (pictures, letters) = (look.on_pictures(a, b), look.at_letters(a, b));
+                    let drawings = look.on_other_drawings(a, b);
+                    // Some of the drawings are at places that nobody knows.
+                    let anywhere = look.is_complex(a, b);
+                    // Other words hide other parts of a picture, so what is under them is noted. On
+                    // a drawing they are only words.
+                    let noted = |x: f32, y: f32| {
+                        let (px, py) = (x * w, y * h);
+                        let drawn = || (anywhere || drawings(px, py)) && !letters(px, py);
+                        unlisted(x, y) && (pictures(px, py) || drawn())
+                    };
+                    let listed = |x: f32, y: f32| {
+                        let (px, py) = (x * w, y * h);
+                        (pictures(px, py) || drawings(px, py)) && counts(x, y) && !letters(px, py)
+                    };
+                    differences(sheets.0, sheets.1, listed, noted, cancel)?
+                }
                 How::Scan => {
                     if !same(sheets.0, sheets.1, exactly, cancel)? {
                         unlike.insert((a, b));
@@ -1328,6 +1360,16 @@ fn compare(
             unsure += 1;
         }
     }
+    let edited = plan.pairs.iter();
+    let edited = edited.filter(|p| matches!(p.2, How::Edited)).count();
+    tracing::info!(
+        pairs = count,
+        edited,
+        changed_looks = looks.len(),
+        unsure,
+        uncompared = plan.uncompared,
+        "compared pictures and drawings"
+    );
     let mut scans = unlike.len();
     for group in &wordless {
         // Which of the scans was added is only known when the others are the same.

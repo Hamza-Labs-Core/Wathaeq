@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! PDF/A checks are delegated to the complete ISO profiles of local veraPDF.
-//! A missing validator, an unsupported profile or an interrupted check is never a pass.
+//! PDF/A checks. The app has its own, and asks a local veraPDF, with its complete ISO profiles, as
+//! well where one is installed. The result says whose it is.
+//! An unsupported profile, an interrupted check or one without an answer is never a pass.
+mod native;
+
 use crate::{Document, EditSession, Error, Limits, PdfBuilder, PdfVal as V, Result};
 use hayro_syntax::object::{Dict, Stream};
 use std::io::{Read, Write};
@@ -13,8 +16,50 @@ use std::time::{Duration, Instant};
 pub enum Check {
     Passed(String),
     Violations(Vec<String>),
-    Unavailable,
+    /// Something could not be checked, or the check was stopped.
     Incomplete,
+}
+
+impl Check {
+    /// For the log: what it is, and never what is in it.
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Passed(_) => "passed",
+            Self::Violations(_) => "violations",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    fn rules(&self) -> usize {
+        match self {
+            Self::Violations(rules) => rules.len(),
+            _ => 0,
+        }
+    }
+}
+
+/// Who checked a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Validator {
+    /// The check of this app. It has most rules, but not all of them.
+    BuiltIn,
+    /// A veraPDF that is installed on this computer, with every rule.
+    VeraPdf,
+}
+
+impl Validator {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "Wathaeq",
+            Self::VeraPdf => "veraPDF",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Validation {
+    pub result: Check,
+    pub by: Validator,
 }
 
 fn profile(doc: &Document) -> Option<String> {
@@ -106,7 +151,7 @@ fn report(bytes: &[u8], flavour: &str, success: bool) -> Option<Check> {
 
 // No command shell, user-selected PDF paths, network service or temporary plaintext.
 // An administrator may point to the CLI JAR in a local veraPDF installation.
-pub fn available() -> bool {
+pub fn verapdf_available() -> bool {
     validator().is_some()
 }
 
@@ -142,19 +187,15 @@ fn validator() -> Option<Command> {
     Some(command)
 }
 
-fn validate(data: &[u8], flavour: &str, stop: &AtomicBool) -> Check {
-    let Some(mut cmd) = validator() else {
-        return Check::Unavailable;
-    };
-    let Ok(mut child) = cmd
+/// `None` when veraPDF is not installed or does not start.
+fn run_verapdf(data: &[u8], flavour: &str, stop: &AtomicBool) -> Option<Check> {
+    let mut child = validator()?
         .args(["--format", "xml", "--flavour", flavour])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return Check::Unavailable;
-    };
+        .ok()?;
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     const MAX: u64 = 8 * 1024 * 1024;
@@ -186,49 +227,99 @@ fn validate(data: &[u8], flavour: &str, stop: &AtomicBool) -> Check {
         let bytes = reader.join().ok()??;
         report(&bytes, flavour, status.success())
     });
-    result.unwrap_or(Check::Incomplete)
+    Some(result.unwrap_or(Check::Incomplete))
 }
 
+/// The check of this app alone. It needs no other program.
 #[tracing::instrument(skip_all, fields(pages = doc.page_count()))]
-pub fn check(doc: &Document, stop: &AtomicBool) -> Check {
-    if doc.security_report().encryption.encrypted {
-        return Check::Violations(vec!["/Encrypt".into()]);
-    }
-    let data = doc.raw_pdf().data().as_ref();
-    let mut violations = Vec::new();
-    if !data.starts_with(b"%PDF-1.") {
-        violations.push("%PDF".into());
-    }
-    match crate::security::inspect_base_xref(data, doc.limits()) {
-        Ok(base) if base.complete && !base.ambiguous => {
-            if base.ids.is_none() {
-                violations.push("/ID".into());
-            }
-            if base.encrypted {
-                violations.push("/Encrypt".into());
-            }
-        }
-        _ => violations.push("xref".into()),
-    }
-    let Some(flavour) = profile(doc) else {
-        violations.push("XMP pdfaid:part / pdfaid:conformance".into());
-        return Check::Violations(violations);
-    };
-    if doc.truncated() || stop.load(Ordering::Relaxed) {
-        return Check::Incomplete;
-    }
-    let result = validate(data, &flavour, stop);
-    if stop.load(Ordering::Relaxed) {
-        return Check::Incomplete;
-    }
-    if !violations.is_empty() {
-        if let Check::Violations(rules) = result {
-            violations.extend(rules);
-        }
-        return Check::Violations(violations);
-    }
-    tracing::info!(%flavour, passed = matches!(result, Check::Passed(_)), "PDF/A validation finished");
+pub fn validate_builtin(doc: &Document, stop: &AtomicBool) -> Check {
+    let started = Instant::now();
+    let result = native::check(doc, stop, 0);
+    tracing::info!(
+        source = Validator::BuiltIn.name(),
+        result = result.word(),
+        rules = result.rules(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "PDF/A validation finished"
+    );
     result
+}
+
+/// The check of veraPDF alone. `None` when it is not installed, or when the file does not say which
+/// profile it should be checked with.
+#[tracing::instrument(skip_all, fields(pages = doc.page_count()))]
+pub fn validate_verapdf(doc: &Document, stop: &AtomicBool) -> Option<Check> {
+    if doc.security_report().encryption.encrypted {
+        return None;
+    }
+    let flavour = profile(doc)?;
+    let started = Instant::now();
+    let mut result = run_verapdf(doc.raw_pdf().data().as_ref(), &flavour, stop)?;
+    if stop.load(Ordering::Relaxed) {
+        result = Check::Incomplete;
+    }
+    tracing::info!(
+        source = Validator::VeraPdf.name(),
+        %flavour,
+        result = result.word(),
+        rules = result.rules(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "PDF/A validation finished"
+    );
+    Some(result)
+}
+
+/// Both checks, as far as they are there. What one of them finds is not taken back by the other.
+#[tracing::instrument(skip_all, fields(pages = doc.page_count()))]
+pub fn validate(doc: &Document, stop: &AtomicBool) -> Validation {
+    let own = validate_builtin(doc, stop);
+    let theirs = if stop.load(Ordering::Relaxed) {
+        None
+    } else {
+        validate_verapdf(doc, stop)
+    };
+    if stop.load(Ordering::Relaxed) {
+        return Validation {
+            result: Check::Incomplete,
+            by: Validator::BuiltIn,
+        };
+    }
+    let Some(theirs) = theirs else {
+        return Validation {
+            result: own,
+            by: Validator::BuiltIn,
+        };
+    };
+    if matches!(own, Check::Passed(_)) != matches!(theirs, Check::Passed(_)) {
+        tracing::warn!(
+            built_in = own.word(),
+            verapdf = theirs.word(),
+            "PDF/A validators disagree"
+        );
+    }
+    match (own, theirs) {
+        (Check::Violations(own), Check::Violations(mut rules)) => {
+            rules.extend(own);
+            rules.sort();
+            rules.dedup();
+            Validation {
+                result: Check::Violations(rules),
+                by: Validator::VeraPdf,
+            }
+        }
+        (own @ Check::Violations(_), _) => Validation {
+            result: own,
+            by: Validator::BuiltIn,
+        },
+        (_, result) => Validation {
+            result,
+            by: Validator::VeraPdf,
+        },
+    }
+}
+
+pub fn check(doc: &Document, stop: &AtomicBool) -> Check {
+    validate(doc, stop).result
 }
 
 fn problem() -> Error {
@@ -278,6 +369,8 @@ pub struct Archive {
     pub bytes: Vec<u8>,
     /// A fixed page appearance was necessary for unsupported source resources.
     pub rendered: bool,
+    /// Whose check it passed.
+    pub by: Validator,
 }
 
 fn verified(
@@ -285,14 +378,29 @@ fn verified(
     limits: Limits,
     pages: usize,
     stop: &AtomicBool,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<(Vec<u8>, Validator)>> {
     let doc = Document::open(bytes, limits)?;
     if doc.page_count() != pages {
         return Err(problem());
     }
-    match check(&doc, stop) {
-        Check::Passed(level) if level == "2b" => Ok(Some(doc.raw_pdf().data().as_ref().to_vec())),
-        Check::Violations(_) => Ok(None),
+    // A file that fails here need not wait for the other program.
+    let own = validate_builtin(&doc, stop);
+    if stop.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if matches!(own, Check::Violations(_)) {
+        return Ok(None);
+    }
+    let (result, by) = match validate_verapdf(&doc, stop) {
+        Some(result) => (result, Validator::VeraPdf),
+        None => (own, Validator::BuiltIn),
+    };
+    match (result, by) {
+        (Check::Passed(level), by) if level == "2b" => {
+            Ok(Some((doc.raw_pdf().data().as_ref().to_vec(), by)))
+        }
+        // What the app cannot read in the original it need not read in the pictures of the pages.
+        (Check::Violations(_), _) | (Check::Incomplete, Validator::BuiltIn) => Ok(None),
         _ => Err(problem()),
     }
 }
@@ -312,9 +420,6 @@ pub fn convert(
         pages = edit.page_count(),
         "archive export started"
     );
-    if validator().is_none() {
-        return Err(problem());
-    }
     let limits = edit.limits();
     let bytes = edit.export_copy(allow_decrypt, &|b| {
         crate::shrink::unsign(b);
@@ -324,10 +429,11 @@ pub fn convert(
         }
         finish(b, limits)
     })?;
-    if let Some(bytes) = verified(bytes, limits, edit.page_count(), stop)? {
+    if let Some((bytes, by)) = verified(bytes, limits, edit.page_count(), stop)? {
         return Ok(Archive {
             bytes,
             rendered: false,
+            by,
         });
     }
     let doc = edit.live_document()?;
@@ -422,8 +528,8 @@ pub fn convert(
         (b"Pages".to_vec(), V::obj_ref(tree)),
     ]))?;
     b.set_catalog_id(catalog);
-    let bytes = match verified(finish(&mut b, limits)?, limits, edit.page_count(), stop)? {
-        Some(bytes) => bytes,
+    let (bytes, by) = match verified(finish(&mut b, limits)?, limits, edit.page_count(), stop)? {
+        Some(done) => done,
         None => {
             // A font subset can itself be unsuitable for archival use. Keep the
             // same complete page appearances and verify the image-only file anew.
@@ -444,6 +550,7 @@ pub fn convert(
     Ok(Archive {
         bytes,
         rendered: true,
+        by,
     })
 }
 
