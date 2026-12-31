@@ -38,6 +38,8 @@ pub enum Error {
     NewerVersion,
     /// This build was made without the `write-text` feature, so it has no font to write with.
     NoTextWriting,
+    /// A form field cannot be made, moved or removed like this.
+    FieldDesign(crate::forms::DesignProblem),
     /// Operation was cooperatively cancelled.
     Cancelled,
 }
@@ -63,6 +65,7 @@ impl fmt::Display for Error {
                 )
             }
             Self::NoTextWriting => write!(f, "this version of the app cannot write this text"),
+            Self::FieldDesign(problem) => write!(f, "form field: {problem}"),
             Self::Cancelled => write!(f, "operation canceled"),
         }
     }

@@ -96,8 +96,9 @@ pub use export::{
     PrintScale, TextExportFormat,
 };
 pub use forms::{
-    read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldTool, FieldValue,
-    Form, FormField, FormWidget, SignatureSlot, MAX_FIELD_TEXT,
+    read_date, write_date, DesignProblem, FieldDesign, FieldFormat, FieldId, FieldKind,
+    FieldProblem, FieldShape, FieldTool, FieldValue, Form, FormField, FormWidget, SignatureSlot,
+    MAX_FIELD_TEXT,
 };
 pub use image_io::{
     decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,

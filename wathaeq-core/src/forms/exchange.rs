@@ -450,6 +450,18 @@ fn incoming(f: &RawField, data: Data) -> std::result::Result<FieldValue, Rejecti
     Ok(FieldValue::Text(text))
 }
 
+/// A radio group without a choice stays without one. Taking a choice back is another matter.
+fn nothing_chosen(edit: &EditSession, id: FieldId, field: &RawField, data: &Data) -> bool {
+    let off = match data {
+        Data::State(name) => name == b"Off",
+        Data::Text(values) => matches!(values.as_slice(), [one] if one == "Off"),
+        _ => false,
+    };
+    let entries = &edit.current.marks.entries.values;
+    let now = entries.get(&(id.source, id.field)).unwrap_or(&field.value);
+    off && field.kind == FieldKind::Radio && !field.read_only && *now == FieldValue::On(None)
+}
+
 /// Validate the whole input before editing. Valid entries and dependent calculations are one
 /// undo step. Invalid entries are reported individually, without exposing their contents.
 pub fn import(edit: &mut EditSession, bytes: &[u8], font: &Arc<[u8]>) -> Result<Report> {
@@ -500,6 +512,9 @@ pub fn import(edit: &mut EditSession, bytes: &[u8], font: &Arc<[u8]>) -> Result<
             Some(None) => Rejection::Ambiguous,
             Some(Some(id)) => {
                 let field = &fields[&id.source][id.field];
+                if nothing_chosen(edit, id, field, &data) {
+                    continue;
+                }
                 match incoming(field, data) {
                     Err(why) => why,
                     Ok(value) => match edit.prepare_field(id, field, value, font, true)? {

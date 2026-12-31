@@ -21,7 +21,7 @@ use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
     convert_dict_preserving_refs, convert_maybe_ref_preserving, PdfBuilder, PdfVal,
 };
-pub use design::FieldTool;
+pub use design::{DesignProblem, FieldDesign, FieldShape, FieldTool};
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Stream as HStream, String as HString,
@@ -133,6 +133,8 @@ pub struct FormWidget {
     pub quad: Quad,
     /// First box of the field that is switched on and off together with this one.
     pub twin: usize,
+    /// What a radio button stands for. Empty for other boxes.
+    pub option: String,
 }
 
 /// A field as shown to the person filling in the form.
@@ -2261,6 +2263,11 @@ impl EditSession {
                                 *names.entry(&w.on).or_insert(i)
                             } else {
                                 i
+                            },
+                            option: if f.kind == FieldKind::Radio {
+                                String::from_utf8_lossy(&w.on).into_owned()
+                            } else {
+                                String::new()
                             },
                         }
                     })
