@@ -1144,13 +1144,32 @@ fn what_is_shown_in_a_known_encoding_has_to_be_letters() {
             ("/ETen-B5-H", "CNS1"),
             ("/KSC-EUC-V", "Korea1"),
         ] {
-            for (shown, expected) in [("82A0", &Check::Incomplete), ("", &passed)] {
-                let mut file = many(encoding, ("Adobe", order), None, shown);
+            // A map says what its own codes mean, and not which bytes are codes.
+            let map = Some("1 beginbfchar <82A0> <3042> endbfchar");
+            for (shown, map, expected) in [
+                ("82A0", None, &Check::Incomplete),
+                ("82A0", map, &Check::Incomplete),
+                ("82", map, &Check::Incomplete),
+                ("", None, &passed),
+                ("", map, &passed),
+            ] {
+                let mut file = many(encoding, ("Adobe", order), map, shown);
                 file.part = part;
                 let found = verdict(&file);
                 if found != *expected {
-                    wrong.push(format!("part {part}, {encoding}, <{shown}>: {found:?}"));
+                    let map = map.is_some();
+                    wrong.push(format!(
+                        "part {part}, {encoding}, <{shown}>, map: {map}: {found:?}"
+                    ));
                 }
+            }
+            // A map that is wrong is no question.
+            let map = Some("1 beginbfchar <82A0> <D83D> endbfchar");
+            let mut file = many(encoding, ("Adobe", order), map, "82A0");
+            file.part = part;
+            let found = verdict(&file);
+            if !breaks(&found, "6.2.11.7.2") {
+                wrong.push(format!("part {part}, {encoding}, a wrong map: {found:?}"));
             }
         }
     }
@@ -1177,8 +1196,11 @@ fn the_name_of_a_letter_is_a_letter_that_there_is() {
             ("uD800", false),
             ("u0000", false),
             ("u110000", false),
-            ("u00041", false),
-            ("u01F600", false),
+            ("u00D800", false),
+            ("u00FEFF", false),
+            ("u000000", false),
+            ("u00041", true),
+            ("u01F600", true),
         ] {
             let doc = boxed((part, 'U'), name, None);
             let found = archive::validate_builtin(&doc, &AtomicBool::default());
@@ -1454,16 +1476,16 @@ fn narrow(size: u8) -> Vec<u8> {
     font
 }
 
-/// A font with tables and one letter, which a compact font of the second version draws.
-fn second(compact: &[u8]) -> Vec<u8> {
+/// A font with tables and this many letters, which a compact font of the second version draws.
+fn second(compact: &[u8], letters: u8) -> Vec<u8> {
     let mut about = vec![0; 36];
     about[35] = 1;
     let tables: [(&[u8; 4], Vec<u8>); 5] = [
         (b"CFF2", compact.to_vec()),
         (b"head", vec![0; 54]),
         (b"hhea", about),
-        (b"hmtx", vec![0; 4]),
-        (b"maxp", vec![0, 0, 0x50, 0, 0, 1]),
+        (b"hmtx", vec![0; 2 + 2 * usize::from(letters)]),
+        (b"maxp", vec![0, 0, 0x50, 0, 0, letters]),
     ];
     let mut font = b"OTTO\0\x05\0\0\0\0\0\0".to_vec();
     let mut data = Vec::new();
@@ -1492,38 +1514,65 @@ fn the_tables_of_a_font_hold_what_they_say() {
         assert!(breaks(&found, "6.2.11.4.1"), "{size}: {found:?}");
     }
 
-    // The header, the facts with the place of the letters, a list with nothing in it, and a list
-    // with one letter.
+    // The header, the facts with the places of the letters and of the fonts, a list with nothing in
+    // it, a list with one letter, and a list with one font.
     let whole = [
-        2, 0, 5, 0, 4, 28, 0, 13, 17, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 21,
+        2, 0, 5, 0, 9, 28, 0, 18, 17, 28, 0, 26, 12, 36, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 21, 0, 0,
+        0, 1, 1, 1, 4, 139, 139, 18,
     ];
-    let compact = |program: &[u8]| {
-        let program = second(program);
+    // Two fonts, and at its end which of them the letter is from.
+    let double = [
+        2, 0, 5, 0, 14, 28, 0, 23, 17, 28, 0, 31, 12, 36, 28, 0, 45, 12, 37, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 2, 21, 0, 0, 0, 2, 1, 1, 4, 7, 139, 139, 18, 139, 139, 18, 0, 0,
+    ];
+    let compact = |program: &[u8], letters: u8| {
+        let program = second(program, letters);
         found("Type1", "FontFile3", "/Subtype /OpenType", &program)
     };
-    assert_eq!(compact(&whole), Check::Passed("2b".into()));
+    for program in [&whole[..], &double[..]] {
+        assert_eq!(compact(program, 1), Check::Passed("2b".into()));
+        let found = compact(program, 2);
+        assert!(breaks(&found, "6.2.11.4.1"), "a letter less: {found:?}");
+    }
     let mut wrong = Vec::new();
+    for (what, at, byte) in [
+        ("nothing that chooses", 18, 38),
+        ("a choice at the start", 16, 0),
+        ("a choice past the end", 16, 47),
+    ] {
+        let mut program = double;
+        program[at] = byte;
+        let found = compact(&program, 1);
+        if !breaks(&found, "6.2.11.4.1") {
+            wrong.push(format!("{what}: {found:?}"));
+        }
+    }
     for (what, at, byte) in [
         ("the first version", 0, 1),
         ("another version", 1, 1),
         ("a short header", 2, 4),
         ("facts past the end", 4, 99),
         ("no place of the letters", 8, 15),
-        ("a shared list past the end", 9, 1),
         ("letters past the end", 7, 99),
-        ("no letters", 7, 9),
-        ("more letters than bytes", 13, 255),
-        ("a letter past the end", 19, 9),
+        ("no letters", 7, 14),
+        ("no place of the fonts", 13, 38),
+        ("fonts at the start", 11, 0),
+        ("fonts past the end", 11, 99),
+        ("no fonts", 11, 14),
+        ("a shared list past the end", 14, 1),
+        ("more letters than bytes", 18, 255),
+        ("a letter past the end", 24, 99),
+        ("a font past the end", 32, 99),
     ] {
         let mut program = whole;
         program[at] = byte;
-        let found = compact(&program);
+        let found = compact(&program, 1);
         if !breaks(&found, "6.2.11.4.1") {
             wrong.push(format!("{what}: {found:?}"));
         }
     }
-    for size in [1, 4, 8, 12, 20] {
-        let found = compact(&whole[..size]);
+    for size in [1, 4, 8, 14, 18, 25, 35] {
+        let found = compact(&whole[..size], 1);
         if !breaks(&found, "6.2.11.4.1") {
             wrong.push(format!("{size} bytes: {found:?}"));
         }
@@ -1574,18 +1623,24 @@ fn tag(name: &[u8; 4]) -> usize {
     entries.find(|at| ICC[*at..].starts_with(name)).unwrap()
 }
 
-/// The profile with this for the first colour instead of its curves.
-fn table(kind: &[u8; 4], size: u8) -> Vec<u8> {
+/// The profile with this for one of its tags, which can get another name with it.
+fn retagged(name: &[u8; 4], new: &[u8; 4], tagged: &[u8]) -> Vec<u8> {
     let mut icc = ICC.to_vec();
-    let at = tag(b"rXYZ");
-    icc[at..at + 4].copy_from_slice(b"A2B0");
+    let at = tag(name);
+    icc[at..at + 4].copy_from_slice(new);
     icc[at + 4..at + 8].copy_from_slice(&(ICC.len() as u32).to_be_bytes());
-    icc[at + 8..at + 12].copy_from_slice(&[0, 0, 0, size]);
-    icc.extend_from_slice(kind);
-    icc.resize(ICC.len() + usize::from(size), 0);
+    icc[at + 8..at + 12].copy_from_slice(&(tagged.len() as u32).to_be_bytes());
+    icc.extend_from_slice(tagged);
     let all = icc.len() as u32;
     icc[..4].copy_from_slice(&all.to_be_bytes());
     icc
+}
+
+/// What a tag has: its kind, four empty bytes, these bytes, and zeros up to this size.
+fn tagged(kind: &[u8; 4], begins: &[u8], size: usize) -> Vec<u8> {
+    let mut out = [&kind[..], &[0; 4], begins].concat();
+    out.resize(size, 0);
+    out
 }
 
 #[test]
@@ -1604,16 +1659,16 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
             wrong.push(format!("{what}: {found:?}"));
         }
     };
-    for (name, kind, least) in [
-        (b"desc", b"text", 12),
-        (b"cprt", b"desc", 8),
-        (b"wtpt", b"curv", 20),
-        (b"rXYZ", b"curv", 20),
-        (b"gXYZ", b"para", 20),
-        (b"bXYZ", b"text", 20),
-        (b"rTRC", b"XYZ ", 12),
-        (b"gTRC", b"text", 12),
-        (b"bTRC", b"mluc", 12),
+    for (name, kind) in [
+        (b"desc", b"text"),
+        (b"cprt", b"desc"),
+        (b"wtpt", b"curv"),
+        (b"rXYZ", b"curv"),
+        (b"gXYZ", b"para"),
+        (b"bXYZ", b"text"),
+        (b"rTRC", b"XYZ "),
+        (b"gTRC", b"text"),
+        (b"bTRC", b"mluc"),
     ] {
         let what = String::from_utf8_lossy(name);
         let entry = tag(name);
@@ -1628,17 +1683,116 @@ fn the_tags_of_a_colour_profile_are_what_they_should_be() {
             profiled(start + 7, &[1]),
             false,
         );
-        for (size, passes) in [(least, true), (least - 1, false)] {
-            let icc = profiled(entry + 8, &[0, 0, 0, size]);
-            check(format!("{what} with {size} bytes"), icc, passes);
-        }
     }
-    for (kind, least) in [(b"mft1", 48), (b"mft2", 52), (b"mAB ", 32)] {
-        let what = String::from_utf8_lossy(kind);
-        check(format!("a table {what}"), table(kind, least), true);
-        check(format!("half of {what}"), table(kind, least - 1), false);
+    // Cut off, though the counts in them say how much there should be.
+    for (name, size) in [
+        (b"desc", 12),
+        (b"desc", 16),
+        (b"cprt", 7),
+        (b"wtpt", 19),
+        (b"rXYZ", 12),
+        (b"rTRC", 12),
+        (b"gTRC", 374),
+        (b"bTRC", 11),
+    ] {
+        let what = String::from_utf8_lossy(name);
+        let icc = profiled(tag(name) + 8, &u32::to_be_bytes(size));
+        check(format!("{what} with {size} bytes"), icc, false);
     }
-    check("a table back".into(), table(b"mBA ", 60), false);
+    // A text of one letter in one language, right after the list.
+    let one = [
+        0, 0, 0, 1, 0, 0, 0, 12, 101, 110, 85, 83, 0, 0, 0, 2, 0, 0, 0, 28,
+    ];
+    let text = |at: usize, byte: u8| {
+        let mut text = one;
+        text[at] = byte;
+        text
+    };
+    // Three colours to three others, by a table with two points for each colour.
+    let small: &[u8] = &[3, 3, 2, 0];
+    let deep = |before: [u8; 2], after: [u8; 2]| {
+        let mut table = tagged(b"mft2", small, 48);
+        table.extend(before);
+        table.extend(after);
+        table[8..].to_vec()
+    };
+    // The place of the last curves, the matrix, the curves before it, the table, and the first
+    // curves.
+    let parts = |places: [u8; 5]| {
+        let places = places.into_iter().flat_map(|at| [0, 0, 0, at]);
+        [3, 3, 0, 0].into_iter().chain(places).collect::<Vec<u8>>()
+    };
+    // The name, the kind, how it begins, its size, and whether all of it is there.
+    let (xyz, curve, words, table) = (b"wtpt", b"rTRC", b"desc", b"A2B0");
+    for (name, kind, begins, size, passes) in [
+        (xyz, b"XYZ ", vec![], 20, true),
+        (xyz, b"XYZ ", vec![], 19, false),
+        (curve, b"curv", vec![0, 0, 0, 0], 12, true),
+        (curve, b"curv", vec![0, 0, 0, 1], 14, true),
+        (curve, b"curv", vec![0, 0, 0, 1], 13, false),
+        (curve, b"curv", vec![0, 0, 0, 2], 14, false),
+        (curve, b"curv", vec![255; 4], 40, false),
+        (curve, b"curv", vec![], 11, false),
+        (curve, b"para", vec![0, 0], 16, true),
+        (curve, b"para", vec![0, 0], 15, false),
+        (curve, b"para", vec![0, 1], 24, true),
+        (curve, b"para", vec![0, 1], 23, false),
+        (curve, b"para", vec![0, 2], 28, true),
+        (curve, b"para", vec![0, 2], 27, false),
+        (curve, b"para", vec![0, 3], 32, true),
+        (curve, b"para", vec![0, 3], 31, false),
+        (curve, b"para", vec![0, 4], 40, true),
+        (curve, b"para", vec![0, 4], 39, false),
+        (curve, b"para", vec![0, 5], 80, false),
+        (curve, b"para", vec![0, 0, 0, 1], 16, false),
+        (words, b"desc", vec![0, 0, 0, 1], 13, true),
+        (words, b"desc", vec![0, 0, 0, 2], 13, false),
+        (words, b"desc", vec![255; 4], 40, false),
+        (words, b"mluc", one.to_vec(), 30, true),
+        (words, b"mluc", one.to_vec(), 29, false),
+        (words, b"mluc", text(3, 0).to_vec(), 30, false),
+        (words, b"mluc", text(3, 2).to_vec(), 30, false),
+        (words, b"mluc", text(0, 255).to_vec(), 30, false),
+        (words, b"mluc", text(7, 11).to_vec(), 30, false),
+        (words, b"mluc", text(19, 27).to_vec(), 30, false),
+        (words, b"mluc", text(16, 255).to_vec(), 30, false),
+        (b"cprt", b"text", vec![], 8, true),
+        (table, b"mft1", small.to_vec(), 1608, true),
+        (table, b"mft1", small.to_vec(), 1607, false),
+        (table, b"mft1", vec![], 48, false),
+        (table, b"mft1", vec![0, 3, 2, 0], 1608, false),
+        (table, b"mft1", vec![3, 0, 2, 0], 1608, false),
+        (table, b"mft1", vec![3, 3, 0, 0], 1608, false),
+        (table, b"mft1", vec![3, 3, 2, 1], 1608, false),
+        (table, b"mft1", vec![255, 3, 255, 0], 1608, false),
+        (table, b"mft2", deep([0, 2], [0, 2]), 124, true),
+        (table, b"mft2", deep([0, 2], [0, 2]), 123, false),
+        (table, b"mft2", deep([0, 3], [0, 2]), 124, false),
+        (table, b"mft2", deep([0, 1], [0, 2]), 124, false),
+        (table, b"mft2", deep([0, 2], [0, 1]), 124, false),
+        (table, b"mft2", deep([16, 1], [0, 2]), 40_000, false),
+        (table, b"mAB ", parts([32, 0, 0, 0, 0]), 33, true),
+        (table, b"mAB ", parts([32, 0, 0, 0, 0]), 32, false),
+        (table, b"mAB ", parts([0, 0, 0, 0, 0]), 60, false),
+        (table, b"mAB ", parts([31, 0, 0, 0, 0]), 60, false),
+        (table, b"mAB ", parts([32, 40, 88, 90, 120]), 121, true),
+        (table, b"mAB ", parts([32, 40, 88, 90, 120]), 120, false),
+        (table, b"mAB ", parts([32, 40, 0, 0, 0]), 87, false),
+        (table, b"mAB ", parts([32, 0, 60, 0, 0]), 60, false),
+        (table, b"mAB ", parts([32, 0, 0, 40, 0]), 59, false),
+        (table, b"mAB ", parts([32, 0, 0, 31, 0]), 60, false),
+        (table, b"mAB ", vec![0, 3, 0, 0, 0, 0, 0, 32], 60, false),
+        (table, b"mAB ", vec![3, 3, 0, 1, 0, 0, 0, 32], 60, false),
+        (table, b"mBA ", parts([32, 0, 0, 0, 0]), 60, false),
+    ] {
+        // The table is there instead of the curves.
+        let old = if name == table { b"rXYZ" } else { name };
+        let icc = retagged(old, name, &tagged(kind, &begins, size));
+        let (name, kind) = (String::from_utf8_lossy(name), String::from_utf8_lossy(kind));
+        let begins = &begins[..begins.len().min(8)];
+        let what = format!("{name} as {kind} with {begins:?} and {size} bytes");
+        check(what, icc, passes);
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -1651,9 +1805,42 @@ fn own_colours() -> File {
     file
 }
 
+/// How one, three and four inks become the three colours of a profile.
+const MIX_ONE: &str = "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]";
+const MIX_THREE: &str = "/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]";
+const MIX_FOUR: &str = "/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]";
+
 #[test]
 fn colours_that_stand_for_those_of_a_device_have_to_fit() {
     assert_eq!(verdict(&own_colours()), Check::Passed("2b".into()));
+    // Inks can stand for them too, when there are as many and what they become is known.
+    for (space, mix, content) in [
+        (
+            "/DefaultCMYK [/DeviceN [/Cyan /Magenta /Yellow /Black] [/ICCBased 8 0 R] 9 0 R]",
+            stream(MIX_FOUR, "{ pop }"),
+            "0 0 0 1 k 0 0 9 9 re f",
+        ),
+        (
+            "/DefaultRGB [/DeviceN [/Cyan /Magenta /Yellow] [/ICCBased 8 0 R] 9 0 R]",
+            stream(MIX_THREE, "{ }"),
+            "0.2 0.4 0.6 rg 0 0 9 9 re f",
+        ),
+        (
+            "/DefaultGray [/Separation /Black [/ICCBased 8 0 R] 9 0 R]",
+            stream(MIX_ONE, "{ dup dup }"),
+            "0.5 g 0 0 9 9 re f",
+        ),
+    ] {
+        for part in [2, 3] {
+            let mut file = File::new(part, 'B');
+            file.catalog.clear();
+            file.resources = format!("/ColorSpace << {space} >>");
+            file.content = content.into();
+            file.more = vec![stream("/N 3", ICC), mix.clone()];
+            let expected = Check::Passed(format!("{part}b"));
+            assert_eq!(verdict(&file), expected, "{space}");
+        }
+    }
     broken(&[
         ("one number for three", "6.2.3.3", "6.2.4.3", false, |f| {
             f.resources +=
@@ -1662,21 +1849,24 @@ fn colours_that_stand_for_those_of_a_device_have_to_fit() {
         ("Lab", "6.2.3.3", "6.2.4.3", false, |f| {
             f.resources += "/ColorSpace << /DefaultRGB [/Lab << /WhitePoint [0.95 1 1.09] >>] >>";
         }),
-        // Inks are of a device too, whatever they are mixed from.
-        ("an ink for grey", "6.2.3.3", "6.2.4.3", false, |f| {
-            f.resources += "/ColorSpace << /DefaultGray [/Separation /Black /DeviceGray 8 0 R] >>";
-            f.more.push(stream(
-                "/FunctionType 4 /Domain [0 1] /Range [0 1]",
-                "{ 1 exch sub }",
-            ));
+        ("three inks for four", "6.2.3.3", "6.2.4.3", false, |f| {
+            f.resources += "/ColorSpace << /DefaultCMYK \
+                            [/DeviceN [/Cyan /Magenta /Yellow] [/ICCBased 8 0 R] 9 0 R] >>";
+            f.content = "0 0 0 1 k 0 0 9 9 re f".into();
+            f.more.push(stream("/N 3", ICC));
+            f.more.push(stream(MIX_THREE, "{ }"));
         }),
-        ("three inks", "6.2.3.3", "6.2.4.3", false, |f| {
+        ("one ink for three", "6.2.3.3", "6.2.4.3", false, |f| {
             f.resources += "/ColorSpace << /DefaultRGB \
-                            [/DeviceN [/Cyan /Magenta /Yellow] /DeviceRGB 8 0 R] >>";
-            f.more.push(stream(
-                "/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]",
-                "{ }",
-            ));
+                            [/Separation /Black [/ICCBased 8 0 R] 9 0 R] >>";
+            f.more.push(stream("/N 3", ICC));
+            f.more.push(stream(MIX_ONE, "{ dup dup }"));
+        }),
+        ("a list of colours", "6.2.3.3", "6.2.4.3", false, |f| {
+            f.resources += "/ColorSpace << /DefaultGray [/Indexed /DeviceRGB 0 <000000>] >>";
+        }),
+        ("a pattern", "6.2.3.3", "6.2.4.3", false, |f| {
+            f.resources += "/ColorSpace << /DefaultGray [/Pattern] >>";
         }),
         ("a broken profile", "6.2.3.2", "6.2.4.2", false, |f| {
             f.resources += "/ColorSpace << /DefaultRGB [/ICCBased 8 0 R] >>";
@@ -1865,7 +2055,7 @@ fn files_belong_only_to_some_parts_of_the_document() {
     const IMAGE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
                          /ColorSpace /DeviceGray /BitsPerComponent 8";
     // Object 8 is the file. What is added here begins with object 10.
-    let cases: [(&str, bool, fn(&mut File)); 19] = [
+    let cases: [(&str, bool, fn(&mut File)); 24] = [
         ("the document", true, |f| f.catalog += " /AF [8 0 R]"),
         ("a page", true, |f| f.page += "/AF [8 0 R]"),
         ("a picture", true, |f| {
@@ -1900,6 +2090,33 @@ fn files_belong_only_to_some_parts_of_the_document() {
         ("a list of properties", true, |f| {
             f.resources += "/Properties << /P << /AF [8 0 R] >> >>";
             f.content = "/AF /P BDC 0 0 9 9 re f EMC".into();
+        }),
+        ("a list of properties for one point", true, |f| {
+            f.resources += "/Properties << /P 10 0 R >>";
+            f.content = "/AF /P DP 0 0 9 9 re f".into();
+            f.more.push(b"<< /AF [8 0 R] >>".to_vec());
+        }),
+        ("a list of properties in a form", true, |f| {
+            f.resources += "/XObject << /X 10 0 R >>";
+            f.content = "/X Do".into();
+            let inside = "/Resources << /Properties << /P << /AF [8 0 R] >> >> >>";
+            f.more.push(stream(
+                &format!("{FORM} {inside}"),
+                "/AF /P BDC 0 0 9 9 re f EMC",
+            ));
+        }),
+        ("a list of properties that nothing has", false, |f| {
+            f.resources += "/Properties << /P << /AF [8 0 R] >> >>";
+        }),
+        ("a list beside the one that is used", false, |f| {
+            f.resources += "/Properties << /P << /AF [8 0 R] >> /Q << /MCID 0 >> >>";
+            f.content = "/Span /Q BDC 0 0 9 9 re f EMC".into();
+        }),
+        // No file can be inside a drawing itself.
+        ("properties in the drawing", false, |f| {
+            f.content = "/AF << /AF [<< /Type /Filespec /EF << /F (a) >> >>] >> BDC \
+                         0 0 9 9 re f EMC"
+                .into();
         }),
         ("a part of the structure that goes around", true, |f| {
             f.catalog += " /StructTreeRoot 10 0 R";
@@ -1958,6 +2175,14 @@ fn files_belong_only_to_some_parts_of_the_document() {
         if found != expected {
             wrong.push(format!("{what}: {found:?}"));
         }
+    }
+    // A drawing can't point to anything by its number, so this one can't be read.
+    let mut file = File::new(3, 'B');
+    file.attach("/AFRelationship /Data", MODIFIED, b"canary");
+    file.content = "/AF << /AF [8 0 R] >> BDC 0 0 9 9 re f EMC".into();
+    let found = verdict(&file);
+    if matches!(found, Check::Passed(_)) {
+        wrong.push(format!("a number in the drawing: {found:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
