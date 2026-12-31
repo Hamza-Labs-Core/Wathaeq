@@ -185,6 +185,8 @@ struct Checker<'a> {
     known_fonts: HashMap<Id, usize>,
     programs: HashSet<ObjectIdentifier>,
     profiles: HashSet<ObjectIdentifier>,
+    /// How many bytes the samples of a function are, where they can be read.
+    samples: HashMap<ObjectIdentifier, Option<usize>>,
     /// Drawings that were read, and whether they let something through.
     forms: HashMap<(Id, [Id; 7], State), bool>,
     /// The drawings and fonts that are being read now. One that draws itself has no end.
@@ -222,6 +224,7 @@ pub(super) fn check(doc: &Document, stop: &AtomicBool, nested: usize) -> Check {
         known_fonts: HashMap::new(),
         programs: HashSet::new(),
         profiles: HashSet::new(),
+        samples: HashMap::new(),
         forms: HashMap::new(),
         active: HashSet::new(),
         files: Vec::new(),
@@ -602,7 +605,7 @@ impl<'a> Checker<'a> {
     }
 
     /// It is a function from this many numbers to that many, of a kind that ISO 32000 has, and with
-    /// all that this kind needs. What a program does, and the samples themselves, are not looked at.
+    /// all that this kind needs. What a program does, and what the samples say, is not looked at.
     fn is_function(
         &mut self,
         function: &Object<'_>,
@@ -616,9 +619,9 @@ impl<'a> Checker<'a> {
             self.unread = true;
             return false;
         }
-        let (dict, streamed) = match function {
-            Object::Dict(dict) => (dict, false),
-            Object::Stream(stream) => (stream.dict(), true),
+        let (dict, stream) = match function {
+            Object::Dict(dict) => (dict, None),
+            Object::Stream(stream) => (stream.dict(), Some(stream)),
             _ => return false,
         };
         let Some(domain) = ranges(dict, b"Domain", inputs) else {
@@ -628,29 +631,28 @@ impl<'a> Checker<'a> {
         let ends = if dict.contains_key(b"Range") {
             ranges(dict, b"Range", outputs).is_some()
         } else {
-            !streamed
+            stream.is_none()
         };
         if !ends {
             return false;
         }
-        match (number(dict, b"FunctionType"), streamed) {
-            (Some(0.0), true) => {
-                let whole = |size: &f64| *size >= 1.0 && size.fract() == 0.0;
-                let sizes = numbers(dict, b"Size", inputs);
-                let bits = number(dict, b"BitsPerSample");
+        match (number(dict, b"FunctionType"), stream) {
+            (Some(0.0), Some(stream)) => {
                 // These may go from a higher to a lower number.
                 let may = |key: &[u8], count: usize| {
                     !dict.contains_key(key) || numbers(dict, key, count).is_some()
                 };
-                sizes.is_some_and(|sizes| sizes.iter().all(whole))
-                    && matches!(
-                        bits,
-                        Some(1.0 | 2.0 | 4.0 | 8.0 | 12.0 | 16.0 | 24.0 | 32.0)
-                    )
-                    && may(b"Encode", 2 * inputs)
-                    && may(b"Decode", 2 * outputs)
+                let Some(least) = least_samples(dict, inputs, outputs) else {
+                    return false;
+                };
+                if !may(b"Encode", 2 * inputs) || !may(b"Decode", 2 * outputs) {
+                    return false;
+                }
+                // Samples that can't be read are no pass, but nobody knows that some are missing.
+                let size = self.size_of_samples(stream);
+                size.is_none_or(|size| size as u128 >= least)
             }
-            (Some(2.0), false) => {
+            (Some(2.0), None) => {
                 // An end that is not there is one number, 0 or 1.
                 let end = |key: &[u8]| {
                     if dict.contains_key(key) {
@@ -659,15 +661,32 @@ impl<'a> Checker<'a> {
                         outputs == 1
                     }
                 };
-                inputs == 1
-                    && number(dict, b"N").is_some_and(f64::is_finite)
+                let power = number(dict, b"N").filter(|power| power.is_finite());
+                let (&[low, high], Some(power)) = (domain.as_slice(), power) else {
+                    return false;
+                };
+                // Zero has no power below zero, and what is below zero has only whole powers.
+                (power >= 0.0 || low > 0.0 || high < 0.0)
+                    && (power.fract() == 0.0 || low >= 0.0)
                     && end(b"C0")
                     && end(b"C1")
             }
-            (Some(3.0), false) => depth < 8 && self.is_joined(dict, &domain, outputs, depth),
-            (Some(4.0), true) => true,
+            (Some(3.0), None) => depth < 8 && self.is_joined(dict, &domain, outputs, depth),
+            (Some(4.0), Some(_)) => true,
             _ => false,
         }
+    }
+
+    /// How many bytes the samples are when they are unpacked. A colour is used many times, but its
+    /// samples are unpacked only once.
+    fn size_of_samples(&mut self, stream: &Stream<'_>) -> Option<usize> {
+        let id = stream.obj_id();
+        if let Some(size) = self.samples.get(&id) {
+            return *size;
+        }
+        let size = self.decode(stream).map(|data| data.len());
+        self.samples.insert(id, size);
+        size
     }
 
     /// The functions that this one is made of are right, and it says where each one begins.
@@ -682,8 +701,9 @@ impl<'a> Checker<'a> {
         let Some(bounds) = numbers(dict, b"Bounds", count - 1) else {
             return false;
         };
-        let inside = bounds.iter().all(|bound| (low..=high).contains(bound));
-        if !inside || !bounds.is_sorted() {
+        // Each function but a single one has a part of the numbers, and no part is empty.
+        let ends = [&[low][..], &bounds[..], &[high][..]].concat();
+        if count > 1 && !ends.is_sorted_by(|one, next| one < next) {
             return false;
         }
         let functions: Vec<Object<'_>> = list.filter_iter::<Object<'_>>().collect();
@@ -2301,6 +2321,23 @@ fn numbers(dict: &Dict<'_>, key: &[u8], count: usize) -> Option<Vec<f64>> {
     let numbers = list.filter_iter::<Number>().map(|n| n.as_f64());
     let numbers: Vec<f64> = numbers.filter(|n| n.is_finite()).collect();
     (numbers.len() == count).then_some(numbers)
+}
+
+/// How many bytes the samples of a function with this many inputs and outputs are at least. They
+/// follow each other without a gap. `None` when it does not say that rightly.
+fn least_samples(dict: &Dict<'_>, inputs: usize, outputs: usize) -> Option<u128> {
+    let bits = match number(dict, b"BitsPerSample")? {
+        bits @ (1.0 | 2.0 | 4.0 | 8.0 | 12.0 | 16.0 | 24.0 | 32.0) => bits as u128,
+        _ => return None,
+    };
+    let mut all = bits.checked_mul(outputs as u128)?;
+    for size in numbers(dict, b"Size", inputs)? {
+        if !(1.0..=u64::MAX as f64).contains(&size) || size.fract() != 0.0 {
+            return None;
+        }
+        all = all.checked_mul(size as u128)?;
+    }
+    Some(all.div_ceil(8))
 }
 
 /// The same for pairs of numbers, when each one goes from a lower to a higher number.

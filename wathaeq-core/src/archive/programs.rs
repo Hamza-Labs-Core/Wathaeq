@@ -414,7 +414,8 @@ fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
             table.checked_add(rest)? <= tag.len()
         }
         // The curves of what comes out have to be there. The matrix, which is always for three
-        // colours, comes with the curves before it, and the table with the curves before that.
+        // colours, comes with the curves before it, and the table with the curves before that. Only
+        // the table can make more or less colours of those that there are.
         b"mAB " => {
             let (colours, others) = (byte(8)?, byte(9)?);
             let known = 1..=16;
@@ -429,6 +430,7 @@ fn is_whole(kind: &[u8; 4], tag: &[u8]) -> Option<bool> {
             is_there(16) == is_there(20)
                 && is_there(24) == is_there(28)
                 && (!is_there(16) || others == 3)
+                && (is_there(24) || colours == others)
                 && curves(tag, u32_at(tag, 12)?, others)
                 && may(16, &|at| part(tag, at, 48).is_some())
                 && may(20, &|at| curves(tag, at, others))
@@ -475,15 +477,19 @@ fn curves(tag: &[u8], at: usize, count: usize) -> bool {
         })
 }
 
-/// A table that begins here: how many points it has for each colour, with room for 16 of them, how
-/// many bytes a number has, and a number of each other colour for all of the points.
+/// A table that begins here: how many points it has for each colour, with room for 16 of them and
+/// zeros in the rest of it, how many bytes a number has, and a number of each other colour for all
+/// of the points.
 fn is_grid(data: &[u8], colours: usize, others: usize) -> Option<bool> {
     let (points, rest) = part(data, 0, 20)?.split_at(16);
     let size = match *rest {
         [size @ (1 | 2), 0, 0, 0] => usize::from(size),
         _ => return None,
     };
-    let points = points.get(..colours)?;
+    let (points, rest) = points.split_at_checked(colours)?;
+    if rest.iter().any(|count| *count != 0) {
+        return None;
+    }
     let all = points
         .iter()
         .try_fold(others, |all, count| all.checked_mul(usize::from(*count)))?;
