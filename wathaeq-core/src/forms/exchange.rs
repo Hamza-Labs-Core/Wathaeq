@@ -52,12 +52,15 @@ fn values(field: &RawField, value: &FieldValue) -> Result<Vec<String>> {
             .iter()
             .position(|(_, shown)| shown == text)
             .map_or_else(|| text.clone(), |i| option(field, i))],
-        FieldValue::On(on) => {
-            let name = on
-                .and_then(|i| field.widgets.get(i))
-                .map_or(b"Off".as_slice(), |w| w.on.as_slice());
-            vec![std::str::from_utf8(name).map_err(|_| invalid())?.to_owned()]
-        }
+        FieldValue::On(on) => vec![match on.and_then(|i| field.widgets.get(i)) {
+            None => "Off".into(),
+            Some(RawWidget {
+                export: Some(text), ..
+            }) => text.clone(),
+            Some(w) => std::str::from_utf8(&w.on)
+                .map_err(|_| invalid())?
+                .to_owned(),
+        }],
         FieldValue::Items(indices) => indices.iter().map(|&i| option(field, i)).collect(),
     })
 }
@@ -141,7 +144,12 @@ pub fn export(edit: &EditSession, format: Format) -> Result<Vec<u8>> {
                 Format::Fdf => {
                     write!(out, "<< /T {} /V ", hex(&f.name)).unwrap();
                     match current {
-                        FieldValue::On(_) => {
+                        // The words of an option are text, the state of a button is a name.
+                        FieldValue::On(on)
+                            if on
+                                .and_then(|i| f.widgets.get(i))
+                                .is_none_or(|w| w.export.is_none()) =>
+                        {
                             let mut encoded = vec![b'/'];
                             name_token(&mut encoded, data[0].as_bytes());
                             out.push_str(std::str::from_utf8(&encoded).map_err(|_| invalid())?);
@@ -387,9 +395,9 @@ fn incoming(f: &RawField, data: Data) -> std::result::Result<FieldValue, Rejecti
         return Err(Rejection::Field(FieldProblem::ReadOnly));
     }
     if matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio) {
-        let name = match data {
-            Data::State(n) => n,
-            Data::Text(mut v) if v.len() == 1 => v.remove(0).into_bytes(),
+        let (name, is_state) = match data {
+            Data::State(n) => (n, true),
+            Data::Text(mut v) if v.len() == 1 => (v.remove(0).into_bytes(), false),
             _ => return Err(Rejection::Type),
         };
         if name == b"Off" {
@@ -398,11 +406,18 @@ fn incoming(f: &RawField, data: Data) -> std::result::Result<FieldValue, Rejecti
             }
             return Ok(FieldValue::On(None));
         }
-        let at = f
-            .widgets
-            .iter()
-            .position(|w| w.on == name)
-            .ok_or(Rejection::Choice)?;
+        let state = || f.widgets.iter().position(|w| w.on == name);
+        let words = || {
+            let is = |w: &RawWidget| w.export.as_deref().map(str::as_bytes) == Some(&name[..]);
+            f.widgets.iter().position(is)
+        };
+        // The words of one option can be the name of the state of another.
+        let at = if is_state {
+            state().or_else(words)
+        } else {
+            words().or_else(state)
+        }
+        .ok_or(Rejection::Choice)?;
         return Ok(FieldValue::On(Some(at)));
     }
     let mut values = match data {

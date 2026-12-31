@@ -209,7 +209,19 @@ struct RawWidget {
     id: ObjId,
     rect: [f64; 4],
     on: Vec<u8>,
+    /// What a radio button stands for, when its group has a list of that.
+    export: Option<String>,
     hidden: bool,
+}
+
+impl RawWidget {
+    /// What a button stands for, for people and for data files.
+    fn option(&self) -> String {
+        match &self.export {
+            Some(text) => text.clone(),
+            None => String::from_utf8_lossy(&self.on).into_owned(),
+        }
+    }
 }
 
 struct RawField {
@@ -388,6 +400,57 @@ impl Reader {
             })
             .collect()
     }
+
+    /// What the buttons of a radio group stand for, by the order of its buttons. `None` for a
+    /// group without a list of its own, or with one that does not fit its buttons. Then the names
+    /// of the states are all there is.
+    fn exports(&self, group: &HDict<'_>, id: ObjId) -> Option<Vec<(ObjId, String)>> {
+        let list = group.get::<HArray<'_>>(b"Opt")?;
+        let count = list.raw_iter().take(MAX_OPTIONS + 1).count();
+        self.charge(16 * count)?;
+        let words = list
+            .iter::<HString<'_>>()
+            .take(count)
+            .map(|s| self.decode(s.as_bytes()))
+            .collect::<Option<Vec<_>>>()?;
+        let buttons = if group.contains_key(b"Kids") {
+            let kids = group.get::<HArray<'_>>(b"Kids")?;
+            let ids = kids.raw_iter().take(count + 1).map(|kid| match kid {
+                MaybeRef::Ref(r) => obj_id(r.into()),
+                MaybeRef::NotRef(_) => None,
+            });
+            let ids = ids.collect::<Option<Vec<_>>>()?;
+            let states: Vec<_> = kids
+                .iter::<HDict<'_>>()
+                .take(count + 1)
+                .map(|kid| on_state(&kid))
+                .collect();
+            if states.len() != ids.len() {
+                return None;
+            }
+            ids.into_iter().zip(states).collect()
+        } else {
+            vec![(id, on_state(group))]
+        };
+        if count > MAX_OPTIONS || words.len() != count || buttons.len() != count {
+            return None;
+        }
+        // A state with the number of another button may mean the option of that one.
+        let clear = buttons.iter().enumerate().all(|(i, (_, state))| {
+            let named = state.as_deref().and_then(place_in_list);
+            named
+                .and_then(|k| words.get(k))
+                .is_none_or(|w| *w == words[i])
+        });
+        clear.then(|| buttons.into_iter().map(|b| b.0).zip(words).collect())
+    }
+}
+
+/// The place in the list of options that the name of a state is the number of.
+fn place_in_list(state: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(state).ok()?;
+    let place = text.parse::<usize>().ok()?;
+    (place.to_string() == text).then_some(place)
 }
 
 fn unix_lines(s: &str) -> String {
@@ -597,6 +660,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
     let xref = doc.raw_pdf().xref();
     let mut fields: Vec<RawField> = Vec::new();
     let mut by_name: HashMap<(String, FieldKind), usize> = HashMap::new();
+    let mut exports: HashMap<ObjId, HashMap<ObjId, String>> = HashMap::new();
     let mut seen = 0usize;
     for (page, raw) in doc.raw_pdf().pages().iter().enumerate() {
         let Some(annots) = raw.raw().get::<HArray<'_>>(b"Annots") else {
@@ -773,6 +837,15 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 });
                 fields.len() - 1
             });
+            let export = if kind == FieldKind::Radio {
+                let known = exports.entry(holder_id).or_insert_with(|| {
+                    let list = reader.exports(holder, holder_id);
+                    list.unwrap_or_default().into_iter().collect()
+                });
+                known.get(&id).cloned()
+            } else {
+                None
+            };
             if reader.spent() {
                 // The last field may be cut short.
                 fields.truncate(index);
@@ -806,6 +879,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 id,
                 rect,
                 on,
+                export,
                 hidden: !shown || rect[2] - rect[0] < 1.0 || rect[3] - rect[1] < 1.0,
             });
         }
@@ -2265,7 +2339,7 @@ impl EditSession {
                                 i
                             },
                             option: if f.kind == FieldKind::Radio {
-                                String::from_utf8_lossy(&w.on).into_owned()
+                                w.option()
                             } else {
                                 String::new()
                             },

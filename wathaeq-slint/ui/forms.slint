@@ -51,6 +51,15 @@ export global Forms {
     callback design(int,string,string,string);
     // 0 text, 1 check box, 2 drop-down, 3 date, 4 signature, 5 move, 6 remove, 7 radio button, 8 list
     in-out property <int> design-kind;
+    // What was typed in the designer belongs to one document. Another one starts with nothing.
+    in-out property <string> design-name;
+    in-out property <string> design-choices;
+    in-out property <string> design-option;
+    // The place on the page, in points.
+    in-out property <string> design-left: "36";
+    in-out property <string> design-top: "36";
+    in-out property <string> design-width: "144";
+    in-out property <string> design-height: "24";
     // What a screen reader says for the field instead of its name.
     in-out property <string> design-about;
     // Most characters, as typed. Empty for any number.
@@ -724,6 +733,10 @@ component DesignEntry inherits Rectangle {
 }
 
 component DesignInput inherits KeptEdit {
+    // The keyboard came here, so it has to be in view.
+    callback reveal();
+    private property <bool> held: self.has-focus;
+    changed held => { if root.held { root.reveal(); } }
     height: 28px;
     min-width: 0px;
     font-size: 11px;
@@ -742,6 +755,7 @@ component DesignPlace inherits Rectangle {
     in-out property <string> text <=> input.text;
     callback edited();
     callback accepted();
+    callback reveal();
     x: (Tokens.rtl ? 3 - root.index : root.index) * (root.cell + 6px);
     y: 0px;
     width: root.cell;
@@ -765,6 +779,7 @@ component DesignPlace inherits Rectangle {
         accessible-label: root.label;
         edited => { root.edited(); }
         accepted => { root.accepted(); }
+        reveal => { root.reveal(); }
     }
 }
 
@@ -773,6 +788,7 @@ component DesignToggle inherits Rectangle {
     in property <bool> enabled;
     in-out property <bool> checked;
     callback toggled();
+    callback reveal();
     function flip() {
         if root.enabled {
             root.checked = !root.checked;
@@ -795,6 +811,7 @@ component DesignToggle inherits Rectangle {
             if e.text == " " || e.text == Key.Return { root.flip(); return accept; }
             return reject;
         }
+        changed has-focus => { if self.has-focus { root.reveal(); } }
     }
     if root.checked: Rectangle {
         x: Tokens.rtl ? parent.width - self.width + 2px : -2px;
@@ -845,6 +862,7 @@ component DesignButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled;
     callback clicked();
+    callback reveal();
     function activate() { if root.enabled { root.clicked(); } }
     width: 47px + words.preferred-width;
     height: 30px;
@@ -868,6 +886,7 @@ component DesignButton inherits Rectangle {
             }
             return reject;
         }
+        changed has-focus => { if self.has-focus { root.reveal(); } }
     }
     Icon {
         x: Tokens.rtl ? parent.width - self.width - 14px : 14px;
@@ -895,6 +914,8 @@ component DesignButton inherits Rectangle {
 // Makes the fields of a form, and moves and removes them.
 export component FormDesigner inherits Rectangle {
     in property <bool> enabled;
+    // The height that the designer, the bars under it and the page share.
+    in property <length> room: 10000px;
     callback closed();
 
     private property <int> kind: Forms.design-kind;
@@ -914,8 +935,6 @@ export component FormDesigner inherits Rectangle {
     private property <bool> making: root.kind != 5 && root.kind != 6;
     private property <bool> has-choices: root.kind == 2 || root.kind == 8;
     private property <bool> has-limit: root.kind == 0;
-    private property <string> choices;
-    private property <string> option;
 
     // Everything has its place worked out here, because the entries must stay when the window gets
     // narrow: what was typed would go with them.
@@ -958,6 +977,29 @@ export component FormDesigner inherits Rectangle {
     private property <length> button-y: root.wide ? root.bottom + 25px
         : root.cramped && root.kind != 6 ? root.place-y + 54px : root.place-y + 16px;
 
+    // The whole panel, and how much of it a small window shows. The rest scrolls under the kinds of
+    // field, and the page keeps half of the room.
+    private property <length> whole: 43px + 10px + root.button-y + 30px + 12px;
+    private property <length> most: min(root.whole + 16px, max(172px, root.room / 2));
+    // As far as the panel can be scrolled.
+    private property <length> lowest: min(0px, view.height - view.content-height);
+    changed lowest => { view.content-y = max(view.content-y, root.lowest); }
+    // Bring a control into view, with the words above it. `top` is its place in the window.
+    function show(top: length, tall: length) {
+        let start = top - content.absolute-position.y + content.y - 8px;
+        let end = start + tall + 16px;
+        if start < -view.content-y {
+            view.content-y = -max(0px, start);
+        } else if end > view.height - view.content-y {
+            view.content-y = max(root.lowest, view.height - end);
+        }
+    }
+    function show-entry(top: length) { root.show(top - 18px, 46px); }
+    function show-wrong() {
+        if root.wrong { root.show(wrong-line.absolute-position.y, wrong-line.height); }
+    }
+    changed wrong => { root.show-wrong(); }
+
     function forget() {
         if Forms.at-design {
             Forms.problem = "";
@@ -966,6 +1008,7 @@ export component FormDesigner inherits Rectangle {
     }
     function pick(at: int) {
         root.forget();
+        view.content-y = 0px;
         Forms.design-kind = at <= 1 ? at : at <= 3 ? at + 5 : at - 2;
     }
     function step(to: int) {
@@ -973,22 +1016,27 @@ export component FormDesigner inherits Rectangle {
         root.pick(mod(to + 9, 9));
     }
     function submit() {
-        if root.enabled && name.text != "" {
-            Forms.design(root.kind, name.text,
-                root.has-choices ? root.choices : root.kind >= 5 && root.kind <= 7 ? root.option : "",
-                from-left.text + " " + from-top.text + " " + how-wide.text + " " + how-high.text);
+        if root.enabled && Forms.design-name != "" {
+            Forms.design(root.kind, Forms.design-name,
+                root.has-choices ? Forms.design-choices
+                    : root.kind >= 5 && root.kind <= 7 ? Forms.design-option : "",
+                Forms.design-left + " " + Forms.design-top + " "
+                    + Forms.design-width + " " + Forms.design-height);
+            root.show-wrong();
         }
     }
 
     horizontal-stretch: 1;
     vertical-stretch: 0;
-    height: panel.height + 16px;
+    min-height: min(root.most, 140px);
+    preferred-height: root.most;
+    max-height: root.most;
     init => { name.focus(); }
 
     panel := Rectangle {
         y: 8px;
         width: clamp(root.width - 16px, 1px, 960px);
-        height: 43px + 10px + root.button-y + 30px + 12px;
+        height: clamp(root.height - 16px, 1px, root.whole);
         background: Tokens.panel;
         border-width: 1px;
         border-color: Tokens.border-card;
@@ -1082,241 +1130,268 @@ export component FormDesigner inherits Rectangle {
             background: Tokens.border-stage;
         }
 
-        Rectangle {
-            x: 12px;
-            y: 53px;
-            width: root.inner;
-            height: root.button-y + 30px;
+        // In a small window this part scrolls, and the kinds of field stay above it.
+        view := ScrollView {
+            x: 1px;
+            y: 43px;
+            width: panel.width - 2px;
+            height: max(1px, panel.height - 44px);
+            content-width: self.width;
+            content-height: root.whole - 44px;
+            // Not for a rounding error.
+            vertical-scrollbar-policy: root.lowest < -0.5px ? ScrollBarPolicy.as-needed : ScrollBarPolicy.always-off;
+            content := Rectangle {
+                x: 11px;
+                y: 10px;
+                width: root.inner;
+                height: root.button-y + 30px;
 
-            DesignEntry {
-                x: root.entry-x(0, 0, 1.35);
-                y: 0px;
-                width: root.entry-width(1.35);
-                label: Tokens.rtl ? "اسم الحقل" : "Field name";
-                hint: "a.b.c";
-                name := DesignInput {
-                    place: 16;
-                    enabled: root.enabled;
-                    accessible-label: Tokens.rtl ? "اسم الحقل" : "Field name";
-                    accessible-description: Tokens.rtl ? "تفصل النقاط بين المجموعات، مثل applicant.city" : "Periods make groups, such as applicant.city";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
-                }
-            }
-            if root.making: DesignEntry {
-                x: root.entry-x(1, 1.35, 1.35);
-                y: root.entry-y(1);
-                width: root.entry-width(1.35);
-                label: Tokens.rtl ? "الوصف" : "Description";
-                hint: Tokens.rtl ? "لقارئات الشاشة" : "Screen readers";
-                DesignInput {
-                    place: 30;
-                    enabled: root.enabled;
-                    text <=> Forms.design-about;
-                    accessible-label: Tokens.rtl ? "الوصف" : "Description";
-                    accessible-description: Tokens.rtl ? "لقارئات الشاشة، اختياري" : "For screen readers, optional";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
-                }
-            }
-            if root.has-choices: DesignEntry {
-                x: root.entry-x(root.third, 2.7, 1.15);
-                y: root.entry-y(root.third);
-                width: root.entry-width(1.15);
-                label: Tokens.rtl ? "الخيارات" : "Choices";
-                hint: Tokens.rtl ? "مفصولة بفاصلة" : "Comma separated";
-                DesignInput {
-                    place: 18;
-                    enabled: root.enabled;
-                    text <=> root.choices;
-                    accessible-label: Tokens.rtl ? "الخيارات" : "Choices";
-                    accessible-description: Tokens.rtl ? "مفصولة بفاصلة" : "Comma separated";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
-                }
-            }
-            if root.kind >= 5 && root.kind <= 7: DesignEntry {
-                x: root.entry-x(root.third, root.making ? 2.7 : 1.35, 1.15);
-                y: root.entry-y(root.third);
-                width: root.entry-width(1.15);
-                label: Tokens.rtl ? "الخيار" : "Option";
-                hint: root.making ? (Tokens.rtl ? "اسم هذا الزر" : "This button")
-                    : (Tokens.rtl ? "لأزرار الاختيار" : "Radio buttons");
-                DesignInput {
-                    place: 18;
-                    enabled: root.enabled;
-                    text <=> root.option;
-                    accessible-label: Tokens.rtl ? "الخيار" : "Option";
-                    accessible-description: root.kind == 7
-                        ? (Tokens.rtl ? "ما يعنيه هذا الزر في مجموعته" : "What this button of the group stands for")
-                        : root.kind == 5
-                        ? (Tokens.rtl ? "زر الاختيار المراد نقله من مجموعته" : "The radio button of the group to move")
-                        : (Tokens.rtl ? "زر الاختيار المراد حذفه، أو اتركه فارغًا لحذف الحقل كله" : "The radio button to remove, or empty for the whole field");
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
-                }
-            }
-            if root.has-limit: DesignEntry {
-                x: root.entry-x(2, 2.7, 0.65);
-                y: root.entry-y(2);
-                width: root.entry-width(0.65);
-                label: Tokens.rtl ? "الحد الأقصى للأحرف" : "Max length";
-                hint: Tokens.rtl ? "حرف" : "ch";
-                DesignInput {
-                    place: 31;
-                    enabled: root.enabled;
-                    text <=> Forms.design-limit;
-                    accessible-label: Tokens.rtl ? "الحد الأقصى للأحرف" : "Maximum length";
-                    accessible-description: Tokens.rtl ? "عدد الأحرف، اختياري" : "Characters, optional";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
-                }
-            }
-
-            wrong-line := Rectangle {
-                visible: root.wrong;
-                y: root.entries + 6px;
-                height: max(24px, wrong-words.preferred-height + 8px);
-                background: Tokens.row-alt;
-                Rectangle {
-                    x: Tokens.rtl ? parent.width - self.width : 0px;
-                    width: 2px;
-                    background: Tokens.ink;
-                }
-                Icon {
-                    x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
-                    width: 13px;
-                    height: 13px;
-                    icon: AppIcons.error;
-                    color: Tokens.ink;
-                }
-                wrong-words := Text {
-                    x: Tokens.rtl ? 8px : 29px;
-                    width: parent.width - 37px;
-                    text: root.wrong ? Forms.problem : "";
-                    color: Tokens.ink;
-                    font-size: 11px;
-                    font-weight: 500;
-                    wrap: word-wrap;
-                    horizontal-alignment: Tokens.rtl ? right : left;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                }
-            }
-
-            Rectangle {
-                y: root.bottom;
-                height: 1px;
-                background: Tokens.border-stage;
-            }
-            if root.making: DesignEntry {
-                x: root.across(0px, self.width);
-                y: root.bottom + 9px;
-                width: root.wide ? root.inner - root.place-width - add.width - 24px : root.inner;
-                label: Tokens.rtl ? "الإعدادات" : "Options";
-                Across {
-                    x: 0px;
+                DesignEntry {
+                    x: root.entry-x(0, 0, 1.35);
                     y: 0px;
-                    width: parent.width;
-                    height: 28px;
-                    spacing: 14px;
-                    DesignToggle {
-                        label: Tokens.rtl ? "مطلوب" : "Required";
+                    width: root.entry-width(1.35);
+                    label: Tokens.rtl ? "اسم الحقل" : "Field name";
+                    hint: "a.b.c";
+                    name := DesignInput {
+                        place: 16;
                         enabled: root.enabled;
-                        checked <=> Forms.design-required;
-                        toggled => { root.forget(); }
+                        text <=> Forms.design-name;
+                        accessible-label: Tokens.rtl ? "اسم الحقل" : "Field name";
+                        accessible-description: Tokens.rtl ? "تفصل النقاط بين المجموعات، مثل applicant.city" : "Periods make groups, such as applicant.city";
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
                     }
-                    DesignToggle {
-                        label: Tokens.rtl ? "للقراءة فقط" : "Read-only";
+                }
+                if root.making: DesignEntry {
+                    x: root.entry-x(1, 1.35, 1.35);
+                    y: root.entry-y(1);
+                    width: root.entry-width(1.35);
+                    label: Tokens.rtl ? "الوصف" : "Description";
+                    hint: Tokens.rtl ? "لقارئات الشاشة" : "Screen readers";
+                    DesignInput {
+                        place: 30;
                         enabled: root.enabled;
-                        checked <=> Forms.design-read-only;
-                        toggled => { root.forget(); }
+                        text <=> Forms.design-about;
+                        accessible-label: Tokens.rtl ? "الوصف" : "Description";
+                        accessible-description: Tokens.rtl ? "لقارئات الشاشة، اختياري" : "For screen readers, optional";
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
                     }
-                    if root.kind == 0: DesignToggle {
-                        label: Tokens.rtl ? "عدة أسطر" : "Several lines";
+                }
+                if root.has-choices: DesignEntry {
+                    x: root.entry-x(root.third, 2.7, 1.15);
+                    y: root.entry-y(root.third);
+                    width: root.entry-width(1.15);
+                    label: Tokens.rtl ? "الخيارات" : "Choices";
+                    hint: Tokens.rtl ? "مفصولة بفاصلة" : "Comma separated";
+                    DesignInput {
+                        place: 18;
                         enabled: root.enabled;
-                        checked <=> Forms.design-multiline;
-                        toggled => { root.forget(); }
+                        text <=> Forms.design-choices;
+                        accessible-label: Tokens.rtl ? "الخيارات" : "Choices";
+                        accessible-description: Tokens.rtl ? "مفصولة بفاصلة" : "Comma separated";
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
                     }
-                    if root.kind == 8: DesignToggle {
-                        label: Tokens.rtl ? "عدة خيارات" : "Several choices";
+                }
+                if root.kind >= 5 && root.kind <= 7: DesignEntry {
+                    x: root.entry-x(root.third, root.making ? 2.7 : 1.35, 1.15);
+                    y: root.entry-y(root.third);
+                    width: root.entry-width(1.15);
+                    label: Tokens.rtl ? "الخيار" : "Option";
+                    hint: root.making ? (Tokens.rtl ? "اسم هذا الزر" : "This button")
+                        : (Tokens.rtl ? "لأزرار الاختيار" : "Radio buttons");
+                    DesignInput {
+                        place: 18;
                         enabled: root.enabled;
-                        checked <=> Forms.design-multiple;
-                        toggled => { root.forget(); }
+                        text <=> Forms.design-option;
+                        accessible-label: Tokens.rtl ? "الخيار" : "Option";
+                        accessible-description: root.kind == 7
+                            ? (Tokens.rtl ? "ما يعنيه هذا الزر في مجموعته" : "What this button of the group stands for")
+                            : root.kind == 5
+                            ? (Tokens.rtl ? "زر الاختيار المراد نقله من مجموعته" : "The radio button of the group to move")
+                            : (Tokens.rtl ? "زر الاختيار المراد حذفه، أو اتركه فارغًا لحذف الحقل كله" : "The radio button to remove, or empty for the whole field");
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
                     }
-                    if root.kind == 2: DesignToggle {
-                        label: Tokens.rtl ? "السماح بنص آخر" : "Allow other text";
+                }
+                if root.has-limit: DesignEntry {
+                    x: root.entry-x(2, 2.7, 0.65);
+                    y: root.entry-y(2);
+                    width: root.entry-width(0.65);
+                    label: Tokens.rtl ? "الحد الأقصى للأحرف" : "Max length";
+                    hint: Tokens.rtl ? "حرف" : "ch";
+                    DesignInput {
+                        place: 31;
                         enabled: root.enabled;
-                        checked <=> Forms.design-editable;
-                        toggled => { root.forget(); }
+                        text <=> Forms.design-limit;
+                        accessible-label: Tokens.rtl ? "الحد الأقصى للأحرف" : "Maximum length";
+                        accessible-description: Tokens.rtl ? "عدد الأحرف، اختياري" : "Characters, optional";
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
                     }
-                    Rectangle { horizontal-stretch: 1; }
                 }
-            }
-            DesignEntry {
-                visible: root.kind != 6;
-                x: root.across(root.wide ? root.inner - root.place-width - add.width - 12px : 0px, self.width);
-                y: root.place-y;
-                width: root.place-width;
-                label: Tokens.rtl ? "الموضع والحجم (نقطة)" : "Position & size (pt)";
-                from-left := DesignPlace {
-                    index: 0;
-                    tag: root.tag;
-                    cell: root.cell;
-                    letter: Tokens.rtl ? "يسار" : "L";
-                    label: Tokens.rtl ? "المسافة من اليسار بالنقاط" : "Left in points";
-                    place: 17;
-                    enabled: root.enabled && root.kind != 6;
-                    text: "36";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
+
+                wrong-line := Rectangle {
+                    visible: root.wrong;
+                    y: root.entries + 6px;
+                    height: max(24px, wrong-words.preferred-height + 8px);
+                    background: Tokens.row-alt;
+                    Rectangle {
+                        x: Tokens.rtl ? parent.width - self.width : 0px;
+                        width: 2px;
+                        background: Tokens.ink;
+                    }
+                    Icon {
+                        x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+                        width: 13px;
+                        height: 13px;
+                        icon: AppIcons.error;
+                        color: Tokens.ink;
+                    }
+                    wrong-words := Text {
+                        x: Tokens.rtl ? 8px : 29px;
+                        width: parent.width - 37px;
+                        text: root.wrong ? Forms.problem : "";
+                        color: Tokens.ink;
+                        font-size: 11px;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
                 }
-                from-top := DesignPlace {
-                    index: 1;
-                    tag: root.tag;
-                    cell: root.cell;
-                    letter: Tokens.rtl ? "أعلى" : "T";
-                    label: Tokens.rtl ? "المسافة من الأعلى بالنقاط" : "Top in points";
-                    place: 32;
-                    enabled: root.enabled && root.kind != 6;
-                    text: "36";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
+
+                Rectangle {
+                    y: root.bottom;
+                    height: 1px;
+                    background: Tokens.border-stage;
                 }
-                how-wide := DesignPlace {
-                    index: 2;
-                    tag: root.tag;
-                    cell: root.cell;
-                    letter: Tokens.rtl ? "عرض" : "W";
-                    label: Tokens.rtl ? "العرض بالنقاط" : "Width in points";
-                    place: 33;
-                    enabled: root.enabled && root.kind != 6;
-                    text: "144";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
+                if root.making: DesignEntry {
+                    x: root.across(0px, self.width);
+                    y: root.bottom + 9px;
+                    width: root.wide ? root.inner - root.place-width - add.width - 24px : root.inner;
+                    label: Tokens.rtl ? "الإعدادات" : "Options";
+                    Across {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 28px;
+                        spacing: 14px;
+                        DesignToggle {
+                            label: Tokens.rtl ? "مطلوب" : "Required";
+                            enabled: root.enabled;
+                            checked <=> Forms.design-required;
+                            toggled => { root.forget(); }
+                            reveal => { root.show-entry(self.absolute-position.y); }
+                        }
+                        DesignToggle {
+                            label: Tokens.rtl ? "للقراءة فقط" : "Read-only";
+                            enabled: root.enabled;
+                            checked <=> Forms.design-read-only;
+                            toggled => { root.forget(); }
+                            reveal => { root.show-entry(self.absolute-position.y); }
+                        }
+                        if root.kind == 0: DesignToggle {
+                            label: Tokens.rtl ? "عدة أسطر" : "Several lines";
+                            enabled: root.enabled;
+                            checked <=> Forms.design-multiline;
+                            toggled => { root.forget(); }
+                            reveal => { root.show-entry(self.absolute-position.y); }
+                        }
+                        if root.kind == 8: DesignToggle {
+                            label: Tokens.rtl ? "عدة خيارات" : "Several choices";
+                            enabled: root.enabled;
+                            checked <=> Forms.design-multiple;
+                            toggled => { root.forget(); }
+                            reveal => { root.show-entry(self.absolute-position.y); }
+                        }
+                        if root.kind == 2: DesignToggle {
+                            label: Tokens.rtl ? "السماح بنص آخر" : "Allow other text";
+                            enabled: root.enabled;
+                            checked <=> Forms.design-editable;
+                            toggled => { root.forget(); }
+                            reveal => { root.show-entry(self.absolute-position.y); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
                 }
-                how-high := DesignPlace {
-                    index: 3;
-                    tag: root.tag;
-                    cell: root.cell;
-                    letter: Tokens.rtl ? "ارتفاع" : "H";
-                    label: Tokens.rtl ? "الارتفاع بالنقاط" : "Height in points";
-                    place: 34;
-                    enabled: root.enabled && root.kind != 6;
-                    text: "24";
-                    edited => { root.forget(); }
-                    accepted => { root.submit(); }
+                DesignEntry {
+                    visible: root.kind != 6;
+                    x: root.across(root.wide ? root.inner - root.place-width - add.width - 12px : 0px, self.width);
+                    y: root.place-y;
+                    width: root.place-width;
+                    label: Tokens.rtl ? "الموضع والحجم (نقطة)" : "Position & size (pt)";
+                    DesignPlace {
+                        index: 0;
+                        tag: root.tag;
+                        cell: root.cell;
+                        letter: Tokens.rtl ? "يسار" : "L";
+                        label: Tokens.rtl ? "المسافة من اليسار بالنقاط" : "Left in points";
+                        place: 17;
+                        enabled: root.enabled && root.kind != 6;
+                        text <=> Forms.design-left;
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
+                    }
+                    DesignPlace {
+                        index: 1;
+                        tag: root.tag;
+                        cell: root.cell;
+                        letter: Tokens.rtl ? "أعلى" : "T";
+                        label: Tokens.rtl ? "المسافة من الأعلى بالنقاط" : "Top in points";
+                        place: 32;
+                        enabled: root.enabled && root.kind != 6;
+                        text <=> Forms.design-top;
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
+                    }
+                    DesignPlace {
+                        index: 2;
+                        tag: root.tag;
+                        cell: root.cell;
+                        letter: Tokens.rtl ? "عرض" : "W";
+                        label: Tokens.rtl ? "العرض بالنقاط" : "Width in points";
+                        place: 33;
+                        enabled: root.enabled && root.kind != 6;
+                        text <=> Forms.design-width;
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
+                    }
+                    DesignPlace {
+                        index: 3;
+                        tag: root.tag;
+                        cell: root.cell;
+                        letter: Tokens.rtl ? "ارتفاع" : "H";
+                        label: Tokens.rtl ? "الارتفاع بالنقاط" : "Height in points";
+                        place: 34;
+                        enabled: root.enabled && root.kind != 6;
+                        text <=> Forms.design-height;
+                        edited => { root.forget(); }
+                        accepted => { root.submit(); }
+                        reveal => { root.show-entry(self.absolute-position.y); }
+                    }
                 }
-            }
-            add := DesignButton {
-                x: root.across(root.inner - self.width, self.width);
-                y: root.button-y;
-                icon: root.kind == 6 ? EditIcons.delete : root.kind == 5 ? FormIcons.move : FormIcons.add;
-                label: root.kind == 6 ? (Tokens.rtl ? "حذف" : "Remove")
-                    : root.kind == 5 ? (Tokens.rtl ? "نقل" : "Move")
-                    : (Tokens.rtl ? "إضافة حقل" : "Add field");
-                enabled: root.enabled && name.text != "";
-                clicked => { root.submit(); }
+                add := DesignButton {
+                    x: root.across(root.inner - self.width, self.width);
+                    y: root.button-y;
+                    icon: root.kind == 6 ? EditIcons.delete : root.kind == 5 ? FormIcons.move : FormIcons.add;
+                    label: root.kind == 6 ? (Tokens.rtl ? "حذف" : "Remove")
+                        : root.kind == 5 ? (Tokens.rtl ? "نقل" : "Move")
+                        : (Tokens.rtl ? "إضافة حقل" : "Add field");
+                    enabled: root.enabled && Forms.design-name != "";
+                    clicked => { root.submit(); }
+                    reveal => { root.show(self.absolute-position.y, self.height); }
+                }
             }
         }
     }

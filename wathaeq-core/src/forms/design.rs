@@ -660,13 +660,59 @@ impl<'a> Tree<'a> {
     }
 
     /// The boxes of a radio group that stand for this option.
-    fn buttons(&self, group: usize, option: &str) -> Vec<usize> {
+    fn buttons(&self, limits: Limits, group: usize, option: &str) -> Vec<usize> {
         if self.kind(group) != "radio" {
             return Vec::new();
         }
+        let node = &self.nodes[group];
+        let listed = Reader::new(limits).exports(&node.dict, node.id);
         let mut boxes = self.boxes(group);
-        boxes.retain(|i| on_state(&self.nodes[*i].dict).as_deref() == Some(option.as_bytes()));
+        boxes.retain(|i| match &listed {
+            Some(all) => all
+                .iter()
+                .any(|(id, text)| *id == self.nodes[*i].id && text == option),
+            None => on_state(&self.nodes[*i].dict).as_deref() == Some(option.as_bytes()),
+        });
         boxes
+    }
+
+    /// The options of a radio group that has them in a list, by the order of its buttons. Refused
+    /// when it is not certain which button each of them belongs to.
+    fn listed(&self, doc: &Document, group: usize) -> Result<Option<Listed>> {
+        let mut chain = self.chain(group);
+        if self.kind(group) != "radio" || !chain.any(|n| n.dict.contains_key(b"Opt")) {
+            return Ok(None);
+        }
+        let refused = || Error::FieldDesign(DesignProblem::Refused);
+        let node = &self.nodes[group];
+        let words = Reader::new(doc.limits())
+            .exports(&node.dict, node.id)
+            .ok_or_else(refused)?;
+        let boxes = self.boxes(group);
+        let same = |(i, (id, _)): (&usize, &(ObjId, String))| self.nodes[*i].id == *id;
+        if boxes.len() != words.len() || !boxes.iter().zip(&words).all(same) {
+            return Err(refused());
+        }
+        let states = self.states(&boxes)?;
+        let numbered = (0..).zip(&states).all(|(i, s)| place_in_list(s) == Some(i));
+        let named = |(state, (_, text)): (&Vec<u8>, &(ObjId, String))| state == text.as_bytes();
+        if !numbered && !states.iter().zip(&words).all(named) {
+            return Err(refused());
+        }
+        let list = array(&node.dict, b"Opt", doc.limits().max_depth)?;
+        Ok(Some(Listed { list, numbered }))
+    }
+
+    /// The names of the states in which these buttons are on. Refused when one has none, or the
+    /// same as another.
+    fn states(&self, boxes: &[usize]) -> Result<Vec<Vec<u8>>> {
+        let states: Option<Vec<_>> = boxes
+            .iter()
+            .map(|i| on_state(&self.nodes[*i].dict))
+            .collect();
+        states
+            .filter(|all| all.iter().collect::<HashSet<_>>().len() == all.len())
+            .ok_or(Error::FieldDesign(DesignProblem::Refused))
     }
 
     /// What the log is told about a field that is there.
@@ -687,6 +733,28 @@ impl<'a> Tree<'a> {
             max_len: kind == "text" && self.chain(at).any(|n| n.dict.contains_key(b"MaxLen")),
         }
     }
+}
+
+/// The options of a radio group in a list.
+struct Listed {
+    list: Vec<V>,
+    /// The states of the buttons have the numbers of their places in the list for names.
+    /// Otherwise their names are the options themselves.
+    numbered: bool,
+}
+
+/// Give the state in which a button is on another name, in all of its looks.
+fn rename_state(looks: &mut V, was: &[u8], name: &[u8]) -> Result<()> {
+    let V::Dict(states) = looks else {
+        return Ok(());
+    };
+    if was != name && states.iter().any(|(key, _)| key == name) {
+        return Err(DesignProblem::Refused.into());
+    }
+    for (key, _) in states.iter_mut().filter(|(key, _)| key == was) {
+        *key = name.to_vec();
+    }
+    Ok(())
 }
 
 /// Changed objects of one revision.
@@ -859,6 +927,129 @@ impl Sheet<'_> {
         Ok(())
     }
 
+    /// Name the states of these buttons of a radio group after their places. What is chosen, and
+    /// what is chosen at the start, stays the same button.
+    fn number(&self, changes: &mut Changes<'_>, group: usize, boxes: &[usize]) -> Result<()> {
+        let refused = || Error::FieldDesign(DesignProblem::Refused);
+        let nodes = &self.tree.nodes;
+        let states = self.tree.states(boxes)?;
+        let new = |state: &[u8]| {
+            let place = states.iter().position(|s| s == state)?;
+            Some(place.to_string().into_bytes())
+        };
+        if states.iter().all(|s| new(s).as_ref() == Some(s)) {
+            return Ok(());
+        }
+        let node = &nodes[group];
+        let mut dict = changes.load(node.id, &node.dict)?;
+        for key in [&b"V"[..], b"DV"] {
+            let state = match dict.dict_get(key) {
+                Some(V::Name(state)) if state != b"Off" => state,
+                Some(V::Name(_) | V::Null) => continue,
+                None if !self
+                    .tree
+                    .chain(group)
+                    .skip(1)
+                    .any(|n| n.dict.contains_key(key)) =>
+                {
+                    continue
+                }
+                // Not in the group, so it would come to mean another button.
+                _ => return Err(refused()),
+            };
+            let state = new(state).ok_or_else(refused)?;
+            dict.dict_set(key, V::Name(state));
+        }
+        changes.store(node.id, dict);
+        for (place, (button, was)) in boxes.iter().zip(&states).enumerate() {
+            let name = place.to_string().into_bytes();
+            let node = &nodes[*button];
+            let mut dict = changes.load(node.id, &node.dict)?;
+            match dict.dict_get(b"AS") {
+                Some(V::Name(state)) if state == was => {
+                    dict.dict_set(b"AS", V::Name(name.clone()));
+                }
+                Some(V::Name(_)) | None => {}
+                Some(_) => return Err(refused()),
+            }
+            // The looks can be shared with other boxes, so this one gets its own.
+            let looks = node.dict.get::<HDict<'_>>(b"AP").ok_or_else(refused)?;
+            let mut all = convert_dict_preserving_refs(&looks, changes.depth, &[])?;
+            for key in [&b"N"[..], b"R", b"D"] {
+                if let Some(HObject::Dict(states)) = looks.get::<HObject<'_>>(key) {
+                    let mut states = convert_dict_preserving_refs(&states, changes.depth, &[])?;
+                    rename_state(&mut states, was, &name)?;
+                    all.dict_set(key, states);
+                }
+            }
+            dict.dict_set(b"AP", all);
+            changes.store(node.id, dict);
+        }
+        Ok(())
+    }
+
+    /// Take a button that goes out of the list of options of its group.
+    fn unlist(
+        &self,
+        changes: &mut Changes<'_>,
+        group: usize,
+        gone: usize,
+        listed: Listed,
+    ) -> Result<()> {
+        let mut boxes = self.tree.boxes(group);
+        // The group goes with its last button.
+        let Some(place) = boxes.iter().position(|i| *i == gone && boxes.len() > 1) else {
+            return Ok(());
+        };
+        boxes.remove(place);
+        if listed.numbered {
+            self.number(changes, group, &boxes)?;
+        }
+        let mut list = listed.list;
+        list.remove(place);
+        let node = &self.tree.nodes[group];
+        let mut dict = changes.load(node.id, &node.dict)?;
+        dict.dict_set(b"Opt", V::Array(list));
+        changes.store(node.id, dict);
+        Ok(())
+    }
+
+    /// The list of options that a group needs for one more button, and the name of the state of
+    /// that button. Latin options are the names of the states themselves. Other letters are not
+    /// safe in a name, so they are Unicode text in a list and the states are numbers.
+    fn enlist(
+        &self,
+        changes: &mut Changes<'_>,
+        group: usize,
+        option: &str,
+        listed: Option<Listed>,
+    ) -> Result<(Option<Vec<V>>, Vec<u8>)> {
+        let boxes = self.tree.boxes(group);
+        let mut list = match listed {
+            Some(listed) => listed.list,
+            None => {
+                let mut states = boxes.iter().map(|i| on_state(&self.tree.nodes[*i].dict));
+                let latin = |state: Option<Vec<u8>>| state.is_none_or(|s| s.is_ascii());
+                if option.is_ascii() && states.all(latin) {
+                    return Ok((None, option.as_bytes().to_vec()));
+                }
+                let kids = array(&self.tree.nodes[group].dict, b"Kids", changes.depth)?;
+                if kids.len() != boxes.len() {
+                    return Err(DesignProblem::Refused.into());
+                }
+                let states = self.tree.states(&boxes)?.into_iter();
+                let words = states.map(|s| String::from_utf8(s).map(|s| V::text_str(&s)));
+                words
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| Error::FieldDesign(DesignProblem::Refused))?
+            }
+        };
+        self.number(changes, group, &boxes)?;
+        let state = list.len().to_string().into_bytes();
+        list.push(V::text_str(option));
+        Ok((Some(list), state))
+    }
+
     /// Put the object `leaf` into the tree under its full name. Groups are used when they are
     /// there and made when they are not. Returns the last part of the name, and the group.
     fn plant<'n>(
@@ -944,6 +1135,7 @@ impl Design<'_> {
     pub(crate) fn write(
         &self,
         doc: &Document,
+        entries: (usize, &Entries),
         builder: &mut PdfBuilder,
         updates: &mut BTreeMap<u32, V>,
         gens: &mut HashMap<u32, u16>,
@@ -992,7 +1184,7 @@ impl Design<'_> {
         };
         let (done, placed) = match self.tool.settings() {
             Some(design) => self.create(&design, &mut sheet, &mut changes, builder)?,
-            None => self.rearrange(&mut sheet, &mut changes)?,
+            None => self.rearrange(&mut sheet, &mut changes, entries, builder)?,
         };
         self.removed.set(Some(done));
         let Sheet {
@@ -1050,6 +1242,8 @@ impl Design<'_> {
         &self,
         sheet: &mut Sheet<'_>,
         changes: &mut Changes<'_>,
+        entries: (usize, &Entries),
+        builder: &mut PdfBuilder,
     ) -> Result<(Done, Option<usize>)> {
         let missing = || Error::FieldDesign(DesignProblem::Missing);
         let field = sheet.tree.find(self.name)?.ok_or_else(missing)?;
@@ -1057,9 +1251,13 @@ impl Design<'_> {
             return Err(DesignProblem::Group.into());
         }
         let mut done = sheet.tree.done(field);
+        let listed = match &self.tool {
+            FieldTool::RemoveOption(_) => sheet.tree.listed(sheet.doc, field)?,
+            _ => None,
+        };
         let boxes = match &self.tool {
             FieldTool::MoveOption(option) | FieldTool::RemoveOption(option) => {
-                sheet.tree.buttons(field, option)
+                sheet.tree.buttons(sheet.doc.limits(), field, option)
             }
             _ => sheet.tree.boxes(field),
         };
@@ -1074,6 +1272,9 @@ impl Design<'_> {
             FieldTool::RemoveOption(_) => {
                 let (button, _) = sheet.sole(&boxes)?;
                 sheet.settle_choice(changes, field, button)?;
+                if let Some(listed) = listed {
+                    sheet.unlist(changes, field, button, listed)?;
+                }
                 done.removed = sheet.remove(changes, self.page, field, &[button])?;
                 Ok((done, None))
             }
@@ -1084,8 +1285,22 @@ impl Design<'_> {
                 let (moved, pos) = sheet.sole(&boxes)?;
                 let node = &sheet.tree.nodes[moved];
                 let mut widget = changes.load(node.id, &node.dict)?;
-                let (rect, _, _) = self.user_rect(sheet.doc)?;
+                let (rect, w, h) = self.user_rect(sheet.doc)?;
                 widget.dict_set(b"Rect", rect);
+                let was = node.dict.get::<hayro_syntax::object::Rect>(b"Rect");
+                let same = |r: hayro_syntax::object::Rect| {
+                    ((r.x1 - r.x0).abs() - w).abs() < 0.01 && ((r.y1 - r.y0).abs() - h).abs() < 0.01
+                };
+                // Readers stretch the looks of a box to its size, and a circle is round no more.
+                // What another app drew is left to them.
+                let ours = node.dict.get::<HString<'_>>(b"DA");
+                let ours = ours.is_some_and(|da| da.as_bytes() == DA.as_bytes());
+                if ours && !was.is_some_and(same) {
+                    let whole = redraw(sheet.doc, node, (w, h), entries, builder, &mut widget)?;
+                    if !whole {
+                        sheet.form.dict_set(b"NeedAppearances", V::Bool(true));
+                    }
+                }
                 changes.store(node.id, widget);
                 Ok((done, Some(pos)))
             }
@@ -1158,6 +1373,13 @@ impl Design<'_> {
         let id = builder.try_alloc_id()?;
         let (last, above) = sheet.plant(changes, builder, self.name, id)?;
         button.dict_set(b"Parent", V::obj_ref(id));
+        let list = match &design.shape {
+            FieldShape::Radio { option } if !option.is_ascii() => {
+                name_button(&mut button, b"0");
+                Some(V::Array(vec![V::text_str(option)]))
+            }
+            _ => None,
+        };
         let first = builder.try_add_object(button)?;
         let mut group = V::Dict(vec![
             (b"FT".to_vec(), V::name(b"Btn")),
@@ -1167,6 +1389,9 @@ impl Design<'_> {
             (b"V".to_vec(), V::name(b"Off")),
             (b"Kids".to_vec(), V::Array(vec![V::obj_ref(first)])),
         ]);
+        if let Some(list) = list {
+            group.dict_set(b"Opt", list);
+        }
         if let Some(above) = above {
             group.dict_set(b"Parent", above);
         }
@@ -1192,19 +1417,21 @@ impl Design<'_> {
         if tree.kind(group) != "radio" || is_box(&node.dict) {
             return Err(DesignProblem::Taken.into());
         }
-        if !tree.buttons(group, option).is_empty() {
+        let listed = tree.listed(sheet.doc, group)?;
+        if !tree.buttons(sheet.doc.limits(), group, option).is_empty() {
             return Err(DesignProblem::OptionTaken.into());
         }
-        // Such a group names its options in a list, by the order of its buttons.
-        if tree.chain(group).any(|n| n.dict.contains_key(b"Opt")) {
-            return Err(DesignProblem::Refused.into());
-        }
+        let (list, state) = sheet.enlist(changes, group, option, listed)?;
+        name_button(&mut button, &state);
         button.dict_set(b"Parent", V::Ref(node.id.0, node.id.1));
         let id = builder.try_add_object(button)?;
         let mut dict = changes.load(node.id, &node.dict)?;
         let mut kids = array(&node.dict, b"Kids", changes.depth)?;
         kids.push(V::obj_ref(id));
         dict.dict_set(b"Kids", V::Array(kids));
+        if let Some(list) = list {
+            dict.dict_set(b"Opt", V::Array(list));
+        }
         let kept = tree.flags(group) & !(REQUIRED | READ_ONLY);
         let asked = design.flags() & (REQUIRED | READ_ONLY);
         dict.dict_set(b"Ff", V::Int(kept | asked));
@@ -1425,6 +1652,87 @@ impl Design<'_> {
     }
 }
 const DA: &str = "/WathHelv 0 Tf 0 g";
+
+/// Name the state in which a new button is on.
+fn name_button(button: &mut V, name: &[u8]) {
+    let looks = button.dict_get(b"AP").and_then(|ap| ap.dict_get(b"N"));
+    let Some(V::Dict(mut states)) = looks.cloned() else {
+        return;
+    };
+    for (key, _) in states.iter_mut().filter(|(key, _)| key != b"Off") {
+        *key = name.to_vec();
+    }
+    button.dict_set(b"AP", V::Dict(vec![(b"N".to_vec(), V::Dict(states))]));
+}
+
+/// Draw one of our own boxes for another size, with the value it has now. False when letters are
+/// missing here, which other apps are asked to draw then.
+fn redraw(
+    doc: &Document,
+    node: &Node<'_>,
+    (w, h): (f64, f64),
+    (source, entries): (usize, &Entries),
+    builder: &mut PdfBuilder,
+    widget: &mut V,
+) -> Result<bool> {
+    let form = read_form(doc);
+    let field = form
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.widgets.iter().any(|w| w.id == node.id));
+    let radio = field.is_some_and(|(_, f)| f.kind == FieldKind::Radio);
+    let look = frame(&node.dict, [0., 0., w, h], radio)?;
+    let bare = |style: &Style| button_appearance(&look, FieldKind::CheckBox, style, false);
+    // A place for a signature has nothing in it yet.
+    let Some((index, field)) = field else {
+        let drawn = builder.try_add_object(bare(&read_style(DA.as_bytes())))?;
+        widget.dict_set(b"AP", V::Dict(vec![(b"N".to_vec(), V::obj_ref(drawn))]));
+        return Ok(true);
+    };
+    let style = read_style(&field.da);
+    let value = entries.values.get(&(source, index)).unwrap_or(&field.value);
+    let bytes = entries.font.as_deref().unwrap_or(ARABIC_FONT);
+    let mut fonts = Fonts::new(doc, bytes);
+    let drawn = match value {
+        FieldValue::On(_) => {
+            let state = on_state(&node.dict).unwrap_or_else(|| b"Yes".to_vec());
+            let mut states = Vec::new();
+            for (name, on) in [(b"Off".to_vec(), false), (state, true)] {
+                let drawn = button_appearance(&look, field.kind, &style, on);
+                states.push((name, V::obj_ref(builder.try_add_object(drawn)?)));
+            }
+            widget.dict_set(b"AP", V::Dict(vec![(b"N".to_vec(), V::Dict(states))]));
+            return Ok(true);
+        }
+        FieldValue::Text(text) => {
+            let shown = settled(&field.format, text).map_or_else(|_| text.clone(), |pair| pair.1);
+            if shown.trim().is_empty() {
+                Ok((bare(&style), None))
+            } else {
+                text_appearance(&look, field, &style, &shown, &mut fonts, builder)
+                    .map(|drawn| (drawn, None))
+            }
+        }
+        FieldValue::Items(items) => {
+            list_appearance(&look, field, &style, items, &mut fonts, builder)
+                .map(|(drawn, top)| (drawn, Some(top)))
+        }
+    };
+    let (drawn, top, whole) = match drawn {
+        Ok((drawn, top)) => (drawn, top, !fonts.gaps),
+        Err(Error::NoTextWriting) => (bare(&style), None, false),
+        Err(error) => return Err(error),
+    };
+    if let Some(font) = fonts.embedded.take() {
+        font.finish(builder)?;
+    }
+    if let Some(top) = top {
+        widget.dict_set(b"TI", V::Int(top as i64));
+    }
+    let drawn = builder.try_add_object(drawn)?;
+    widget.dict_set(b"AP", V::Dict(vec![(b"N".to_vec(), V::obj_ref(drawn))]));
+    Ok(whole)
+}
 
 #[cfg(test)]
 mod tests {

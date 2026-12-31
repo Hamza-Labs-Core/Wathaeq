@@ -1363,7 +1363,8 @@ pub(crate) fn apply_to_source(
         &mut gens,
     )?;
     if let Some(d) = design {
-        d.write(doc, &mut builder, &mut updates, &mut gens)?;
+        let entries = (source, &marks.entries);
+        d.write(doc, entries, &mut builder, &mut updates, &mut gens)?;
     }
     if source == 0 && !marks.files.is_empty() {
         attachments::write_tree(doc, marks, &mut builder, &mut updates)?;

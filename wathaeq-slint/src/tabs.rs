@@ -1569,7 +1569,7 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     forms.set_note("".into());
     forms.set_focused(-1);
     forms.set_menu(false);
-    forms.set_problem("".into());
+    crate::forms::reset_design(win);
     forms.set_version(forms.get_version().wrapping_add(1));
     let layout = win.global::<PageLayout>();
     let place = view.unwrap_or(View {

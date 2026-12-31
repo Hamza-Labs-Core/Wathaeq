@@ -2606,6 +2606,8 @@ export component WathaeqViewer inherits Rectangle {
 
         if Forms.designing && Markup.available && !root.organize-mode && root.pages > 0: FormDesigner {
             enabled: !root.update-installing;
+            // Without the toolbar.
+            room: root.height - 48px;
             closed => { keys.focus(); }
         }
         if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {

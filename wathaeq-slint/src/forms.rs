@@ -357,6 +357,28 @@ fn place_from(text: &str) -> Option<Rect> {
     }
 }
 
+/// What was asked for in the designer belongs to the last document, and so does what was wrong.
+pub(crate) fn reset_design(win: &ViewerWindow) {
+    let ui = win.global::<Forms>();
+    ui.set_problem("".into());
+    ui.set_at_design(false);
+    ui.set_design_kind(0);
+    ui.set_design_name("".into());
+    ui.set_design_about("".into());
+    ui.set_design_choices("".into());
+    ui.set_design_option("".into());
+    ui.set_design_limit("".into());
+    ui.set_design_left("36".into());
+    ui.set_design_top("36".into());
+    ui.set_design_width("144".into());
+    ui.set_design_height("24".into());
+    ui.set_design_required(false);
+    ui.set_design_read_only(false);
+    ui.set_design_multiline(false);
+    ui.set_design_multiple(false);
+    ui.set_design_editable(false);
+}
+
 /// What the designer asks for, from the number of its tool. `None` for a number it does not have.
 fn design_tool(
     ui: &Forms<'_>,
