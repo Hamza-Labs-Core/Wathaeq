@@ -106,7 +106,7 @@ fn line<'a>(log: &'a str, wanted: &[&str]) -> &'a str {
     first
 }
 
-const SECRETS: [&str; 12] = [
+const CANARIES: [&str; 12] = [
     "patientCanary",
     "diagnosisCanary",
     "descriptionCanary",
@@ -123,11 +123,11 @@ const SECRETS: [&str; 12] = [
 
 fn assert_private(log: &str) {
     assert!(!log.is_empty());
-    for secret in SECRETS {
-        assert!(!log.contains(secret), "{secret} in\n{log}");
+    for canary in CANARIES {
+        assert!(!log.contains(canary), "{canary} in\n{log}");
         // Not in the way Rust writes other letters either.
-        let escaped: String = secret.chars().flat_map(char::escape_unicode).collect();
-        assert!(!log.contains(&escaped), "{secret} in\n{log}");
+        let escaped: String = canary.chars().flat_map(char::escape_unicode).collect();
+        assert!(!log.contains(&escaped), "{canary} in\n{log}");
     }
 }
 

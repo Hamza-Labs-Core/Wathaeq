@@ -735,6 +735,411 @@ fn removing_a_group_keeps_changes_to_the_comments_after_it() {
     }
 }
 
+// ---- Radio buttons that name their options in a list ------------------------------------------
+
+/// What a radio group holds, by the order of its buttons.
+#[derive(Debug, PartialEq)]
+struct Group {
+    /// The list of options, when it has one.
+    list: Option<Vec<String>>,
+    value: Option<String>,
+    start: Option<String>,
+    /// The name of the state in which each button is on, and the state it is in.
+    states: Vec<(String, String)>,
+}
+
+/// The first radio group in a file. It is the first field, or the first one inside it.
+fn radio_group(bytes: &[u8]) -> Group {
+    fn read(group: &Dict<'_>) -> Group {
+        let name = |d: &Dict<'_>, key: &[u8]| {
+            d.get::<Name<'_>>(key)
+                .map(|n| String::from_utf8(n.as_ref().to_vec()).unwrap())
+        };
+        let list = group.get::<Array<'_>>(b"Opt").map(|a| {
+            let words: Vec<_> = a
+                .iter::<PdfString<'_>>()
+                .map(|s| {
+                    let text = decode_pdf_string(s.as_bytes());
+                    // Letters that are not Latin are UTF-16 with a mark in front.
+                    assert_eq!(!text.is_ascii(), s.as_bytes().starts_with(&[0xFE, 0xFF]));
+                    text
+                })
+                .collect();
+            assert_eq!(words.len(), a.raw_iter().count());
+            words
+        });
+        let kids = group.get::<Array<'_>>(b"Kids").unwrap();
+        let states = kids.iter::<Dict<'_>>().map(|kid| {
+            let looks = kid.get::<Dict<'_>>(b"AP").unwrap();
+            let normal = looks.get::<Dict<'_>>(b"N").unwrap();
+            let on = |d: &Dict<'_>| {
+                let mut all = d.keys().map(|k| k.as_ref().to_vec());
+                let on = all.find(|k| k != b"Off").unwrap();
+                String::from_utf8(on).unwrap()
+            };
+            if let Some(down) = looks.get::<Dict<'_>>(b"D") {
+                assert_eq!(on(&down), on(&normal));
+            }
+            (on(&normal), name(&kid, b"AS").unwrap())
+        });
+        Group {
+            list,
+            value: name(group, b"V"),
+            start: name(group, b"DV"),
+            states: states.collect(),
+        }
+    }
+    first_field(bytes, |field| {
+        if field.contains_key(b"FT") {
+            read(field)
+        } else {
+            let kids = field.get::<Array<'_>>(b"Kids").unwrap();
+            read(&kids.iter::<Dict<'_>>().next().unwrap())
+        }
+    })
+}
+
+/// `on` has the name of the state of each button and whether it is on.
+fn states(on: &[(&str, bool)]) -> Vec<(String, String)> {
+    on.iter()
+        .map(|(name, on)| {
+            (
+                name.to_string(),
+                if *on { *name } else { "Off" }.to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The group `paint.colour` of another app, with these states. `above` is in the group of fields
+/// around it, and `own` in the radio group itself.
+fn painted(above: &str, own: &str, names: &[&str], chosen: &str) -> Vec<u8> {
+    let first = 7;
+    let kids: String = (0..names.len())
+        .map(|i| format!("{} 0 R ", first + 2 * i))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{kids}] >>"),
+        format!("<< /T (paint) {above} /Kids [5 0 R] >>"),
+        format!("<< /FT /Btn /Ff 49152 /T (colour) /Parent 4 0 R {own} /Kids [{kids}] >>"),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream"
+            .into(),
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let (looks, y) = (first + 2 * i + 1, 10 + 30 * i);
+        let state = if *name == chosen { *name } else { "Off" };
+        objects.push(format!(
+            "<< /Type /Annot /Subtype /Widget /Parent 5 0 R /P 3 0 R /AS /{state} \
+             /Rect [10 {y} 30 {}] /AP << /N {looks} 0 R /D << /Off 6 0 R /{name} 6 0 R >> >> >>",
+            y + 20
+        ));
+        // The looks can be an object of their own.
+        objects.push(format!("<< /{name} 6 0 R /Off 6 0 R >>"));
+    }
+    pdf(&objects)
+}
+
+/// Red, green and blue in Arabic, as a file holds them.
+const COLOURS: &str = "[<FEFF0623062D06450631> (Green) <FEFF0623063206310642>]";
+const RED: &str = "أحمر";
+const BLUE: &str = "أزرق";
+
+fn remove_option(edit: &mut EditSession, name: &str, option: &str) {
+    let tool = FieldTool::RemoveOption(option.into());
+    edit.design_field(0, name, tool, at(0., 0.), false).unwrap();
+}
+
+#[test]
+fn options_in_arabic_are_a_list_of_unicode_text() {
+    let mut edit = blank(1);
+    let options = ["نقدًا", "Card", "تحويل مصرفي"];
+    for (i, option) in options.iter().enumerate() {
+        make(
+            &mut edit,
+            0,
+            "pay",
+            button(option),
+            at(10., 10. + 30. * i as f32),
+        );
+    }
+    let bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let mut wanted = Group {
+        list: Some(words(&options)),
+        value: Some("Off".into()),
+        start: None,
+        // Readers have to find these names, so they are plain numbers.
+        states: states(&[("0", false), ("1", false), ("2", false)]),
+    };
+    assert_eq!(radio_group(&bytes), wanted);
+    let shown: Vec<_> = field(&edit.form(), "pay")
+        .widgets
+        .iter()
+        .map(|w| w.option.clone())
+        .collect();
+    assert_eq!(shown, options);
+
+    choose(&mut edit, "pay", "تحويل مصرفي");
+    wanted.value = Some("2".into());
+    wanted.states = states(&[("0", false), ("1", false), ("2", true)]);
+    for mode in MODES {
+        let bytes = edit.save_bytes(mode).unwrap();
+        assert_eq!(radio_group(&bytes), wanted);
+        let mut again = open(&bytes);
+        assert_eq!(chosen(&again.form(), "pay").as_deref(), Some("تحويل مصرفي"));
+        choose(&mut again, "pay", "نقدًا");
+        let bytes = again.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(radio_group(&bytes).value.as_deref(), Some("0"));
+        assert_eq!(chosen(&open(&bytes).form(), "pay").as_deref(), Some("نقدًا"));
+    }
+    // The words of a button are its name here too.
+    for option in options {
+        let tool = FieldTool::Field(button(option));
+        assert_eq!(
+            refused(&mut edit, 0, "pay", tool),
+            DesignProblem::OptionTaken
+        );
+    }
+}
+
+#[test]
+fn an_arabic_option_joins_a_group_with_latin_ones() {
+    let mut edit = blank(1);
+    // An option can look like the number of another button.
+    for (i, option) in ["1", "Large"].iter().enumerate() {
+        make(
+            &mut edit,
+            0,
+            "size",
+            button(option),
+            at(10., 10. + 30. * i as f32),
+        );
+    }
+    choose(&mut edit, "size", "Large");
+    let before = radio_group(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    // Latin options stay the names of the states.
+    assert_eq!(before.list, None);
+    assert_eq!(before.states, states(&[("1", false), ("Large", true)]));
+
+    make(&mut edit, 0, "size", button("كبير جدًا"), at(10., 100.));
+    let after = Group {
+        list: Some(words(&["1", "Large", "كبير جدًا"])),
+        value: Some("1".into()),
+        start: None,
+        states: states(&[("0", false), ("1", true), ("2", false)]),
+    };
+    for mode in MODES {
+        let bytes = edit.save_bytes(mode).unwrap();
+        assert_eq!(radio_group(&bytes), after);
+        assert_eq!(
+            chosen(&open(&bytes).form(), "size").as_deref(),
+            Some("Large")
+        );
+    }
+    edit.undo();
+    let bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert_eq!(radio_group(&bytes), before);
+    edit.redo();
+    for option in ["1", "كبير جدًا", "Large"] {
+        choose(&mut edit, "size", option);
+        assert_eq!(chosen(&edit.form(), "size").as_deref(), Some(option));
+    }
+}
+
+#[test]
+fn a_list_of_options_follows_the_buttons_that_stay() {
+    let own = format!("/Opt {COLOURS} /V /2 /DV /1");
+    let bytes = painted("", &own, &["0", "1", "2"], "2");
+    let list = [RED, "Green", BLUE];
+    let start = open(&bytes);
+    let form = start.form();
+    let group = field(&form, "colour");
+    let shown: Vec<_> = group.widgets.iter().map(|w| w.option.clone()).collect();
+    assert_eq!(shown, list);
+    assert_eq!(chosen(&form, "colour").as_deref(), Some(BLUE));
+
+    // Which one goes, and what the group and its starting value are then.
+    for (gone, value, begin, on) in [
+        (0, Some(BLUE), Some("Green"), [false, true]),
+        (1, Some(BLUE), None, [false, true]),
+        (2, None, Some("Green"), [false, false]),
+    ] {
+        let mut left = list.to_vec();
+        left.remove(gone);
+        let state = |option: Option<&str>| {
+            option.map(|o| left.iter().position(|l| *l == o).unwrap().to_string())
+        };
+        let wanted = Group {
+            list: Some(words(&left)),
+            value: state(value).or(Some("Off".into())),
+            start: state(begin),
+            states: states(&[("0", on[0]), ("1", on[1])]),
+        };
+        let mut edit = open(&bytes);
+        remove_option(&mut edit, "paint.colour", list[gone]);
+        for mode in MODES {
+            let saved = edit.save_bytes(mode).unwrap();
+            assert_eq!(tree(&saved), names(&[("paint.colour", 2)]));
+            assert_eq!(radio_group(&saved), wanted, "without {gone}");
+            let mut again = open(&saved);
+            assert_eq!(chosen(&again.form(), "colour").as_deref(), value);
+            if begin.is_some() {
+                assert!(again.clear_form(&font()).unwrap());
+                assert_eq!(chosen(&again.form(), "colour").as_deref(), begin);
+            }
+        }
+        edit.undo();
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(radio_group(&saved), radio_group(&bytes));
+    }
+}
+
+#[test]
+fn a_list_can_say_what_the_states_say() {
+    let own = "/Opt [(Red) (Green) (Blue)] /V /Blue /DV /Red";
+    let bytes = painted("", own, &["Red", "Green", "Blue"], "Blue");
+    let mut edit = open(&bytes);
+    remove_option(&mut edit, "paint.colour", "Green");
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let left = Group {
+        list: Some(words(&["Red", "Blue"])),
+        value: Some("Blue".into()),
+        start: Some("Red".into()),
+        states: states(&[("Red", false), ("Blue", true)]),
+    };
+    assert_eq!(radio_group(&saved), left);
+    // Another button gets a number, so the others do too.
+    make(&mut edit, 0, "paint.colour", button("أسود"), at(200., 10.));
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let more = Group {
+        list: Some(words(&["Red", "Blue", "أسود"])),
+        value: Some("1".into()),
+        start: Some("0".into()),
+        states: states(&[("0", false), ("1", true), ("2", false)]),
+    };
+    assert_eq!(radio_group(&saved), more);
+    assert_eq!(
+        chosen(&open(&saved).form(), "colour").as_deref(),
+        Some("Blue")
+    );
+}
+
+#[test]
+fn a_list_that_does_not_fit_its_buttons_is_left_alone() {
+    let numbers = ["0", "1", "2"];
+    let list = format!("/Opt {COLOURS}");
+    for (above, own, on) in [
+        // Too few, and too many.
+        ("", "/Opt [(Red) (Green)]", numbers),
+        ("", "/Opt [(Red) (Green) (Blue) (Black)]", numbers),
+        // It belongs to all fields of the group around.
+        (list.as_str(), "", numbers),
+        // Names that are neither places in the list nor what the list says.
+        ("", list.as_str(), ["a", "b", "c"]),
+        ("", list.as_str(), ["1", "0", "2"]),
+        // Not a list of texts.
+        ("", "/Opt [(Red) 5 (Blue)]", numbers),
+        ("", "/Opt [(Red) [(g) (Green)] (Blue)]", numbers),
+        ("", "/Opt (Red)", numbers),
+    ] {
+        let bytes = painted(above, own, &on, on[2]);
+        let mut edit = open(&bytes);
+        let shown: Vec<_> = field(&edit.form(), "colour")
+            .widgets
+            .iter()
+            .map(|w| w.option.clone())
+            .collect();
+        for option in ["Red", RED, on[0], shown[0].as_str(), "Purple"] {
+            let tool = FieldTool::RemoveOption(option.into());
+            let why = refused(&mut edit, 0, "paint.colour", tool);
+            assert_eq!(why, DesignProblem::Refused, "{own} {option}");
+        }
+        for option in ["Purple", "بنفسجي"] {
+            let tool = FieldTool::Field(button(option));
+            let why = refused(&mut edit, 0, "paint.colour", tool);
+            assert_eq!(why, DesignProblem::Refused, "{own} {option}");
+        }
+        // As a whole it can go.
+        edit.design_field(0, "paint.colour", FieldTool::Remove, at(0., 0.), false)
+            .unwrap();
+        assert!(edit.form().fields.is_empty());
+    }
+    // A list that is too short says nothing about any button.
+    let bytes = painted("", "/Opt [(Red) (Green)]", &numbers, "2");
+    let form = open(&bytes).form();
+    assert_eq!(chosen(&form, "colour").as_deref(), Some("2"));
+}
+
+#[test]
+fn a_value_from_outside_the_group_is_not_turned_into_another() {
+    // The buttons would get other names, and the value above them would then mean another one.
+    let own = format!("/Opt {COLOURS}");
+    let bytes = painted("/V /2", &own, &["0", "1", "2"], "2");
+    let tool = FieldTool::RemoveOption(RED.into());
+    let why = refused(&mut open(&bytes), 0, "paint.colour", tool);
+    assert_eq!(why, DesignProblem::Refused);
+
+    let bytes = painted("/DV /Red", "", &["Red", "Green"], "Red");
+    let tool = FieldTool::Field(button("أزرق"));
+    let why = refused(&mut open(&bytes), 0, "paint.colour", tool);
+    assert_eq!(why, DesignProblem::Refused);
+}
+
+#[test]
+fn data_files_have_the_words_of_the_options() {
+    let own = format!("/Opt {COLOURS} /V /Off");
+    let empty = painted("", &own, &["0", "1", "2"], "");
+    let mut full = open(&empty);
+    choose(&mut full, "colour", RED);
+    let in_hex = "<FEFF0623062D06450631>";
+    for (format, words) in [
+        (Format::Xfdf, "<value>أحمر</value>"),
+        (Format::Fdf, in_hex),
+        (Format::Csv, "\"أحمر\""),
+    ] {
+        let data = export(&full, format).unwrap();
+        let shown = String::from_utf8(data.clone()).unwrap();
+        assert!(shown.contains(words), "{shown}");
+        if format == Format::Csv {
+            continue;
+        }
+        let mut copy = open(&empty);
+        let report = import(&mut copy, &data, &font()).unwrap();
+        assert_eq!((report.changed, report.rejected), (1, vec![]));
+        assert_eq!(chosen(&copy.form(), "colour").as_deref(), Some(RED));
+        let bytes = copy.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(radio_group(&bytes).value.as_deref(), Some("0"));
+    }
+    // Other apps write the name of the state.
+    let data = String::from_utf8(export(&full, Format::Fdf).unwrap()).unwrap();
+    for (value, now) in [
+        ("/2", Some(BLUE)),
+        ("(Green)", Some("Green")),
+        ("(No)", None),
+    ] {
+        let mut copy = open(&empty);
+        let report = import(&mut copy, data.replace(in_hex, value).as_bytes(), &font()).unwrap();
+        assert_eq!(report.changed, usize::from(now.is_some()));
+        assert_eq!(chosen(&copy.form(), "colour").as_deref(), now);
+    }
+
+    // The words of one button can be the state of another.
+    let mut edit = blank(1);
+    for (i, option) in ["1", "اثنان"].iter().enumerate() {
+        let place = at(10., 10. + 30. * i as f32);
+        make(&mut edit, 0, "count", button(option), place);
+    }
+    let empty = edit.save_bytes(SaveMode::Compact).unwrap();
+    choose(&mut edit, "count", "1");
+    for format in [Format::Xfdf, Format::Fdf] {
+        let data = export(&edit, format).unwrap();
+        let mut copy = open(&empty);
+        import(&mut copy, &data, &font()).unwrap();
+        assert_eq!(chosen(&copy.form(), "count").as_deref(), Some("1"));
+    }
+}
+
 // ---- Lists ------------------------------------------------------------------------------------
 
 #[test]
@@ -1065,6 +1470,195 @@ fn settings_that_do_not_fit_are_refused() {
         at(10., 10.),
     );
     assert_eq!(field(&edit.form(), "x").max_len, Some(MAX_FIELD_TEXT));
+}
+
+// ---- The looks of a box at another size -------------------------------------------------------
+
+/// The looks of the boxes on the first page: the size each is drawn for, and what is drawn.
+fn looks(bytes: &[u8]) -> Vec<([f64; 2], String)> {
+    let doc = Document::open(bytes.to_vec(), Limits::standalone()).unwrap();
+    let page = doc.raw_pdf().pages()[0].raw();
+    let annots = page.get::<Array<'_>>(b"Annots").unwrap();
+    let mut out = Vec::new();
+    for widget in annots.iter::<Dict<'_>>() {
+        let all = widget.get::<Dict<'_>>(b"AP").unwrap();
+        let streams: Vec<Stream<'_>> = match all.get::<Stream<'_>>(b"N") {
+            Some(one) => vec![one],
+            None => {
+                let states = all.get::<Dict<'_>>(b"N").unwrap();
+                let each = states.keys().map(|k| states.get(k.as_ref()).unwrap());
+                each.collect()
+            }
+        };
+        for stream in streams {
+            let r = stream
+                .dict()
+                .get::<hayro_syntax::object::Rect>(b"BBox")
+                .unwrap();
+            assert!(r.x0.abs() < 0.001 && r.y0.abs() < 0.001);
+            let drawn = String::from_utf8_lossy(&stream.decoded().unwrap()).into_owned();
+            out.push(([r.x1, r.y1], drawn));
+        }
+    }
+    out
+}
+
+fn is_size(size: [f64; 2], w: f64, h: f64) -> bool {
+    (size[0] - w).abs() < 0.01 && (size[1] - h).abs() < 0.01
+}
+
+/// Left, bottom, right and top of all curves that are drawn.
+fn round_part(drawn: &str) -> [f64; 4] {
+    let words: Vec<&str> = drawn.split_ascii_whitespace().collect();
+    let mut edge = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let curves = words.iter().enumerate().filter(|(_, w)| **w == "c");
+    for (i, _) in curves {
+        let x: f64 = words[i - 2].parse().unwrap();
+        let y: f64 = words[i - 1].parse().unwrap();
+        edge = [
+            edge[0].min(x),
+            edge[1].min(y),
+            edge[2].max(x),
+            edge[3].max(y),
+        ];
+    }
+    edge
+}
+
+#[test]
+fn a_box_is_drawn_again_for_its_new_size() {
+    let tall = Rect {
+        x: 50.,
+        y: 50.,
+        w: 200.,
+        h: 60.,
+    };
+    let several = FieldDesign::new(FieldShape::Text { multiline: true });
+    let tick = FieldDesign::new(FieldShape::Tick);
+    let date = FieldDesign::new(FieldShape::Date);
+    let sign = FieldDesign::new(FieldShape::Signature);
+    let days = list(&["Sunday", "Monday", "Tuesday"], true);
+    let cases = [
+        (plain(), Some(text("hello")), "(hello) Tj"),
+        (plain(), Some(text("سارة")), "Tj"),
+        (plain(), None, ""),
+        (several, Some(text("one\ntwo")), "(two) Tj"),
+        (tick, Some(FieldValue::On(Some(0))), " f Q"),
+        (date, Some(text("2027-03-25")), "(2027-03-25) Tj"),
+        (days, Some(FieldValue::Items(vec![1])), "(Sunday) Tj"),
+        (combo(&["Amman"], false), Some(text("Amman")), "(Amman) Tj"),
+        (sign, None, ""),
+    ];
+    for (design, value, shows) in cases {
+        // The value was just entered, or it is in the file.
+        for saved in [false, true] {
+            let what = format!("{:?} {saved}", design.shape);
+            let mut edit = blank(1);
+            make(&mut edit, 0, "box", design.clone(), at(10., 10.));
+            if let Some(value) = &value {
+                assert_eq!(fill(&mut edit, "box", value.clone()), Ok(true), "{what}");
+            }
+            if saved {
+                edit = open(&edit.save_bytes(SaveMode::Compact).unwrap());
+            }
+            let before = edit.form();
+            edit.design_field(0, "box", FieldTool::Move, tall, false)
+                .unwrap();
+            for (f, g) in before.fields.iter().zip(&edit.form().fields) {
+                assert_eq!((&f.text, f.on, &f.items), (&g.text, g.on, &g.items));
+            }
+            for mode in MODES {
+                let all = looks(&edit.save_bytes(mode).unwrap());
+                assert!(!all.is_empty());
+                for (size, drawn) in &all {
+                    assert!(is_size(*size, 200., 60.), "{what}: {size:?}");
+                    // A line of one point all around.
+                    let line = "0.500 0.500 199.000 59.000 re";
+                    assert!(drawn.contains(line), "{what}: {drawn}");
+                }
+                assert!(all.iter().any(|(_, d)| d.contains(shows)), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_radio_button_stays_round_at_any_size() {
+    for options in [["One", "Two"], ["واحد", "اثنان"]] {
+        for saved in [false, true] {
+            let mut edit = blank(1);
+            for (i, option) in options.iter().enumerate() {
+                let place = Rect {
+                    w: 16.,
+                    h: 16.,
+                    ..at(10., 10. + 30. * i as f32)
+                };
+                make(&mut edit, 0, "pick", button(option), place);
+            }
+            choose(&mut edit, "pick", options[1]);
+            if saved {
+                edit = open(&edit.save_bytes(SaveMode::Compact).unwrap());
+            }
+            for (i, option) in options.iter().enumerate() {
+                let tool = FieldTool::MoveOption(option.to_string());
+                let place = Rect {
+                    w: 70.,
+                    h: 40.,
+                    ..at(10., 10. + 60. * i as f32)
+                };
+                edit.design_field(0, "pick", tool, place, false).unwrap();
+            }
+            assert_eq!(chosen(&edit.form(), "pick").as_deref(), Some(options[1]));
+            for mode in MODES {
+                let bytes = edit.save_bytes(mode).unwrap();
+                let all = looks(&bytes);
+                assert_eq!(all.len(), 4);
+                for (size, drawn) in &all {
+                    assert!(is_size(*size, 70., 40.), "{size:?}");
+                    // As wide as it is high, in the middle.
+                    for (is, wanted) in round_part(drawn).iter().zip([15., 0., 55., 40.]) {
+                        assert!((is - wanted).abs() < 0.01, "{drawn}");
+                    }
+                }
+                let form = open(&bytes).form();
+                assert_eq!(chosen(&form, "pick").as_deref(), Some(options[1]));
+            }
+        }
+    }
+}
+
+#[test]
+fn looks_stay_when_the_size_does() {
+    let drawing = |edit: &EditSession| {
+        let bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+        first_field(&bytes, |d| {
+            let looks = d.get::<Dict<'_>>(b"AP").unwrap();
+            looks.get_ref(b"N").map(ObjectIdentifier::from).unwrap()
+        })
+    };
+    let mut edit = blank(1);
+    make(&mut edit, 0, "note", plain(), at(10., 10.));
+    let before = drawing(&edit);
+    edit.design_field(0, "note", FieldTool::Move, at(200., 100.), false)
+        .unwrap();
+    assert_eq!(drawing(&edit), before);
+    let wider = Rect {
+        w: 120.,
+        ..at(200., 100.)
+    };
+    edit.design_field(0, "note", FieldTool::Move, wider, false)
+        .unwrap();
+    assert_ne!(drawing(&edit), before);
+
+    // What another app drew is not drawn over.
+    let mut edit = open(&painted("", "", &["Red", "Green"], "Red"));
+    let tool = FieldTool::MoveOption("Red".into());
+    edit.design_field(0, "paint.colour", tool, at(200., 100.), false)
+        .unwrap();
+    let bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(looks(&bytes)
+        .iter()
+        .all(|(size, _)| is_size(*size, 20., 20.)));
 }
 
 // ---- Data files -------------------------------------------------------------------------------

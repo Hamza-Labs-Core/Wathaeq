@@ -3,12 +3,19 @@
 mod common;
 
 use common::{click, key, on_ui_thread, press_button, settle, text_starting, tick, type_text};
+use i_slint_core::{
+    accessibility::AccessibleStringProperty,
+    items::{AccessibleRole, ItemRc},
+    lengths::LogicalRect,
+    window::WindowInner,
+};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, LogicalSize, Model,
 };
+use std::{ops::ControlFlow, path::PathBuf};
 use wathaeq_core::{EditSession, FieldKind, Form, FormField, Limits};
-use wathaeq_slint::{FormBox, Forms, ViewerWindow};
+use wathaeq_slint::{FormBox, Forms, Tabs, ViewerWindow};
 
 // The numbers of the tools.
 const TEXT: i32 = 0;
@@ -386,6 +393,324 @@ fn what_is_wrong_is_said_in_the_language_of_the_window() {
             settings(&ui, "", false, false);
             made(&ui, TICK, "user.agree", "", place);
             assert_eq!(boxes(&ui, 0).len(), 3);
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// Where an item is in the window.
+fn place_of(item: &ItemRc) -> LogicalRect {
+    let g = item.geometry();
+    LogicalRect::new(item.map_to_native_window(g.origin), g.size)
+}
+
+/// The first item inside `root` with one of these names that is this kind of control.
+fn inside(root: &ItemRc, labels: &[&str], role: AccessibleRole) -> Option<ItemRc> {
+    let mut found = None;
+    root.visit_descendants(|item| {
+        let named = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|l| labels.contains(&l.as_str()));
+        if named && item.accessible_role() == role {
+            found = Some(item.clone());
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+fn designer(ui: &ViewerWindow) -> ItemRc {
+    let root = ItemRc::new_root(WindowInner::from_pub(ui.window()).component());
+    let names = ["AcroForm Designer", "مصمم AcroForm"];
+    inside(&root, &names, AccessibleRole::Groupbox).expect("no designer")
+}
+
+fn control(ui: &ViewerWindow, label: &str, role: AccessibleRole) -> Option<ItemRc> {
+    inside(&designer(ui), &[label], role)
+}
+
+fn control_at(ui: &ViewerWindow, label: &str, role: AccessibleRole) -> LogicalRect {
+    let item = control(ui, label, role).unwrap_or_else(|| panic!("no control {label}"));
+    place_of(&item)
+}
+
+fn tap(ui: &ViewerWindow, label: &str, role: AccessibleRole) {
+    let middle = control_at(ui, label, role).center();
+    common::tap(ui.window(), (middle.x, middle.y));
+    settle(ui.window());
+}
+
+/// All that can be typed or ticked in the designer, for every kind of field that asks for it.
+fn asked(ui: &ViewerWindow, rtl: bool) -> Vec<(i32, &'static str, String)> {
+    use AccessibleRole::{Checkbox, TextInput};
+    let forms = ui.global::<Forms>();
+    let kind = forms.get_design_kind();
+    let mut out = Vec::new();
+    for tool in [TEXT, RADIO, LIST, DROP_DOWN] {
+        forms.set_design_kind(tool);
+        settle(ui.window());
+        for (en, ar, role) in [
+            ("Field name", "اسم الحقل", TextInput),
+            ("Description", "الوصف", TextInput),
+            ("Maximum length", "الحد الأقصى للأحرف", TextInput),
+            ("Option", "الخيار", TextInput),
+            ("Choices", "الخيارات", TextInput),
+            ("Left in points", "المسافة من اليسار بالنقاط", TextInput),
+            ("Top in points", "المسافة من الأعلى بالنقاط", TextInput),
+            ("Width in points", "العرض بالنقاط", TextInput),
+            ("Height in points", "الارتفاع بالنقاط", TextInput),
+            ("Required", "مطلوب", Checkbox),
+            ("Read-only", "للقراءة فقط", Checkbox),
+            ("Several lines", "عدة أسطر", Checkbox),
+            ("Several choices", "عدة خيارات", Checkbox),
+            ("Allow other text", "السماح بنص آخر", Checkbox),
+        ] {
+            let label = if rtl { ar } else { en };
+            let Some(item) = control(ui, label, role) else {
+                continue;
+            };
+            let what = if role == Checkbox {
+                AccessibleStringProperty::Checked
+            } else {
+                AccessibleStringProperty::Value
+            };
+            let value = item.accessible_string_property(what).unwrap_or_default();
+            out.push((tool, en, value.to_string()));
+        }
+    }
+    forms.set_design_kind(kind);
+    settle(ui.window());
+    out
+}
+
+/// Fill in everything the designer asks for, and get a refusal.
+fn ask_for_all(ui: &ViewerWindow, rtl: bool) {
+    let say = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+    let forms = ui.global::<Forms>();
+    let write = |en: &'static str, ar: &'static str, text: &str| {
+        tap(ui, say(en, ar), AccessibleRole::TextInput);
+        type_text(ui.window(), text);
+        settle(ui.window());
+    };
+    let toggle = |en: &'static str, ar: &'static str| {
+        tick(ui.window(), say(en, ar));
+        settle(ui.window());
+    };
+    forms.set_design_kind(TEXT);
+    settle(ui.window());
+    write("Field name", "اسم الحقل", "mine..alone");
+    write("Description", "الوصف", "Only here");
+    write("Maximum length", "الحد الأقصى للأحرف", "12");
+    write("Left in points", "المسافة من اليسار بالنقاط", "7");
+    write("Top in points", "المسافة من الأعلى بالنقاط", "7");
+    write("Width in points", "العرض بالنقاط", "7");
+    write("Height in points", "الارتفاع بالنقاط", "7");
+    toggle("Required", "مطلوب");
+    toggle("Read-only", "للقراءة فقط");
+    toggle("Several lines", "عدة أسطر");
+    forms.set_design_kind(LIST);
+    settle(ui.window());
+    write("Choices", "الخيارات", "One");
+    toggle("Several choices", "عدة خيارات");
+    forms.set_design_kind(DROP_DOWN);
+    settle(ui.window());
+    toggle("Allow other text", "السماح بنص آخر");
+    forms.set_design_kind(RADIO);
+    settle(ui.window());
+    write("Option", "الخيار", "Mine");
+    press_button(ui.window(), say("Add field", "إضافة حقل"));
+    settle(ui.window());
+    assert_ne!(forms.get_problem(), "");
+}
+
+struct Folder(PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn what_was_asked_for_in_one_document_is_not_in_the_next() {
+    on_ui_thread(|| {
+        let folder = std::env::temp_dir().join(format!("wathaeq-designer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder(folder);
+        let [first, second] = ["First.pdf", "Second.pdf"].map(|name| {
+            let path = folder.0.join(name);
+            std::fs::write(&path, common::pages(&["One", "Two"])).unwrap();
+            path
+        });
+        for rtl in [false, true] {
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            tabs.open(first.clone());
+            settle(ui.window());
+            let forms = ui.global::<Forms>();
+            forms.set_designing(true);
+            settle(ui.window());
+            let fresh = asked(&ui, rtl);
+            let seen: std::collections::BTreeSet<_> = fresh.iter().map(|(_, l, _)| *l).collect();
+            assert_eq!(seen.len(), 14, "{fresh:?}");
+
+            ask_for_all(&ui, rtl);
+            let full = asked(&ui, rtl);
+            for ((kind, label, now), (_, _, before)) in full.iter().zip(&fresh) {
+                assert_ne!(now, before, "{kind} {label}");
+            }
+            let clean = |when: &str| {
+                assert_eq!(forms.get_design_kind(), TEXT, "{when}");
+                assert_eq!(forms.get_problem(), "", "{when}");
+                assert!(!forms.get_at_design(), "{when}");
+                assert_eq!(asked(&ui, rtl), fresh, "{when}");
+            };
+            // Another file.
+            tabs.open(second.clone());
+            settle(ui.window());
+            clean("opened");
+            // A field made there has nothing of the first file.
+            forms.invoke_design(TEXT, "office".into(), "".into(), "30 80 120 24".into());
+            settle(ui.window());
+            assert_eq!(forms.get_problem(), "");
+            let made = boxed(&ui, "office");
+            assert_eq!(made.limit, 0);
+            assert!(!made.required && !made.multiline);
+
+            // Back again, and on to the file that is left when one is closed.
+            ask_for_all(&ui, rtl);
+            tabs.select(0);
+            settle(ui.window());
+            clean("selected");
+            ask_for_all(&ui, rtl);
+            tabs.close(0);
+            settle(ui.window());
+            assert_eq!(ui.global::<Tabs>().get_items().row_count(), 1);
+            clean("closed");
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn the_designer_fits_the_smallest_window() {
+    use AccessibleRole::{Button, Checkbox, RadioButton, Text, TextInput};
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = open(rtl);
+            let forms = ui.global::<Forms>();
+            let say = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            // With a field that is still empty, the bar of the form is there too.
+            settings(&ui, "", true, false);
+            made(&ui, TEXT, "first", "", "30 80 120 24");
+            let resize = |width: f32, height: f32| {
+                let size = LogicalSize::new(width, height);
+                ui.window().set_size(size);
+                ui.window().dispatch_event(WindowEvent::Resized { size });
+                settle(ui.window());
+            };
+            resize(640., 420.);
+            forms.set_designing(true);
+            settle(ui.window());
+
+            // Below the kinds of field, where the rest can scroll.
+            let shown = |label: &str, role: AccessibleRole| {
+                let panel = place_of(&designer(&ui));
+                let at = control_at(&ui, label, role);
+                assert!(
+                    at.min_y() >= panel.min_y() + 43.
+                        && at.max_y() <= panel.max_y()
+                        && at.min_x() >= panel.min_x()
+                        && at.max_x() <= panel.max_x(),
+                    "{label} at {at:?} in {panel:?}"
+                );
+                at
+            };
+            let name = (say("Field name", "اسم الحقل"), TextInput);
+            let about = (say("Description", "الوصف"), TextInput);
+            let option = (say("Option", "الخيار"), TextInput);
+            let toggles = [
+                (say("Required", "مطلوب"), Checkbox),
+                (say("Read-only", "للقراءة فقط"), Checkbox),
+            ];
+            let place = [
+                say("Left in points", "المسافة من اليسار بالنقاط"),
+                say("Top in points", "المسافة من الأعلى بالنقاط"),
+                say("Width in points", "العرض بالنقاط"),
+                say("Height in points", "الارتفاع بالنقاط"),
+            ]
+            .map(|label| (label, TextInput));
+            let add = (say("Add field", "إضافة حقل"), Button);
+            let limit = (say("Maximum length", "الحد الأقصى للأحرف"), TextInput);
+            let lines = (say("Several lines", "عدة أسطر"), Checkbox);
+            let choices = (say("Choices", "الخيارات"), TextInput);
+            let several = (say("Several choices", "عدة خيارات"), Checkbox);
+            let text = [
+                &[name, about, limit][..],
+                &toggles,
+                &[lines],
+                &place,
+                &[add],
+            ]
+            .concat();
+            let radio = [&[name, about, option][..], &toggles, &place, &[add]].concat();
+            let list = [
+                &[name, about, choices][..],
+                &toggles,
+                &[several],
+                &place,
+                &[add],
+            ]
+            .concat();
+            let to_move = [&[name, option][..], &place, &[(say("Move", "نقل"), Button)]].concat();
+            let to_remove = [name, option, (say("Remove", "حذف"), Button)].to_vec();
+            for (number, tool, controls) in [
+                (TEXT, say("Text", "نص"), &text),
+                (RADIO, say("Radio button", "زر اختيار"), &radio),
+                (LIST, say("List box", "قائمة"), &list),
+                (MOVE, say("Move field", "نقل حقل"), &to_move),
+                (REMOVE, say("Remove field", "حذف حقل"), &to_remove),
+            ] {
+                tap(&ui, tool, RadioButton);
+                assert_eq!(forms.get_design_kind(), number);
+                let panel = place_of(&designer(&ui));
+                assert!(panel.min_y() >= 0. && panel.min_x() >= 0. && panel.max_x() <= 640.);
+                // The page keeps a part of the window.
+                assert!(panel.max_y() <= 420. - 120., "{panel:?}");
+
+                tap(&ui, name.0, name.1);
+                if number == TEXT {
+                    type_text(ui.window(), "a..b");
+                    settle(ui.window());
+                }
+                for (i, (label, role)) in controls.iter().enumerate() {
+                    if i > 0 {
+                        press(&ui, Key::Tab);
+                    }
+                    let at = shown(label, *role);
+                    // The keyboard is there, and nowhere else.
+                    let window = WindowInner::from_pub(ui.window());
+                    let holder = window.focus_item.borrow().upgrade().unwrap();
+                    let middle = place_of(&holder).center();
+                    assert!(
+                        (at.min_y()..=at.max_y()).contains(&middle.y)
+                            && at.intersects(&place_of(&holder)),
+                        "{label} at {at:?}, the keyboard at {middle:?}"
+                    );
+                }
+                // The button has the keyboard. What is wrong comes into view.
+                press(&ui, Key::Return);
+                let problem = forms.get_problem();
+                assert!(!problem.is_empty(), "{tool}");
+                shown(&problem, Text);
+            }
+
+            // With more room everything is there at once.
+            tap(&ui, say("Text", "نص"), RadioButton);
+            resize(1200., 800.);
+            for (label, role) in &text {
+                shown(label, *role);
+            }
             let _ = ui.hide();
         }
     });
