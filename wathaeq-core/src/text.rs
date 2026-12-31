@@ -4195,15 +4195,19 @@ impl Device<'_> for TextExtractorDevice<'_> {
             f64::from(image.width()),
             f64::from(image.height()),
         ));
-        self.record(
-            Rect {
-                x: r.x0 as f32,
-                y: r.y0 as f32,
-                w: r.width() as f32,
-                h: r.height() as f32,
-            },
-            SourcePaint::Image,
-        );
+        // Only the part that the frames around it leave can be seen.
+        let r = self.frames.last().map_or(r, |f| r.intersect(f.bounds));
+        if r.width() > 0. && r.height() > 0. {
+            self.record(
+                Rect {
+                    x: r.x0 as f32,
+                    y: r.y0 as f32,
+                    w: r.width() as f32,
+                    h: r.height() as f32,
+                },
+                SourcePaint::Image,
+            );
+        }
         self.check_budget();
     }
 

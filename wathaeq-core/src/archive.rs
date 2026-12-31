@@ -3,11 +3,12 @@
 //! well where one is installed. The result says whose it is.
 //! An unsupported profile, an interrupted check or one without an answer is never a pass.
 mod native;
+mod programs;
 
 use crate::{Document, EditSession, Error, Limits, PdfBuilder, PdfVal as V, Result};
 use hayro_syntax::object::{Dict, Stream};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -62,21 +63,43 @@ pub struct Validation {
     pub by: Validator,
 }
 
+const PDFA: &str = "http://www.aiim.org/pdfa/ns/id/";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+/// The parts of a packet that say something of the file itself. None when it has no envelope.
+fn descriptions<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+) -> Vec<roxmltree::Node<'a, 'input>> {
+    let root = xml.root_element();
+    let is_rdf = |n: &roxmltree::Node<'_, '_>| n.has_tag_name((RDF, "RDF"));
+    let mut packets = std::iter::once(root).chain(root.children()).filter(is_rdf);
+    let (Some(rdf), None) = (packets.next(), packets.next()) else {
+        return Vec::new();
+    };
+    let all = rdf.children();
+    all.filter(|n| n.has_tag_name((RDF, "Description")))
+        .collect()
+}
+
+/// The part and the level that the file says it keeps to. Each has to be there once.
 fn profile(doc: &Document) -> Option<String> {
     let xref = doc.raw_pdf().xref();
     let root = xref.get::<Dict<'_>>(xref.root_id())?;
     let metadata = root.get::<Stream<'_>>(b"Metadata")?;
     let bytes = crate::preflight::drawing_data(&metadata, doc.limits())?;
     let xml = roxmltree::Document::parse(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let abouts = descriptions(&xml);
     let field = |name: &str| {
-        let ns = "http://www.aiim.org/pdfa/ns/id/";
-        xml.descendants().find_map(|n| {
-            if n.has_tag_name((ns, name)) {
-                n.text()
-            } else {
-                n.attribute((ns, name))
-            }
-        })
+        let mut said = Vec::new();
+        for about in &abouts {
+            said.extend(about.attribute((PDFA, name)));
+            let own = about.children().filter(|n| n.has_tag_name((PDFA, name)));
+            said.extend(own.map(|n| n.text().unwrap_or_default()));
+        }
+        match said[..] {
+            [one] => Some(one),
+            _ => None,
+        }
     };
     let value = format!(
         "{}{}",
@@ -152,16 +175,41 @@ fn report(bytes: &[u8], flavour: &str, success: bool) -> Option<Check> {
 // No command shell, user-selected PDF paths, network service or temporary plaintext.
 // An administrator may point to the CLI JAR in a local veraPDF installation.
 pub fn verapdf_available() -> bool {
-    validator().is_some()
+    matches!(validator(), Oracle::Ready(_))
 }
 
-fn validator() -> Option<Command> {
-    let jar = std::env::var_os("WATHAEQ_VERAPDF_JAR")
-        .map(PathBuf::from)
-        .or_else(|| Some(std::env::current_exe().ok()?.with_file_name("verapdf.jar")))?;
+/// veraPDF is set up here, but its program or Java is not where it should be. Nothing passes then.
+pub fn verapdf_broken() -> bool {
+    matches!(validator(), Oracle::Broken)
+}
+
+/// The other program, as it is on this computer.
+enum Oracle {
+    /// Nobody asked for it.
+    Missing,
+    /// It is set up, and can't run as it is. That is told, and is not the same as no program.
+    Broken,
+    Ready(Box<Command>),
+}
+
+fn validator() -> Oracle {
+    let jar = match std::env::var_os("WATHAEQ_VERAPDF_JAR") {
+        Some(jar) => PathBuf::from(jar),
+        None => {
+            let beside = std::env::current_exe().map(|app| app.with_file_name("verapdf.jar"));
+            match beside {
+                Ok(jar) if jar.is_file() => jar,
+                _ => return Oracle::Missing,
+            }
+        }
+    };
     if !jar.is_absolute() || !jar.is_file() {
-        return None;
+        return Oracle::Broken;
     }
+    java(&jar).map_or(Oracle::Broken, |command| Oracle::Ready(command.into()))
+}
+
+fn java(jar: &Path) -> Option<Command> {
     let java = std::env::var_os("JAVA_HOME")
         .map(|dir| {
             PathBuf::from(dir)
@@ -187,15 +235,29 @@ fn validator() -> Option<Command> {
     Some(command)
 }
 
-/// `None` when veraPDF is not installed or does not start.
+/// `None` when veraPDF is not installed. One that is and does not start leaves the check open.
 fn run_verapdf(data: &[u8], flavour: &str, stop: &AtomicBool) -> Option<Check> {
-    let mut child = validator()?
+    let mut command = match validator() {
+        Oracle::Missing => return None,
+        Oracle::Broken => {
+            tracing::warn!("veraPDF is set up, but the program or Java is not there");
+            return Some(Check::Incomplete);
+        }
+        Oracle::Ready(command) => command,
+    };
+    let started = command
         .args(["--format", "xml", "--flavour", flavour])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .spawn();
+    let mut child = match started {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(kind = ?err.kind(), "veraPDF did not start");
+            return Some(Check::Incomplete);
+        }
+    };
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     const MAX: u64 = 8 * 1024 * 1024;
@@ -269,7 +331,7 @@ pub fn validate_verapdf(doc: &Document, stop: &AtomicBool) -> Option<Check> {
     Some(result)
 }
 
-/// Both checks, as far as they are there. What one of them finds is not taken back by the other.
+/// Both checks, as far as they are there. A file passes when each of them passes it.
 #[tracing::instrument(skip_all, fields(pages = doc.page_count()))]
 pub fn validate(doc: &Document, stop: &AtomicBool) -> Validation {
     let own = validate_builtin(doc, stop);
@@ -284,6 +346,12 @@ pub fn validate(doc: &Document, stop: &AtomicBool) -> Validation {
             by: Validator::BuiltIn,
         };
     }
+    combined(own, theirs)
+}
+
+/// What two checks say together. What one finds is not taken back by the other, and what one of
+/// them could not check is open.
+fn combined(own: Check, theirs: Option<Check>) -> Validation {
     let Some(theirs) = theirs else {
         return Validation {
             result: own,
@@ -297,25 +365,19 @@ pub fn validate(doc: &Document, stop: &AtomicBool) -> Validation {
             "PDF/A validators disagree"
         );
     }
-    match (own, theirs) {
+    let (result, by) = match (own, theirs) {
         (Check::Violations(own), Check::Violations(mut rules)) => {
             rules.extend(own);
             rules.sort();
             rules.dedup();
-            Validation {
-                result: Check::Violations(rules),
-                by: Validator::VeraPdf,
-            }
+            (Check::Violations(rules), Validator::VeraPdf)
         }
-        (own @ Check::Violations(_), _) => Validation {
-            result: own,
-            by: Validator::BuiltIn,
-        },
-        (_, result) => Validation {
-            result,
-            by: Validator::VeraPdf,
-        },
-    }
+        (own @ Check::Violations(_), _) => (own, Validator::BuiltIn),
+        (_, theirs @ Check::Violations(_)) => (theirs, Validator::VeraPdf),
+        (Check::Incomplete, _) => (Check::Incomplete, Validator::BuiltIn),
+        (Check::Passed(_), theirs) => (theirs, Validator::VeraPdf),
+    };
+    Validation { result, by }
 }
 
 pub fn check(doc: &Document, stop: &AtomicBool) -> Check {
@@ -388,19 +450,16 @@ fn verified(
     if stop.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
-    if matches!(own, Check::Violations(_)) {
+    // What the app finds or can't read in the original is not in the pictures of the pages.
+    if !matches!(own, Check::Passed(_)) {
         return Ok(None);
     }
-    let (result, by) = match validate_verapdf(&doc, stop) {
-        Some(result) => (result, Validator::VeraPdf),
-        None => (own, Validator::BuiltIn),
-    };
-    match (result, by) {
-        (Check::Passed(level), by) if level == "2b" => {
-            Ok(Some((doc.raw_pdf().data().as_ref().to_vec(), by)))
+    let found = combined(own, validate_verapdf(&doc, stop));
+    match found.result {
+        Check::Passed(level) if level == "2b" => {
+            Ok(Some((doc.raw_pdf().data().as_ref().to_vec(), found.by)))
         }
-        // What the app cannot read in the original it need not read in the pictures of the pages.
-        (Check::Violations(_), _) | (Check::Incomplete, Validator::BuiltIn) => Ok(None),
+        Check::Violations(_) => Ok(None),
         _ => Err(problem()),
     }
 }

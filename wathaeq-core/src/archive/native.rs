@@ -3,9 +3,11 @@
 //!
 //! It reads the file, its packet of metadata, and everything that a page draws. What it finds is
 //! named by the clause of ISO 19005 and the part of the format, never by what the document says.
-//! It does not compare the widths in a font with its program, look inside a JPEG 2000 picture or
-//! at the schemas of the metadata. veraPDF does, where it is installed.
-use super::Check;
+//! It does not compare the widths in a font with its program, read the outlines of the letters, or
+//! look inside a JPEG 2000 picture or at the schemas of the metadata. veraPDF does, where it is
+//! installed.
+use super::programs::{self, Outlines, Profile};
+use super::{descriptions, Check, PDFA, RDF};
 use crate::preflight::{decode_stream_bounded, is_external};
 use crate::security::{decode_pdf_string, inspect_base_xref};
 use crate::{Document, Limits};
@@ -16,6 +18,7 @@ use hayro_syntax::object::{
 };
 use hayro_syntax::page::Resources;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Files inside files inside files: more than this is not looked at.
@@ -122,6 +125,8 @@ struct Place<'r, 'a> {
 struct Font<'a> {
     dict: Dict<'a>,
     visible: bool,
+    /// A text has bytes that are no code of this font.
+    unmapped: bool,
     /// How the bytes of a text become codes. Empty when that is not known.
     spaces: Vec<Codes>,
     /// The codes that were shown, with their length in bytes.
@@ -151,8 +156,10 @@ struct Checker<'a> {
     profiles: HashSet<ObjectIdentifier>,
     /// Drawings that were read, and whether they let something through.
     forms: HashMap<(Id, [Id; 7], State), bool>,
+    /// The drawings and fonts that are being read now. One that draws itself has no end.
+    active: HashSet<Id>,
     files: Vec<Dict<'a>>,
-    linked: HashSet<ObjectIdentifier>,
+    linked: HashSet<Id>,
 }
 
 pub(super) fn check(doc: &Document, stop: &AtomicBool, nested: usize) -> Check {
@@ -181,6 +188,7 @@ pub(super) fn check(doc: &Document, stop: &AtomicBool, nested: usize) -> Check {
         programs: HashSet::new(),
         profiles: HashSet::new(),
         forms: HashMap::new(),
+        active: HashSet::new(),
         files: Vec::new(),
         linked: HashSet::new(),
     };
@@ -305,9 +313,6 @@ impl<'a> Checker<'a> {
         let Some(stream) = root.get::<Stream<'a>>(b"Metadata") else {
             return;
         };
-        if stream.dict().contains_key(b"Filter") {
-            self.fail("6.7.2", "", "/Metadata /Filter");
-        }
         let Some(data) = self.decode(&stream) else {
             return;
         };
@@ -315,15 +320,16 @@ impl<'a> Checker<'a> {
         let Ok(text) = std::str::from_utf8(&data) else {
             return;
         };
-        let begin = text.split("<?xpacket").nth(1).unwrap_or_default();
-        let begin = begin.split("?>").next().unwrap_or_default();
-        if begin.contains("bytes=") || begin.contains("encoding=") {
-            self.fail("6.7.5", "6.6.2.1", "xpacket");
-        }
         let Ok(xml) = roxmltree::Document::parse(text) else {
             return;
         };
-        let level = values(&xml, PDFA, "conformance");
+        let packets = xml.descendants().filter_map(|n| n.pi());
+        let packets = packets.filter(|pi| pi.target == "xpacket");
+        let mut names = packets.flat_map(|pi| said_by(pi.value.unwrap_or_default()));
+        if names.any(|name| matches!(name, "bytes" | "encoding")) {
+            self.fail("6.7.5", "6.6.2.1", "xpacket");
+        }
+        let level = values(&xml, PDFA, "conformance", Value::Plain);
         if level.iter().any(|v| v.chars().any(char::is_lowercase)) {
             self.fail("6.7.11", "6.6.4", "pdfaid:conformance");
         }
@@ -339,27 +345,29 @@ impl<'a> Checker<'a> {
         let Some(info) = self.info.and_then(|id| xref.get::<Dict<'a>>(id)) else {
             return;
         };
-        for (key, space, name, date) in [
-            ("Title", DC, "title", false),
-            ("Author", DC, "creator", false),
-            ("Subject", DC, "description", false),
-            ("Keywords", PDF, "Keywords", false),
-            ("Creator", XMP, "CreatorTool", false),
-            ("Producer", PDF, "Producer", false),
-            ("CreationDate", XMP, "CreateDate", true),
-            ("ModDate", XMP, "ModifyDate", true),
+        for (key, space, name, kind) in [
+            ("Title", DC, "title", Value::Languages),
+            ("Author", DC, "creator", Value::List),
+            ("Subject", DC, "description", Value::Languages),
+            ("Keywords", PDF, "Keywords", Value::Plain),
+            ("Creator", XMP, "CreatorTool", Value::Plain),
+            ("Producer", PDF, "Producer", Value::Plain),
+            ("CreationDate", XMP, "CreateDate", Value::Date),
+            ("ModDate", XMP, "ModifyDate", Value::Date),
         ] {
             let Some(said) = info.get::<Text<'a>>(key) else {
                 continue;
             };
             let said = decode_pdf_string(said.as_bytes());
-            let there = values(&xml, space, name);
+            let there = values(&xml, space, name, kind);
             let same = match there.as_slice() {
-                [one] if date => moment(&said).is_some_and(|m| Some(m) == moment(one)),
+                [one] if kind == Value::Date => {
+                    moment(&said).is_some_and(|m| Some(m) == moment(one))
+                }
                 [one] => *one == said,
-                // Titles in several languages begin with the one for everybody.
-                [first, ..] => name != "creator" && *first == said,
                 [] => said.is_empty(),
+                // It is said more than once, so nobody knows which is right.
+                _ => false,
             };
             if !same {
                 self.fail("6.7.3", "", &format!("/Info /{key}"));
@@ -407,12 +415,27 @@ impl<'a> Checker<'a> {
             Space::Rgb => b"DefaultRGB",
             Space::Cmyk => b"DefaultCMYK",
         };
-        match place.resources.color_spaces.get::<Object<'a>>(key) {
-            Some(other) if depth < 8 => match self.color(&other, place, depth + 1) {
-                Ink::Device(_) => Ink::Device(space),
-                Ink::Other => Ink::Other,
-            },
-            _ => Ink::Device(space),
+        let Some(other) = place.resources.color_spaces.get::<Object<'a>>(key) else {
+            return Ink::Device(space);
+        };
+        self.inherited(place);
+        if depth >= 8 {
+            self.unread = true;
+            return Ink::Device(space);
+        }
+        let count = match space {
+            Space::Gray => 1,
+            Space::Rgb => 3,
+            Space::Cmyk => 4,
+        };
+        if components(&other) != Some(count) {
+            let what = format!("/{}", String::from_utf8_lossy(key));
+            self.fail("6.2.3.3", "6.2.4.3", &what);
+            return Ink::Device(space);
+        }
+        match self.color(&other, place, depth + 1) {
+            Ink::Device(_) => Ink::Device(space),
+            Ink::Other => Ink::Other,
         }
     }
 
@@ -626,7 +649,18 @@ impl<'a> Checker<'a> {
             }
         }
         if widget && dict.contains_key(b"A") {
-            self.fail("", "6.4.1", "/Widget /A");
+            self.fail("6.9", "6.4.1", "/Widget /A");
+        }
+        if dict.contains_key(b"Metadata") {
+            if let Some(stream) = dict.get::<Stream<'a>>(b"Metadata") {
+                let packet = stream.dict();
+                if !is(packet, b"Type", b"Metadata") || !is(packet, b"Subtype", b"XML") {
+                    self.fail("6.7.2", "6.6.2.1", "/Metadata /Type /Subtype");
+                }
+                if packet.contains_key(b"Filter") {
+                    self.fail("6.7.2", "", "/Metadata /Filter");
+                }
+            }
         }
         let group = dict.get::<Dict<'a>>(b"Group");
         if group.is_some_and(|g| is(&g, b"S", b"Transparency")) {
@@ -635,17 +669,30 @@ impl<'a> Checker<'a> {
         if is(dict, b"Type", b"Page") && dict.contains_key(b"PresSteps") {
             self.fail("", "6.10", "/PresSteps");
         }
-        if dict.get::<Dict<'a>>(b"EF").is_some() {
+        let attached = dict.contains_key(b"EF");
+        if attached {
             self.fail("6.1.11", "", "/EF");
             self.files.push(dict.clone());
         }
-        if let Some(MaybeRef::Ref(id)) = dict.get_raw::<Object<'a>>(b"AF") {
-            self.linked.insert(id.into());
+        if self.part == 3 && dict.contains_key(b"AF") {
+            self.associated(dict, attached || is(dict, b"Type", b"Filespec"));
         }
-        if let Some(list) = dict.get::<Array<'a>>(b"AF") {
-            let ids = list.raw_iter().filter_map(|item| item.as_obj_ref());
-            self.linked.extend(ids.map(ObjectIdentifier::from));
+    }
+
+    /// The files that belong to this part of the document.
+    fn associated(&mut self, owner: &Dict<'a>, is_file: bool) {
+        let list = owner.get::<Array<'a>>(b"AF").filter(|_| !is_file);
+        let Some(list) = list else {
+            self.fail("", "6.8", "/AF");
+            return;
+        };
+        let count = list.raw_iter().count();
+        let files = dicts(Some(list));
+        // Each one is a file, and it is inside this document.
+        if files.len() != count || files.iter().any(|file| !file.contains_key(b"EF")) {
+            self.fail("", "6.8", "/AF");
         }
+        self.linked.extend(files.iter().map(identity));
     }
 
     fn action(&mut self, dict: &Dict<'a>, kind: &[u8]) {
@@ -725,8 +772,8 @@ impl<'a> Checker<'a> {
         if let Some(intent) = dict.get::<Name<'a>>(b"Intent") {
             self.rendering(&intent);
         }
-        let masked = dict.contains_key(b"SMask") && !is(dict, b"SMask", b"None");
-        if masked || number(dict, b"SMaskInData").is_some_and(|n| n != 0.0) {
+        // Here it is the key itself, while a graphics state may say that there is none.
+        if dict.contains_key(b"SMask") || number(dict, b"SMaskInData").is_some_and(|n| n != 0.0) {
             self.fail("6.4", "", "/SMask");
         }
     }
@@ -765,7 +812,7 @@ impl<'a> Checker<'a> {
             return;
         };
         self.fail("6.1.13", "", "/OCProperties");
-        let groups = references(layers.get::<Array<'a>>(b"OCGs"), 0);
+        let groups = self.references(layers.get::<Array<'a>>(b"OCGs"));
         let more = dicts(layers.get::<Array<'a>>(b"Configs"));
         let mut names = HashSet::new();
         for layers in layers.get::<Dict<'a>>(b"D").into_iter().chain(more) {
@@ -778,11 +825,38 @@ impl<'a> Checker<'a> {
                 self.fail("", "6.9", "/OCProperties /AS");
             }
             if let Some(order) = layers.get::<Array<'a>>(b"Order") {
-                if !groups.is_subset(&references(Some(order), 0)) {
+                if !groups.is_subset(&self.references(Some(order))) {
                     self.fail("", "6.9", "/OCProperties /Order");
                 }
             }
         }
+    }
+
+    /// The numbers of the objects in a list, and in the lists in it.
+    fn references(&mut self, list: Option<Array<'a>>) -> HashSet<ObjectIdentifier> {
+        let xref = self.doc.raw_pdf().xref();
+        let mut found = HashSet::new();
+        let mut open: Vec<(Array<'a>, usize)> = list.into_iter().map(|l| (l, 0)).collect();
+        while let Some((list, depth)) = open.pop() {
+            if depth > self.limits.max_depth {
+                self.unread = true;
+                break;
+            }
+            for item in list.raw_iter() {
+                match item {
+                    MaybeRef::Ref(id) => {
+                        let id = ObjectIdentifier::from(id);
+                        // A list with a number of its own, but only once: it can be in itself.
+                        if found.insert(id) {
+                            open.extend(xref.get::<Array<'a>>(id).map(|l| (l, depth + 1)));
+                        }
+                    }
+                    MaybeRef::NotRef(Object::Array(inner)) => open.push((inner, depth + 1)),
+                    MaybeRef::NotRef(_) => {}
+                }
+            }
+        }
+        found
     }
 
     // What is drawn.
@@ -1089,12 +1163,17 @@ impl<'a> Checker<'a> {
         let own = dict.get::<Dict<'a>>(b"Resources");
         let is_own = own.is_some();
         let resources = own.map_or_else(|| place.resources.clone(), Resources::new);
-        let key = (identity(dict), lists(&resources), state);
+        let id = identity(dict);
+        if self.active.contains(&id) {
+            self.unread = true;
+            return;
+        }
+        let key = (id, lists(&resources), state);
         if let Some(&transparent) = self.forms.get(&key) {
             self.transparent |= transparent;
             return;
         }
-        self.forms.insert(key, false);
+        self.active.insert(id);
         let before = std::mem::take(&mut self.transparent);
         let place = Place {
             resources: &resources,
@@ -1102,6 +1181,7 @@ impl<'a> Checker<'a> {
             depth: place.depth + 1,
         };
         let group = dict.get::<Dict<'a>>(b"Group");
+        self.transparent = group.as_ref().is_some_and(|g| is(g, b"S", b"Transparency"));
         if let Some(space) = group.and_then(|g| g.get::<Object<'a>>(b"CS")) {
             let ink = self.color(&space, &place, 0);
             self.paint(ink);
@@ -1109,6 +1189,7 @@ impl<'a> Checker<'a> {
         if let Some(data) = self.decode(stream) {
             self.run(&data, &place, state);
         }
+        self.active.remove(&id);
         self.forms.insert(key, self.transparent);
         self.transparent |= before;
     }
@@ -1176,10 +1257,11 @@ impl<'a> Checker<'a> {
                 self.fail("6.5.3", "6.3.2", "/Annot /F");
             }
         }
+        if number(note, b"CA").is_some_and(|value| value != 1.0) {
+            self.transparent = true;
+            self.fail("6.5.3", "", "/Annot /CA");
+        }
         if self.part == 1 {
-            if number(note, b"CA").is_some_and(|value| value != 1.0) {
-                self.fail("6.5.3", "", "/Annot /CA");
-            }
             let colored = [b"C".as_slice(), b"IC"].iter().any(|key| {
                 note.get::<Array<'a>>(key)
                     .is_some_and(|c| c.raw_iter().next().is_some())
@@ -1228,6 +1310,8 @@ impl<'a> Checker<'a> {
     fn font(&mut self, dict: Dict<'a>, place: &Place<'_, 'a>) -> usize {
         let id = identity(&dict);
         if let Some(&at) = self.known_fonts.get(&id) {
+            // A letter that is written with its own font.
+            self.unread |= self.active.contains(&id);
             return at;
         }
         let at = self.fonts.len();
@@ -1239,7 +1323,13 @@ impl<'a> Checker<'a> {
                 Some(Object::Name(name)) if name.starts_with(b"Identity-") => vec![Codes::all(2)],
                 Some(Object::Stream(cmap)) if self.unicode => {
                     let data = self.decode(&cmap).unwrap_or_default();
-                    CMap::read(&data).spaces
+                    let map = CMap::read(&data);
+                    // One that is built on another does not say all of it.
+                    if map.is_part || cmap.dict().contains_key(b"UseCMap") {
+                        Vec::new()
+                    } else {
+                        map.spaces
+                    }
                 }
                 _ => Vec::new(),
             }
@@ -1247,6 +1337,7 @@ impl<'a> Checker<'a> {
         self.fonts.push(Font {
             dict: dict.clone(),
             visible: false,
+            unmapped: false,
             spaces,
             codes: BTreeSet::new(),
         });
@@ -1266,6 +1357,7 @@ impl<'a> Checker<'a> {
                 mode: 0,
                 font: None,
             };
+            self.active.insert(id);
             for key in letters.keys() {
                 if let Some(letter) = letters.get::<Stream<'a>>(&key) {
                     if let Some(data) = self.decode(&letter) {
@@ -1273,6 +1365,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            self.active.remove(&id);
         }
         at
     }
@@ -1376,10 +1469,14 @@ impl<'a> Checker<'a> {
         if info.is_none() {
             self.fail("6.3.3.1", "6.2.11.3.1", "/CIDSystemInfo");
         }
+        let order = info.as_ref().and_then(collection);
         match dict.get::<Object<'a>>(b"Encoding") {
             Some(Object::Name(name)) => {
                 if !among(CMAPS, &name) {
                     self.fail("6.3.3.3", "6.2.11.3.3", "/Encoding");
+                }
+                if order_of(&name).is_some_and(|needed| order != Some(needed)) {
+                    self.fail("6.3.3.1", "6.2.11.3.1", "/CIDSystemInfo");
                 }
             }
             Some(Object::Stream(cmap)) => {
@@ -1433,30 +1530,43 @@ impl<'a> Checker<'a> {
             self.fail("6.3.4", "6.2.11.4.1", "/FontFile");
             return;
         };
-        if !self.programs.insert(program.obj_id()) {
-            return;
-        }
         let kind = program.dict().get::<Name<'a>>(b"Subtype");
         let kind: &[u8] = kind.as_deref().unwrap_or_default();
-        let known = match kind {
-            b"Type1C" | b"CIDFontType0C" => true,
-            b"OpenType" => self.part != 1,
+        // Each kind of font has its own kinds of programs.
+        let font = dict.get::<Name<'a>>(b"Subtype");
+        let font: &[u8] = font.as_deref().unwrap_or_default();
+        let has_tables = matches!(font, b"TrueType" | b"CIDFontType2");
+        let known = match (key, kind) {
+            (b"FontFile", _) => matches!(font, b"Type1" | b"MMType1"),
+            (b"FontFile2", _) => has_tables,
+            (_, b"Type1C") => matches!(font, b"Type1" | b"MMType1"),
+            (_, b"CIDFontType0C") => font == b"CIDFontType0",
+            (_, b"OpenType") => self.part != 1,
             _ => false,
         };
-        if key == b"FontFile3" && !known {
-            self.fail("6.3.2", "6.2.11.2", "/FontFile3 /Subtype");
+        if !known {
+            let what = format!("/{} /Subtype", String::from_utf8_lossy(key));
+            self.fail("6.3.2", "6.2.11.2", &what);
+        }
+        if !self.programs.insert(program.obj_id()) {
+            return;
         }
         let Some(data) = self.decode(&program) else {
             return;
         };
-        let sfnt = [&[0u8, 1, 0, 0][..], b"true", b"ttcf", b"OTTO"]
-            .iter()
-            .any(|start| data.starts_with(start));
         let right = match key {
-            b"FontFile" => data.starts_with(b"%!") || data.first() == Some(&0x80),
-            b"FontFile2" => sfnt,
-            _ if kind == b"OpenType" => sfnt,
-            _ => data.first() == Some(&1),
+            b"FontFile" => {
+                let length = |key: &[u8]| number(program.dict(), key);
+                let lengths = [length(b"Length1"), length(b"Length2"), length(b"Length3")];
+                programs::type1(&data, lengths)
+            }
+            b"FontFile2" => programs::sfnt(&data) == Some(Outlines::TrueType),
+            _ if kind == b"OpenType" => match programs::sfnt(&data) {
+                Some(Outlines::TrueType) => has_tables,
+                Some(Outlines::Cff) => !has_tables,
+                None => false,
+            },
+            _ => programs::cff(&data),
         };
         if !right {
             self.fail("6.3.4", "6.2.11.4.1", "/FontFile");
@@ -1477,27 +1587,42 @@ impl<'a> Checker<'a> {
             }
             None => None,
         };
-        let composite = is(dict, b"Subtype", b"Type0");
-        // What the codes of these collections mean is known without the file.
-        let collected = composite && {
-            let info = descendant(dict).and_then(|d| d.get::<Dict<'a>>(b"CIDSystemInfo"));
-            let order = info.and_then(|i| i.get::<Text<'a>>(b"Ordering"));
-            order.is_some_and(|o| matches!(o.as_bytes(), b"GB1" | b"CNS1" | b"Japan1" | b"Korea1"))
-        };
-        if collected {
+        if map.as_ref().is_some_and(|map| map.broken) {
+            self.fail("", "6.2.11.7.2", "/ToUnicode");
             return;
         }
-        if composite && font.spaces.is_empty() {
-            if map.is_none() {
+        let composite = is(dict, b"Subtype", b"Type0");
+        // Bytes that the font has no code for are no letters that anybody can read.
+        if font.unmapped {
+            self.fail("", "6.2.11.7.2", "/Encoding");
+            return;
+        }
+        // What the codes of these collections mean is known without the file.
+        let info = descendant(dict).and_then(|d| d.get::<Dict<'a>>(b"CIDSystemInfo"));
+        let order = info.as_ref().and_then(collection).filter(|_| composite);
+        let encoding = dict.get::<Name<'a>>(b"Encoding");
+        let listed = order.is_some() && encoding.and_then(|name| order_of(&name)) == order;
+        if composite && font.spaces.is_empty() && !listed {
+            if map.is_none() && order.is_none() {
                 self.fail("", "6.2.11.7.2", "/ToUnicode");
                 return;
             }
             // The codes are not known, so nobody can say which of them the map has to have.
             self.unread = true;
         }
+        // Its codes are not known, so all that the map says has to be right.
+        if listed && map.as_ref().is_some_and(|map| !map.is_sound()) {
+            self.fail("", "6.2.11.7.2", "/ToUnicode");
+            return;
+        }
+        let is_part = map.as_ref().is_some_and(|map| map.is_part);
         for &(size, code) in &font.codes {
             let known = map.as_ref().and_then(|map| map.meaning(size, code));
             let known = match known {
+                None if listed => Some(true),
+                // The collection has a meaning for it, but which letter of it this is was not
+                // looked up here. Or the rest of the map is in another one.
+                None if order.is_some() || is_part => None,
                 None if composite => Some(false),
                 None => by_name(dict, code),
                 known => known,
@@ -1527,24 +1652,29 @@ impl<'a> Checker<'a> {
                 if file.get::<Name<'a>>(b"AFRelationship").is_none() {
                     self.fail("", "6.8", "/AFRelationship");
                 }
-                if file.obj_id().is_some_and(|id| !self.linked.contains(&id)) {
+                if !self.linked.contains(&identity(&file)) {
                     self.fail("", "6.8", "/AF");
                 }
             }
-            let Some(data) = file.get::<Dict<'a>>(b"EF") else {
-                continue;
-            };
-            let mut seen = HashSet::new();
+            let data = file.get::<Dict<'a>>(b"EF").unwrap_or_default();
+            let mut streams = Vec::new();
             for key in data.keys() {
-                let Some(stream) = data.get::<Stream<'a>>(&key) else {
-                    continue;
-                };
+                match data.get::<Stream<'a>>(&key) {
+                    Some(stream) => streams.push(stream),
+                    None => self.fail("", "6.8", "/EF"),
+                }
+            }
+            if streams.is_empty() {
+                self.fail("", "6.8", "/EF");
+            }
+            let mut seen = HashSet::new();
+            for stream in streams {
                 if !seen.insert(stream.obj_id()) {
                     continue;
                 }
                 if self.part == 3 {
                     let kind = stream.dict().get::<Name<'a>>(b"Subtype");
-                    if !kind.is_some_and(|k| k.contains(&b'/')) {
+                    if !kind.is_some_and(|kind| is_media_type(&kind)) {
                         self.fail("", "6.8", "/EmbeddedFile /Subtype");
                     }
                 } else {
@@ -1587,8 +1717,11 @@ impl Font<'_> {
                 let code = &text[..n];
                 self.spaces.iter().any(|space| space.holds(code))
             });
-            if let Some(code) = found.and_then(|n| code(&text[..n])) {
-                self.codes.insert(code);
+            match found.and_then(|n| code(&text[..n])) {
+                Some(code) => {
+                    self.codes.insert(code);
+                }
+                None => self.unmapped = true,
             }
             text = &text[found.unwrap_or(1)..];
         }
@@ -1606,6 +1739,45 @@ fn descendant<'a>(font: &Dict<'a>) -> Option<Dict<'a>> {
     dicts(font.get::<Array<'a>>(b"DescendantFonts"))
         .into_iter()
         .next()
+}
+
+/// A type and a kind of it, as RFC 2045 writes them, without parameters.
+fn is_media_type(name: &[u8]) -> bool {
+    let token = |part: &[u8]| {
+        let plain = |b: &u8| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(b);
+        !part.is_empty() && part.iter().all(plain)
+    };
+    let slash = name.iter().position(|b| *b == b'/');
+    slash.is_some_and(|at| token(&name[..at]) && token(&name[at + 1..]))
+}
+
+/// The collections of letters whose meaning is known without the file.
+const ORDERS: [&[u8]; 4] = [b"GB1", b"CNS1", b"Japan1", b"Korea1"];
+
+/// Which of them a font has.
+fn collection(info: &Dict<'_>) -> Option<&'static [u8]> {
+    let text = |key: &[u8]| info.get::<Text<'_>>(key).map(|t| t.as_bytes().to_vec());
+    let order =
+        text(b"Ordering").filter(|_| text(b"Registry").as_deref() == Some(&b"Adobe"[..]))?;
+    ORDERS.into_iter().find(|known| **known == *order)
+}
+
+/// Which of them the codes of a CMap of ISO 32000 lead to. None for the two that change nothing.
+fn order_of(cmap: &[u8]) -> Option<&'static [u8]> {
+    if !among(CMAPS, cmap) || cmap.starts_with(b"Identity-") {
+        return None;
+    }
+    let begins = |with: &[&[u8]]| with.iter().any(|start| cmap.starts_with(start));
+    let order: &[u8] = if begins(&[b"GB", b"UniGB"]) {
+        b"GB1"
+    } else if begins(&[b"B5pc", b"HKscs", b"ETen", b"CNS", b"UniCNS"]) {
+        b"CNS1"
+    } else if begins(&[b"KSC", b"UniKS"]) {
+        b"Korea1"
+    } else {
+        b"Japan1"
+    };
+    Some(order)
 }
 
 /// Six capitals and a plus stand before the name of a font that has only some of its letters.
@@ -1697,46 +1869,8 @@ fn filters<'a>(dict: &Dict<'a>) -> Vec<(Name<'a>, Option<Dict<'a>>)> {
     }
 }
 
-/// The numbers of the objects in a list, and in the lists in it.
-fn references(list: Option<Array<'_>>, depth: usize) -> HashSet<ObjectIdentifier> {
-    let mut found = HashSet::new();
-    let Some(list) = list.filter(|_| depth < 32) else {
-        return found;
-    };
-    for item in list.raw_iter() {
-        match item {
-            MaybeRef::Ref(id) => {
-                found.insert(id.into());
-            }
-            MaybeRef::NotRef(Object::Array(inner)) => {
-                found.extend(references(Some(inner), depth + 1));
-            }
-            MaybeRef::NotRef(_) => {}
-        }
-    }
-    found
-}
-
-/// The head of an ICC profile.
-struct Profile {
-    major: u8,
-    class: [u8; 4],
-    space: [u8; 4],
-}
-
+/// Facts about the profile that depend on the file it is in.
 impl Profile {
-    fn read(data: &[u8]) -> Option<Self> {
-        let four = |at: usize| -> Option<[u8; 4]> { data.get(at..at + 4)?.try_into().ok() };
-        if data.len() < 128 || four(36)? != *b"acsp" {
-            return None;
-        }
-        Some(Self {
-            major: data[8],
-            class: four(12)?,
-            space: four(16)?,
-        })
-    }
-
     /// Its version is one that this part knows, and it has as many colours as the stream says.
     fn fits(&self, stream: &Stream<'_>, part: u8) -> bool {
         let count = match &self.space {
@@ -1764,11 +1898,52 @@ impl Profile {
     }
 }
 
-const PDFA: &str = "http://www.aiim.org/pdfa/ns/id/";
+/// How many numbers a colour of this space has. `None` for one that can't stand for the colours of
+/// a device: ISO 32000 leaves out Lab, Indexed and Pattern.
+fn components(space: &Object<'_>) -> Option<usize> {
+    let items: Vec<Object<'_>> = match space {
+        Object::Name(_) => vec![space.clone()],
+        Object::Array(items) => items.filter_iter::<Object<'_>>().take(3).collect(),
+        _ => return None,
+    };
+    let Object::Name(kind) = items.first()? else {
+        return None;
+    };
+    match kind.as_ref() {
+        b"DeviceGray" | b"CalGray" | b"Separation" => Some(1),
+        b"DeviceRGB" | b"CalRGB" => Some(3),
+        b"DeviceCMYK" => Some(4),
+        b"ICCBased" => match items.get(1)? {
+            Object::Stream(stream) => match number(stream.dict(), b"N")? {
+                1.0 => Some(1),
+                3.0 => Some(3),
+                4.0 => Some(4),
+                _ => None,
+            },
+            _ => None,
+        },
+        b"DeviceN" => match items.get(1)? {
+            Object::Array(names) => Some(names.raw_iter().count()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 const PDF: &str = "http://ns.adobe.com/pdf/1.3/";
 const XMP: &str = "http://ns.adobe.com/xap/1.0/";
-const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// How something is written in the packet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Value {
+    Plain,
+    Date,
+    /// Once for each language, and once for everybody.
+    Languages,
+    List,
+}
 
 /// The element, or something it says about itself, is of this kind.
 fn has(node: &roxmltree::Node<'_, '_>, space: &str) -> bool {
@@ -1777,27 +1952,51 @@ fn has(node: &roxmltree::Node<'_, '_>, space: &str) -> bool {
             || node.attributes().any(|a| a.namespace() == Some(space)))
 }
 
-/// What the packet says under this name: one text, or each one of a list.
-fn values(xml: &roxmltree::Document<'_>, space: &str, name: &str) -> Vec<String> {
+/// The names in what an instruction for a program says: `begin="" id=""`.
+fn said_by(mut text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    while let Some((name, rest)) = text.split_once('=') {
+        names.push(name.trim());
+        let rest = rest.trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            break;
+        };
+        let Some((_, after)) = rest[1..].split_once(quote) else {
+            break;
+        };
+        text = after;
+    }
+    names
+}
+
+/// What the packet says of the file itself under this name, and how often it does.
+fn values(xml: &roxmltree::Document<'_>, space: &str, name: &str, kind: Value) -> Vec<String> {
     let text = |node: roxmltree::Node<'_, '_>| -> String {
         let parts = node.descendants().filter(|n| n.is_text());
         parts.filter_map(|n| n.text()).collect()
     };
-    for node in xml.descendants() {
-        if let Some(value) = node.attribute((space, name)) {
-            return vec![value.into()];
+    let plain = matches!(kind, Value::Plain | Value::Date);
+    let mut found = Vec::new();
+    for about in descriptions(xml) {
+        if let Some(value) = about.attribute((space, name)).filter(|_| plain) {
+            found.push(value.into());
         }
-        if node.has_tag_name((space, name)) {
-            let items = node.descendants().filter(|n| n.has_tag_name((RDF, "li")));
-            let items: Vec<String> = items.map(text).collect();
-            return if items.is_empty() {
-                vec![text(node)]
-            } else {
-                items
-            };
+        for node in about.children().filter(|n| n.has_tag_name((space, name))) {
+            if plain {
+                found.push(text(node));
+                continue;
+            }
+            let list = if kind == Value::List { "Seq" } else { "Alt" };
+            let lists = node.children().filter(|n| n.has_tag_name((RDF, list)));
+            for item in lists.flat_map(|l| l.children()) {
+                let everybody = item.attribute((XML, "lang")) == Some("x-default");
+                if item.has_tag_name((RDF, "li")) && (kind == Value::List || everybody) {
+                    found.push(text(item));
+                }
+            }
         }
     }
-    Vec::new()
+    found
 }
 
 /// Seconds from a date of a PDF or of its metadata. Both may end early.
@@ -1856,102 +2055,190 @@ fn code(bytes: &[u8]) -> Option<(u8, u32)> {
     Some((size, code))
 }
 
+#[derive(Clone)]
 enum Meaning {
-    /// The text of the first code. The last unit goes up with the code.
-    From(Vec<u16>),
+    /// The text of the first code. The last unit goes up with the code. `None` is no text.
+    From(Option<Rc<[u16]>>),
     /// Whether each code has a text.
-    Each(Vec<bool>),
+    Each(Rc<[bool]>),
+}
+
+/// Codes that follow each other.
+#[derive(Clone)]
+struct Span {
+    to: u32,
+    /// The code that `meaning` begins with. The start of the span can be cut off.
+    base: u32,
+    meaning: Meaning,
 }
 
 struct CMap {
     spaces: Vec<Codes>,
-    /// By the length and the first code of a range: its last code, and what it means.
-    ranges: BTreeMap<(u8, u32), (u32, Meaning)>,
+    /// By the length and the first code. No two of them have the same code.
+    spans: BTreeMap<(u8, u32), Span>,
+    /// It is not written as a map is.
+    broken: bool,
+    /// It is built on another one.
+    is_part: bool,
 }
 
-fn units(bytes: &[u8]) -> Vec<u16> {
-    let unit = |pair: &[u8]| pair.iter().fold(0, |unit, b| (unit << 8) | u16::from(*b));
-    bytes.chunks(2).map(unit).collect()
+/// A text in UTF-16 with at least one letter, and only with letters.
+fn text_of(bytes: &[u8]) -> Option<Rc<[u16]>> {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    let units: Rc<[u16]> = pairs.iter().map(|b| u16::from_be_bytes(*b)).collect();
+    (rest.is_empty() && is_text(&units)).then_some(units)
 }
 
 fn is_text(units: &[u16]) -> bool {
-    !units.is_empty() && !units.iter().any(|u| matches!(u, 0 | 0xFEFF | 0xFFFE))
+    let mut letters = char::decode_utf16(units.iter().copied());
+    let right = |c: char| !matches!(c, '\0' | '\u{FEFF}' | '\u{FFFE}');
+    !units.is_empty() && letters.all(|letter| letter.is_ok_and(right))
 }
 
 impl CMap {
     fn read(data: &[u8]) -> Self {
         let mut map = Self {
             spaces: Vec::new(),
-            ranges: BTreeMap::new(),
+            spans: BTreeMap::new(),
+            broken: false,
+            is_part: false,
         };
         let mut tokens = Tokens { data, at: 0 };
         while let Some(token) = tokens.next() {
-            match token {
-                Token::Word(b"begincodespacerange") => {
-                    while let Some(Token::Hex(low)) = tokens.next() {
-                        let Some(Token::Hex(high)) = tokens.next() else {
-                            break;
-                        };
-                        if low.len() == high.len() {
-                            map.spaces.push(Codes { low, high });
-                        }
-                    }
+            let whole = match token {
+                Token::Word(b"begincodespacerange") => map.read_spaces(&mut tokens),
+                Token::Word(b"beginbfchar") => map.read_letters(&mut tokens),
+                Token::Word(b"beginbfrange") => map.read_ranges(&mut tokens),
+                Token::Word(b"usecmap") => {
+                    map.is_part = true;
+                    Some(())
                 }
-                Token::Word(b"beginbfchar") => {
-                    while let Some(Token::Hex(from)) = tokens.next() {
-                        let text = match tokens.next() {
-                            Some(Token::Hex(text)) => units(&text),
-                            // The name of a letter.
-                            Some(Token::Word(_)) => vec![1],
-                            _ => break,
-                        };
-                        if let Some((size, from)) = code(&from) {
-                            let range = (from, Meaning::From(text));
-                            map.ranges.insert((size, from), range);
-                        }
-                    }
-                }
-                Token::Word(b"beginbfrange") => {
-                    while let Some(Token::Hex(from)) = tokens.next() {
-                        let Some(Token::Hex(to)) = tokens.next() else {
-                            break;
-                        };
-                        let meaning = match tokens.next() {
-                            Some(Token::Hex(text)) => Meaning::From(units(&text)),
-                            Some(Token::Open) => {
-                                let mut each = Vec::new();
-                                while let Some(Token::Hex(text)) = tokens.next() {
-                                    each.push(is_text(&units(&text)));
-                                }
-                                Meaning::Each(each)
-                            }
-                            _ => break,
-                        };
-                        if let (Some((size, from)), Some((_, to))) = (code(&from), code(&to)) {
-                            map.ranges.insert((size, from), (to, meaning));
-                        }
-                    }
-                }
-                _ => {}
-            }
+                _ => Some(()),
+            };
+            map.broken |= whole.is_none();
         }
         map
     }
 
+    /// `None` when the list is not whole, as in the next two.
+    fn read_spaces(&mut self, tokens: &mut Tokens<'_>) -> Option<()> {
+        loop {
+            let low = match tokens.next()? {
+                Token::Hex(low) => low?,
+                Token::Word(b"endcodespacerange") => return Some(()),
+                _ => return None,
+            };
+            let Token::Hex(high) = tokens.next()? else {
+                return None;
+            };
+            let high = high?;
+            let follows = low.iter().zip(&high).all(|(low, high)| low <= high);
+            if low.len() != high.len() || !(1..=4).contains(&low.len()) || !follows {
+                return None;
+            }
+            self.spaces.push(Codes { low, high });
+        }
+    }
+
+    fn read_letters(&mut self, tokens: &mut Tokens<'_>) -> Option<()> {
+        loop {
+            let from = match tokens.next()? {
+                Token::Hex(from) => code(&from?)?,
+                Token::Word(b"endbfchar") => return Some(()),
+                _ => return None,
+            };
+            let text = match tokens.next()? {
+                Token::Hex(text) => text.and_then(|text| text_of(&text)),
+                Token::Word(b"endbfchar") => return None,
+                // The name of a letter is no text here.
+                _ => None,
+            };
+            self.insert(from, from.1, Meaning::From(text));
+        }
+    }
+
+    fn read_ranges(&mut self, tokens: &mut Tokens<'_>) -> Option<()> {
+        loop {
+            let from = match tokens.next()? {
+                Token::Hex(from) => code(&from?)?,
+                Token::Word(b"endbfrange") => return Some(()),
+                _ => return None,
+            };
+            let Token::Hex(to) = tokens.next()? else {
+                return None;
+            };
+            let to = code(&to?)?;
+            let meaning = match tokens.next()? {
+                Token::Hex(text) => Meaning::From(text.and_then(|text| text_of(&text))),
+                Token::Open => {
+                    let mut each = Vec::new();
+                    loop {
+                        each.push(match tokens.next()? {
+                            Token::Close => break,
+                            Token::Hex(text) => text.is_some_and(|t| text_of(&t).is_some()),
+                            Token::Word(b"endbfrange") => return None,
+                            _ => false,
+                        });
+                    }
+                    Meaning::Each(each.into())
+                }
+                _ => return None,
+            };
+            if from.0 != to.0 || from.1 > to.1 {
+                return None;
+            }
+            self.insert(from, to.1, meaning);
+        }
+    }
+
+    /// What is said later counts, and leaves the rest of an earlier span as it was.
+    fn insert(&mut self, (size, from): (u8, u32), to: u32, meaning: Meaning) {
+        let before = self.spans.range_mut(..(size, from)).next_back();
+        if let Some((_, span)) = before.filter(|(key, span)| key.0 == size && span.to >= from) {
+            let rest = span.clone();
+            span.to = from - 1;
+            if rest.to > to {
+                self.spans.insert((size, to + 1), rest);
+            }
+        }
+        while let Some((&key, _)) = self.spans.range((size, from)..=(size, to)).next() {
+            let rest = self.spans.remove(&key).filter(|span| span.to > to);
+            if let Some(rest) = rest {
+                self.spans.insert((size, to + 1), rest);
+            }
+        }
+        let base = from;
+        self.spans.insert((size, from), Span { to, base, meaning });
+    }
+
+    /// Everything that it has is a text.
+    fn is_sound(&self) -> bool {
+        self.spans
+            .iter()
+            .all(|(&(size, from), span)| match &span.meaning {
+                Meaning::From(_) => {
+                    let right = |code| self.meaning(size, code) == Some(true);
+                    right(from) && right(span.to)
+                }
+                Meaning::Each(each) => each.iter().all(|is| *is),
+            })
+    }
+
     /// Whether this code has a text, or `None` when the map does not know it.
     fn meaning(&self, size: u8, code: u32) -> Option<bool> {
-        let (&(length, from), (to, meaning)) = self.ranges.range(..=(size, code)).next_back()?;
-        if length != size || code > *to {
+        let (&(length, _), span) = self.spans.range(..=(size, code)).next_back()?;
+        if length != size || code > span.to {
             return None;
         }
-        let further = code - from;
-        match meaning {
-            Meaning::From(text) => {
-                let mut text = text.clone();
-                if let Some(last) = text.last_mut() {
-                    *last = last.wrapping_add(further as u16);
-                }
-                Some(is_text(&text))
+        let further = code - span.base;
+        match &span.meaning {
+            Meaning::From(None) => Some(false),
+            Meaning::From(Some(text)) => {
+                let (last, before) = text.split_last()?;
+                let last = u16::try_from(further)
+                    .ok()
+                    .and_then(|n| last.checked_add(n));
+                Some(last.is_some_and(|last| is_text(&[before, &[last]].concat())))
             }
             Meaning::Each(each) => each.get(further as usize).copied(),
         }
@@ -1959,7 +2246,8 @@ impl CMap {
 }
 
 enum Token<'d> {
-    Hex(Vec<u8>),
+    /// `None` when it is no whole number of bytes.
+    Hex(Option<Vec<u8>>),
     Open,
     Close,
     Word(&'d [u8]),
@@ -1991,12 +2279,14 @@ impl<'d> Iterator for Tokens<'d> {
                 b'<' => {
                     let end = rest.iter().position(|b| *b == b'>')?;
                     self.at += end + 1;
-                    let digits = rest[..end]
-                        .iter()
-                        .filter_map(|b| char::from(*b).to_digit(16));
-                    let digits: Vec<u8> = digits.map(|d| d as u8).collect();
-                    let byte = |pair: &[u8]| (pair[0] << 4) | pair.get(1).copied().unwrap_or(0);
-                    return Some(Token::Hex(digits.chunks(2).map(byte).collect()));
+                    let bytes = rest[..end].iter().filter(|b| !b.is_ascii_whitespace());
+                    let digits = bytes.map(|b| char::from(*b).to_digit(16).map(|d| d as u8));
+                    let digits: Option<Vec<u8>> = digits.collect();
+                    return Some(Token::Hex(digits.and_then(|digits| {
+                        let (pairs, rest) = digits.as_chunks::<2>();
+                        let bytes = pairs.iter().map(|[high, low]| (high << 4) | low);
+                        rest.is_empty().then(|| bytes.collect())
+                    })));
                 }
                 b'(' => {
                     let (mut open, mut escaped) = (1, false);

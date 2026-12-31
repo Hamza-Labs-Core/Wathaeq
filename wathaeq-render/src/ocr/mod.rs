@@ -12,6 +12,8 @@ use wathaeq_core::{
 const MOST_PICTURES: usize = 64;
 /// A picture that is not this many points wide and high has no line of text.
 const SMALLEST: f32 = 8.0;
+/// To find the pictures that touch, no more places than this are looked at.
+const MOST_LOOKED: usize = 40_000_000;
 
 /// The page is a picture, and has hardly a letter that can be searched.
 pub fn scanned(page: &PageText) -> bool {
@@ -31,6 +33,15 @@ pub fn needs_ocr(page: &PageText) -> bool {
     scanned(page) || !pictures(page).is_empty()
 }
 
+/// What can be seen of each picture on a page.
+fn images(page: &PageText) -> impl Iterator<Item = Rect> + '_ {
+    let images = page
+        .paints
+        .iter()
+        .filter(|p| matches!(p.1, SourcePaint::Image));
+    images.map(|p| p.0)
+}
+
 /// The places of the pictures on a page. Those that touch are one, because scans come in strips.
 fn pictures(page: &PageText) -> Vec<Rect> {
     // Without all of its letters nobody knows which words the page already has.
@@ -38,21 +49,42 @@ fn pictures(page: &PageText) -> Vec<Rect> {
         return Vec::new();
     }
     let mut found: Vec<Rect> = Vec::new();
-    for (place, paint) in &page.paints {
-        if !matches!(paint, SourcePaint::Image) {
-            continue;
-        }
-        let mut place = *place;
-        while let Some(at) = found.iter().position(|other| touch(other, &place)) {
+    let mut looked = 0;
+    for mut place in images(page) {
+        loop {
+            looked += found.len();
+            let Some(at) = found.iter().position(|other| touch(other, &place)) else {
+                break;
+            };
             place = around(found.swap_remove(at), place);
         }
         found.push(place);
-        if found.len() > MOST_PICTURES {
-            found = found.into_iter().reduce(around).into_iter().collect();
+        if looked > MOST_LOOKED {
+            found = images(page).reduce(around).into_iter().collect();
+            break;
         }
     }
+    // Dots and small signs are no reason to read all of the page.
     found.retain(|r| r.w >= SMALLEST && r.h >= SMALLEST);
+    if found.len() > MOST_PICTURES {
+        found = found.into_iter().reduce(around).into_iter().collect();
+    }
     found
+}
+
+/// At least half of the word is on a picture. What is between pictures is no part of any, and its
+/// letters are letters of the file or drawings.
+fn on_image(page: &PageText, word: &Rect) -> bool {
+    const ACROSS: u8 = 8;
+    const DOWN: u8 = 4;
+    let near: Vec<Rect> = images(page).filter(|r| touch(r, word)).collect();
+    let points = (0..DOWN).flat_map(|y| (0..ACROSS).map(move |x| (x, y)));
+    let inside = points.filter(|&(x, y)| {
+        let x = word.x + word.w * (f32::from(x) + 0.5) / f32::from(ACROSS);
+        let y = word.y + word.h * (f32::from(y) + 0.5) / f32::from(DOWN);
+        near.iter().any(|r| r.contains(x, y))
+    });
+    2 * inside.count() >= usize::from(ACROSS) * usize::from(DOWN)
 }
 
 fn touch(a: &Rect, b: &Rect) -> bool {
@@ -103,7 +135,8 @@ pub fn searchable(
     let doc = edit.live_document()?;
     let mut found = Vec::new();
     let mut remaining = doc.limits().max_total_decompressed_bytes;
-    let (mut read, mut kept, mut doubled) = (0_usize, 0_usize, 0_usize);
+    let (mut read, mut kept) = (0_usize, 0_usize);
+    let (mut doubled, mut outside) = (0_usize, 0_usize);
     for (i, &page) in pages.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
@@ -173,6 +206,10 @@ pub fn searchable(
                     w: (r - l) as f32 / sx,
                     h: (b - t) as f32 / sy,
                 };
+                if !scan && !on_image(existing, &seen) {
+                    outside += 1;
+                    continue;
+                }
                 if taken(existing, &seen) {
                     doubled += 1;
                     continue;
@@ -199,6 +236,7 @@ pub fn searchable(
         with_words = found.len(),
         words = kept,
         already_there = doubled,
+        beside_pictures = outside,
         "text recognition finished"
     );
     if stop.load(Ordering::Relaxed) {

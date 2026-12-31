@@ -121,6 +121,18 @@ fn checker(by: Validator) -> (&'static str, &'static str) {
     }
 }
 
+/// What to do when a veraPDF that is set up can't start. Empty when that is not so.
+fn repair() -> (&'static str, &'static str) {
+    if archive::verapdf_broken() {
+        (
+            " veraPDF could not start. Check that Java is installed and that WATHAEQ_VERAPDF_JAR is the full path of its JAR.",
+            " تعذّر تشغيل veraPDF. تأكد من أن Java مثبّتة وأن متغيّر البيئة WATHAEQ_VERAPDF_JAR يحمل المسار الكامل لملف JAR.",
+        )
+    } else {
+        ("", "")
+    }
+}
+
 /// What a file that passed was not checked for. veraPDF has every rule.
 fn limits_of(by: Validator) -> (&'static str, &'static str) {
     match by {
@@ -158,10 +170,13 @@ impl Job {
                         &format!("لم يستوفِ الملف الأصلي قواعد PDF/A ({ar}). راجع {rules}."),
                     )
                 }
-                Check::Incomplete => failed(
-                    &format!("PDF/A check incomplete ({en}). Conformance is unknown."),
-                    &format!("لم يكتمل فحص PDF/A ({ar}). تعذّر تحديد المطابقة."),
-                ),
+                Check::Incomplete => {
+                    let (rest, rest_ar) = repair();
+                    failed(
+                        &format!("PDF/A check incomplete ({en}). Conformance is unknown.{rest}"),
+                        &format!("لم يكتمل فحص PDF/A ({ar}). تعذّر تحديد المطابقة.{rest_ar}"),
+                    )
+                }
             };
         }
         if (self.edit.requires_decrypt_consent() || self.edit.protection().is_some())
@@ -184,9 +199,12 @@ impl Job {
             "archive" => {
                 let copy = wathaeq_render::formats::archive(&self.edit, self.consent, &self.stop);
                 let Ok(copy) = copy else {
+                    let (rest, rest_ar) = repair();
                     return failed(
-                        "Could not verify a complete PDF/A-2b copy. Nothing was saved.",
-                        "تعذّر التحقق من نسخة PDF/A-2b كاملة. لم يُحفظ شيء.",
+                        &format!(
+                            "Could not verify a complete PDF/A-2b copy. Nothing was saved.{rest}"
+                        ),
+                        &format!("تعذّر التحقق من نسخة PDF/A-2b كاملة. لم يُحفظ شيء.{rest_ar}"),
                     );
                 };
                 archived = Some((copy.by, copy.rendered));

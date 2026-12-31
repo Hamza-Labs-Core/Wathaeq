@@ -2155,7 +2155,15 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                         .into();
                         archive.bytes
                     })
-                    .map_err(|_| Error::InvalidPdf("PDF/A-2b verification failed".into())),
+                    .map_err(|_| {
+                        let why = if wathaeq_core::archive::verapdf_broken() {
+                            "PDF/A-2b verification failed: veraPDF is set up but could not start. \
+                             Check Java and WATHAEQ_VERAPDF_JAR"
+                        } else {
+                            "PDF/A-2b verification failed"
+                        };
+                        Error::InvalidPdf(why.into())
+                    }),
                 "export-comments" => {
                     let (rows, capped) = edit.marks();
                     if capped {

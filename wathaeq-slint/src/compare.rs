@@ -848,6 +848,61 @@ impl Looking<'_> {
         }
     }
 
+    /// The letters of either page that the other one does not have at the same place: those of the
+    /// changes, and those that moved.
+    fn changed_letters(&self, a: usize, b: usize) -> Vec<Rect> {
+        let (Some(old), Some(new)) = (self.text(0, a), self.text(1, b)) else {
+            return Vec::new();
+        };
+        let letters = |text: &PageText| -> Vec<(Range<usize>, Rect)> {
+            let glyphs = text
+                .glyphs
+                .iter()
+                .map(|g| (g.byte_start..g.byte_end, g.rect));
+            let is_seen = |(range, _): &(Range<usize>, Rect)| {
+                let letter = text.text.get(range.clone());
+                letter.is_none_or(|letter| !letter.trim().is_empty())
+            };
+            glyphs.filter(is_seen).collect()
+        };
+        let changed = |file: usize, page: usize| -> Vec<Range<usize>> {
+            let parts = self.found.changes.iter();
+            let parts = parts.map(|c| if file == 0 { &c.old } else { &c.new });
+            let spots = parts.flat_map(|p| &p.spots).filter(|s| s.page == page);
+            let mut ranges: Vec<Range<usize>> = spots.map(|s| s.range.clone()).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            ranges
+        };
+        let (olds, news) = (letters(old), letters(new));
+        let (old_squares, new_squares) = (by_square(old, &olds), by_square(new, &news));
+        let mut out = Vec::new();
+        for (text, all, others, ranges) in [
+            (old, &olds, &new_squares, changed(0, a)),
+            (new, &news, &old_squares, changed(1, b)),
+        ] {
+            for (range, r) in all {
+                let before = ranges.partition_point(|spot| spot.start < range.end);
+                let is_changed = ranges[..before]
+                    .last()
+                    .is_some_and(|spot| spot.end > range.start);
+                let letter = text.text.get(range.clone()).unwrap_or_default();
+                let (x, y) = square(r);
+                let near = [-1, 0, 1].map(|by: i32| (x.saturating_add(by), y.saturating_add(by)));
+                let stays = || {
+                    let mut around = near.iter().flat_map(|(x, _)| near.map(|(_, y)| (*x, y)));
+                    around.any(|(x, y)| {
+                        let there = others.get(&(letter, x, y));
+                        there.is_some_and(|all| all.iter().any(|o| is_near(r, o, NEAR_LETTER)))
+                    })
+                };
+                if is_changed || !stays() {
+                    out.push(*r);
+                }
+            }
+        }
+        out
+    }
+
     /// The points that are close to a letter of either page.
     fn at_letters(&self, a: usize, b: usize) -> impl Fn(f32, f32) -> bool + '_ {
         let texts = [self.text(0, a), self.text(1, b)];
@@ -873,6 +928,25 @@ impl Looking<'_> {
         });
         areas.collect()
     }
+}
+
+/// The point of a page that a letter begins at, without its fraction.
+fn square(r: &Rect) -> (i32, i32) {
+    (r.x.floor() as i32, r.y.floor() as i32)
+}
+
+/// Letters by what they are and where, so that only a few have to be looked at to find one.
+fn by_square<'t>(
+    text: &'t PageText,
+    letters: &[(Range<usize>, Rect)],
+) -> HashMap<(&'t str, i32, i32), Vec<Rect>> {
+    let mut squares: HashMap<(&str, i32, i32), Vec<Rect>> = HashMap::new();
+    for (range, r) in letters {
+        let letter = text.text.get(range.clone()).unwrap_or_default();
+        let (x, y) = square(r);
+        squares.entry((letter, x, y)).or_default().push(*r);
+    }
+    squares
 }
 
 /// The letters of a header or footer.
@@ -1249,6 +1323,12 @@ fn compare(
             caches = [RenderCache::new(), RenderCache::new()];
         }
         let but = look.numbered((a, b));
+        // Letters that stay as they are hide the same on both pages.
+        let changed = if matches!(how, How::Edited) {
+            look.changed_letters(a, b)
+        } else {
+            Vec::new()
+        };
         let seen = guarded(|| {
             let scale = if let How::All(scale) = how {
                 scale
@@ -1290,12 +1370,13 @@ fn compare(
                     differences(sheets.0, sheets.1, listed, noted, cancel)?
                 }
                 How::Edited => {
-                    let (pictures, letters) = (look.on_pictures(a, b), look.at_letters(a, b));
+                    let pictures = look.on_pictures(a, b);
+                    let letters = |x: f32, y: f32| changed.iter().any(|r| holds(r, 4.0, x, y));
                     let drawings = look.on_other_drawings(a, b);
                     // Some of the drawings are at places that nobody knows.
                     let anywhere = look.is_complex(a, b);
                     // Other words hide other parts of a picture, so what is under them is noted. On
-                    // a drawing they are only words.
+                    // a drawing that is the same they are only words.
                     let noted = |x: f32, y: f32| {
                         let (px, py) = (x * w, y * h);
                         let drawn = || (anywhere || drawings(px, py)) && !letters(px, py);
@@ -1347,6 +1428,10 @@ fn compare(
         // A box can be drawn as a line, or before another one, and look the same.
         let is_unsure = || {
             if !but.is_empty() && look.has_other_drawing_at(a, b, &but) {
+                return true;
+            }
+            // Part of a drawing that is not the same lies under letters that are not the same either.
+            if look.has_other_drawing_at(a, b, &changed) {
                 return true;
             }
             if !listed {
