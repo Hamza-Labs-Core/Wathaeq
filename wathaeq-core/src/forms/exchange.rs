@@ -49,12 +49,12 @@ fn option(field: &RawField, i: usize) -> String {
 
 /// Whether a button of the group stands for these words.
 fn has_words(field: &RawField, words: &str) -> bool {
-    let mut all = field.widgets.iter().filter_map(|w| w.export.as_deref());
-    all.any(|text| text == words)
+    field.widgets.iter().any(|w| w.option() == words)
 }
 
 /// Whether the data says that no button is on. The state `Off` always does. The word does unless
-/// it is that of a button. In such a group a value without words means it.
+/// it is that of a button. In such a group a value without words means it, unless a button has
+/// none either. A button field without any value always means it.
 fn is_off(field: &RawField, data: &Data) -> bool {
     match data {
         Data::State(name) => name == b"Off",
@@ -63,6 +63,7 @@ fn is_off(field: &RawField, data: &Data) -> bool {
             [one] if one.is_empty() => has_words(field, "Off") && !has_words(field, ""),
             _ => false,
         },
+        Data::NoValue => matches!(field.kind, FieldKind::CheckBox | FieldKind::Radio),
         _ => false,
     }
 }
@@ -161,6 +162,13 @@ pub fn export(edit: &EditSession, format: Format) -> Result<Vec<u8>> {
             let data = values(&f, current)?;
             match format {
                 Format::Csv => {
+                    // A cell cannot tell a button without words from no button at all.
+                    if matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio)
+                        && has_words(&f, "Off")
+                        && has_words(&f, "")
+                    {
+                        return Err(invalid());
+                    }
                     csv_cell(&mut out, &f.name, seen.len() == 1);
                     csv_cell(&mut record, &data.join("\n"), seen.len() == 1);
                 }
@@ -196,6 +204,10 @@ pub fn export(edit: &EditSession, format: Format) -> Result<Vec<u8>> {
                         _ => out.push_str(&hex(&data[0].replace('\n', "\r"))),
                     }
                     out.push_str(" >>\n");
+                }
+                // Any words could be those of a button here, so there is no value at all.
+                Format::Xfdf if *current == FieldValue::On(None) && has_words(&f, "Off") => {
+                    write!(out, r#"<field name="{}"/>"#, xml_text(&f.name)?).unwrap();
                 }
                 Format::Xfdf => {
                     write!(out, r#"<field name="{}">"#, xml_text(&f.name)?).unwrap();
@@ -233,6 +245,8 @@ enum Data {
     Text(Vec<String>),
     List(Vec<String>),
     State(Vec<u8>),
+    /// A field of an XFDF file that has no value, not even an empty one.
+    NoValue,
     Invalid,
 }
 
@@ -291,7 +305,7 @@ impl Batch {
             if !values.is_empty() {
                 self.push(name, Data::Text(values))?;
             } else if !kids {
-                self.push(name, Data::Invalid)?;
+                self.push(name, Data::NoValue)?;
             }
         }
         Some(())
