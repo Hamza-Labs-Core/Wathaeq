@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, PageSize, Protection, SaveMode};
 use wathaeq_slint::{
-    CloseAnswer, CloseQuestion, CloseWaits, PartsWriter, Shrinking, TabSet, ViewerWindow,
+    CloseAnswer, CloseQuestion, CloseWaits, PartsWriter, Portable, Shrinking, TabSet, ViewerWindow,
 };
 
 /// Keeps the new file in memory.
@@ -397,6 +397,42 @@ fn recognition_waits_for_confirmation_in_both_languages() {
             finish(&ui);
             assert!(shelf.made.lock().unwrap().is_empty());
             assert!(!ui.get_status().is_empty());
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn an_archive_check_says_who_made_it_in_both_languages() {
+    on_ui_thread(|| {
+        // The full check is used where it is installed.
+        let full = wathaeq_core::archive::verapdf_available();
+        for rtl in [false, true] {
+            let name = if rtl { "pdfa-ar" } else { "pdfa-en" };
+            let (ui, _tabs, shelf, _folder) = window(name, rtl, &common::pages(&["Hello"]), false);
+            ui.invoke_run_command("archive".into());
+            settle(ui.window());
+            let portable = ui.global::<Portable>();
+            for kind in ["check", "archive"] {
+                // The file names no profile that veraPDF could check it with, and the copy does.
+                let who = match (full && kind == "archive", rtl) {
+                    (true, _) => "veraPDF",
+                    (false, false) => "built-in",
+                    (false, true) => "المدمج",
+                };
+                portable.invoke_run(kind.into());
+                wait_until("the archive", || !portable.get_busy());
+                settle(ui.window());
+                let said = portable.get_result();
+                assert!(said.contains(who), "{kind}: {said}");
+                assert!(!said.contains("WATHAEQ_VERAPDF_JAR"), "{said}");
+                // The page has a font by name only, so the file as it is fails and nothing is
+                // written for a check. The copy is made in another way.
+                let made = shelf.made.lock().unwrap();
+                assert_eq!(made.len(), usize::from(kind == "archive"), "{said}");
+                assert_eq!(ui.get_error_text().is_empty(), kind == "archive", "{said}");
+            }
+            assert!(shelf.made.lock().unwrap()[0].starts_with(b"%PDF-1."));
             ui.hide().unwrap();
         }
     });

@@ -15,7 +15,7 @@ use std::{
     },
 };
 use wathaeq_core::{
-    archive::{self, Check},
+    archive::{self, Check, Validator},
     export::{export_office, OfficeFormat},
     recipients::{recipient_ids, Identity, Recipient, MAX_IDENTITY_BYTES},
     Allowed, Document, EditSession, Error, Limits,
@@ -113,9 +113,35 @@ struct Job {
     people: Vec<Recipient>,
 }
 
-fn unavailable() -> Said {
-    failed("PDF/A check incomplete. Install Java and set WATHAEQ_VERAPDF_JAR to the local veraPDF CLI JAR. No archive was saved.",
-    "لم يكتمل فحص PDF/A. ثبّت Java وحدّد مسار ملف veraPDF CLI المحلي في WATHAEQ_VERAPDF_JAR. لم تُحفظ نسخة أرشيفية.")
+/// Whose check it was, in English and in Arabic.
+fn checker(by: Validator) -> (&'static str, &'static str) {
+    match by {
+        Validator::BuiltIn => ("the built-in check", "الفحص المدمج"),
+        Validator::VeraPdf => ("veraPDF", "veraPDF"),
+    }
+}
+
+/// What to do when a veraPDF that is set up can't start. Empty when that is not so.
+fn repair() -> (&'static str, &'static str) {
+    if archive::verapdf_broken() {
+        (
+            " veraPDF could not start. Check that Java is installed and that WATHAEQ_VERAPDF_JAR is the full path of its JAR.",
+            " تعذّر تشغيل veraPDF. تأكد من أن Java مثبّتة وأن متغيّر البيئة WATHAEQ_VERAPDF_JAR يحمل المسار الكامل لملف JAR.",
+        )
+    } else {
+        ("", "")
+    }
+}
+
+/// What a file that passed was not checked for. veraPDF has every rule.
+fn limits_of(by: Validator) -> (&'static str, &'static str) {
+    match by {
+        Validator::BuiltIn => (
+            " It does not cover every PDF/A rule.",
+            " لا يشمل هذا الفحص كل قواعد PDF/A.",
+        ),
+        Validator::VeraPdf => ("", ""),
+    }
 }
 
 impl Job {
@@ -127,23 +153,30 @@ impl Job {
             )
         };
         if self.kind == "check" {
-            return match archive::check(self.edit.base_document(), &self.stop) {
-                Check::Passed(level) => done(
-                    format!("The original passes all PDF/A-{level} checks."),
-                    format!("اجتاز الملف الأصلي جميع فحوص PDF/A-{level}."),
-                ),
+            let found = archive::validate(self.edit.base_document(), &self.stop);
+            let (en, ar) = checker(found.by);
+            return match found.result {
+                Check::Passed(level) => {
+                    let (rest, rest_ar) = limits_of(found.by);
+                    done(
+                        format!("The original passes {en} for PDF/A-{level}.{rest}"),
+                        format!("اجتاز الملف الأصلي {ar} لمستوى PDF/A-{level}.{rest_ar}"),
+                    )
+                }
                 Check::Violations(items) => {
                     let rules = items.join(", ");
                     failed(
-                        &format!("Original fails PDF/A checks. Review {rules}."),
-                        &format!("لم يجتز الملف الأصلي فحص PDF/A. راجع {rules}."),
+                        &format!("Original fails PDF/A checks ({en}). Review {rules}."),
+                        &format!("لم يستوفِ الملف الأصلي قواعد PDF/A ({ar}). راجع {rules}."),
                     )
                 }
-                Check::Unavailable => unavailable(),
-                Check::Incomplete => failed(
-                    "PDF/A check incomplete. Conformance is unknown.",
-                    "لم يكتمل فحص PDF/A. تعذّر تحديد المطابقة.",
-                ),
+                Check::Incomplete => {
+                    let (rest, rest_ar) = repair();
+                    failed(
+                        &format!("PDF/A check incomplete ({en}). Conformance is unknown.{rest}"),
+                        &format!("لم يكتمل فحص PDF/A ({ar}). تعذّر تحديد المطابقة.{rest_ar}"),
+                    )
+                }
             };
         }
         if (self.edit.requires_decrypt_consent() || self.edit.protection().is_some())
@@ -152,7 +185,7 @@ impl Job {
             return failed("Confirm saving an unencrypted Compact copy before changing protection or exporting.",
             "فعّل «تأكيد حفظ نسخة غير مشفرة بوضع مضغوط» قبل تغيير الحماية أو التصدير.");
         }
-        let mut rendered = false;
+        let mut archived = None;
         let (suffix, bytes) = match self.kind.as_str() {
             "protect" => match self.edit.save_for_recipients(&self.people, self.consent) {
                 Ok(bytes) => ("protected.pdf".into(), bytes),
@@ -164,17 +197,17 @@ impl Job {
                 }
             },
             "archive" => {
-                if !archive::available() {
-                    return unavailable();
-                }
                 let copy = wathaeq_render::formats::archive(&self.edit, self.consent, &self.stop);
                 let Ok(copy) = copy else {
+                    let (rest, rest_ar) = repair();
                     return failed(
-                        "Could not verify a complete PDF/A-2b copy. Nothing was saved.",
-                        "تعذّر التحقق من نسخة PDF/A-2b كاملة. لم يُحفظ شيء.",
+                        &format!(
+                            "Could not verify a complete PDF/A-2b copy. Nothing was saved.{rest}"
+                        ),
+                        &format!("تعذّر التحقق من نسخة PDF/A-2b كاملة. لم يُحفظ شيء.{rest_ar}"),
                     );
                 };
-                rendered = copy.rendered;
+                archived = Some((copy.by, copy.rendered));
                 ("archive.pdf".into(), copy.bytes)
             }
             kind @ ("epub" | "cbz" | "md" | "txt" | "html") => {
@@ -219,14 +252,19 @@ impl Job {
         match self.writer.exported(&self.source, &suffix, &bytes) {
             Ok(path) => {
                 let file = name_of(&path);
-                if rendered {
-                    done(
-                        format!("Saved {file} as verified PDF/A-2b with fixed page images."),
-                        format!("حُفظ {file} بصور ثابتة للصفحات بعد التحقق من مطابقته لـ PDF/A-2b."),
-                    )
+                let Some((by, rendered)) = archived else {
+                    return done(format!("Saved {file}."), format!("حُفظ {file}."));
+                };
+                let ((en, ar), (rest, rest_ar)) = (checker(by), limits_of(by));
+                let (pictures, pictures_ar) = if rendered {
+                    (" with fixed page images", " بصور ثابتة للصفحات")
                 } else {
-                    done(format!("Saved {file}."), format!("حُفظ {file}."))
-                }
+                    ("", "")
+                };
+                done(
+                    format!("Saved {file}{pictures}. It passes {en} for PDF/A-2b.{rest}"),
+                    format!("حُفظ {file}{pictures_ar}، واجتاز {ar} لمستوى PDF/A-2b.{rest_ar}"),
+                )
             }
             Err(e) => not_written(&e),
         }

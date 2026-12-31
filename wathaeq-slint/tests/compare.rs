@@ -8,7 +8,7 @@ use slint::{ComponentHandle, Model};
 use std::path::PathBuf;
 use std::rc::Rc;
 use wathaeq_core::{
-    measure_text, Allowed, EditSession, Limits, PageSize, Protection, Rect, SaveMode,
+    measure_text, Allowed, Document, EditSession, Limits, PageSize, Protection, Rect, SaveMode,
 };
 use wathaeq_slint::{CompareRow, Comparing, TabSet, ViewerWindow};
 
@@ -436,7 +436,7 @@ fn a_small_change_never_ends_in_no_differences() {
         );
         let (found, status) = said(whole, broken);
         assert!(
-            !found.is_empty() || status.contains("that are not marked: 1."),
+            !found.is_empty() || status.contains("unmarked differences or uncertain parts: 1."),
             "{status}"
         );
     });
@@ -637,15 +637,15 @@ fn only_what_was_compared_is_called_the_same() {
         assert_eq!(found, []);
         assert!(status.starts_with("The words are the same."), "{status}");
 
-        // The words of a page changed, so its photo was not compared.
+        // The words stand elsewhere, and so does a drawing: that was not compared.
         let folder = Folder::new("both");
-        let other = ["The tenant pays for all of the gas every month."];
-        let old = page(PHOTO.to_string() + &lines(700, &whole));
-        let new = page(PHOTO.to_string() + &lines(700, &other));
+        let bar = |wide: i32| format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+        let old = page(bar(40) + &lines(700, &whole));
+        let new = page(bar(90) + &lines(700, &words));
         let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
         let (ui, _tabs) = compared(false, old, new);
         let comparing = ui.global::<Comparing>();
-        assert_eq!(rows(&ui).len(), 1);
+        assert_eq!(rows(&ui).len(), 0);
         assert_eq!(comparing.get_uncompared(), 1);
         // Something can't be read, says the headline also beside the changes.
         comparing.set_incomplete(true);
@@ -653,9 +653,203 @@ fn only_what_was_compared_is_called_the_same() {
         settle(ui.window());
         assert!(find(
             ui.window(),
-            "Not everything could be compared. Some text or pictures can't be read, so changes may be missing. Pages whose pictures and drawings were not compared: 1."
+            "Not everything could be compared. Some text or pictures can't be read, so changes may be missing. Pages whose pictures and drawings were not compared: 1. On some pages, the place and look of the words were not compared."
         )
         .is_some());
+    });
+}
+
+/// Two pages of which the words are not the same: how many changes of words and of pictures are
+/// listed, how many pages are uncertain, and how many were not compared.
+fn edited(old: Vec<u8>, new: Vec<u8>) -> (usize, usize, i32, i32) {
+    let folder = Folder::new("edited");
+    let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
+    let (ui, _tabs) = compared(false, old, new);
+    let comparing = ui.global::<Comparing>();
+    assert_eq!(comparing.get_problem(), "");
+    let found = rows(&ui);
+    let pictures = found.iter().filter(|row| row.picture).count();
+    let counts = (
+        found.len() - pictures,
+        pictures,
+        comparing.get_unsure() + comparing.get_scans(),
+        comparing.get_uncompared(),
+    );
+    let _ = ui.hide();
+    counts
+}
+
+#[test]
+fn pictures_on_a_page_with_other_words_are_compared_too() {
+    on_ui_thread(|| {
+        let water = ["The tenant pays for all of the water every month."];
+        let gas = ["The tenant pays for all of the gas every month."];
+        let longer = [
+            "The tenant pays for all of the gas",
+            "every month, and never later than that.",
+        ];
+        let photo = |words: &[&str], shades| {
+            let text = lines(700, words);
+            drawn(&(PHOTO.to_string() + &text), shades)
+        };
+        let (light, dark) = (SHADES, [190, 140, 90, 40]);
+
+        // The same photo, also when the words take another line.
+        for new in [&gas[..], &longer[..]] {
+            let (words, pictures, unsure, uncompared) =
+                edited(photo(&water, light), photo(new, light));
+            assert!(words > 0);
+            assert_eq!((pictures, unsure, uncompared), (0, 0, 0));
+        }
+        // Another photo beside the other word.
+        for (old, new) in [(light, dark), (dark, light)] {
+            let found = edited(photo(&water, old), photo(&gas, new));
+            assert_eq!(found, (1, 1, 0, 0));
+        }
+
+        // A longer bar in a chart, and a chart that is only on one of the pages.
+        let chart = |words: &[&str], wide: i32| {
+            let bar = format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+            drawn(&(bar + &lines(700, words)), SHADES)
+        };
+        assert_eq!(edited(chart(&water, 40), chart(&gas, 90)), (1, 1, 0, 0));
+        assert_eq!(edited(chart(&water, 40), chart(&gas, 40)), (1, 0, 0, 0));
+        let plain = drawn(&lines(700, &water), SHADES);
+        assert_eq!(edited(plain, chart(&gas, 90)), (1, 1, 0, 0));
+    });
+}
+
+#[test]
+fn what_other_words_hide_on_a_picture_is_not_called_the_same() {
+    on_ui_thread(|| {
+        let water = ["The tenant pays for all of the water every month."];
+        let gas = ["The tenant pays for all of the gas every month."];
+        // The words stand on the photo. What is under them can't be told.
+        let on_photo = |words: &[&str]| drawn(&(PHOTO.to_string() + &lines(450, words)), SHADES);
+        let found = edited(on_photo(&water), on_photo(&gas));
+        assert_eq!(found, (1, 0, 1, 0));
+
+        // A scan with its words behind it: the words are compared, and the scan as scans are.
+        let scan = |words: &[&str], shades| {
+            let sheet = "q 595 0 0 842 0 0 cm /Im1 Do Q ";
+            drawn(&format!("3 Tr {}{sheet}", lines(700, words)), shades)
+        };
+        let same = edited(scan(&water, SHADES), scan(&gas, SHADES));
+        assert_eq!(same, (1, 0, 0, 0));
+        let other = edited(scan(&water, SHADES), scan(&gas, [40, 90, 140, 191]));
+        assert_eq!(other, (1, 0, 1, 0));
+    });
+}
+
+#[test]
+fn only_letters_that_changed_hide_a_drawing() {
+    on_ui_thread(|| {
+        // A label that stays, and a line with another word above it.
+        let page = |under: &str, word: &str| {
+            let words = lines(700, &["The tenant pays for all of the", word]);
+            drawn(
+                &format!("{under} 0 g {words}{}", lines(600, &["Width"])),
+                SHADES,
+            )
+        };
+        let band = "0.3 0.6 0.9 rg 70 596 38 15 re f";
+        // A band behind the label comes, goes, or gets another color.
+        for (old, new) in [
+            ("", band),
+            (band, ""),
+            (band, "0.9 0.3 0.3 rg 70 596 38 15 re f"),
+        ] {
+            let (words, pictures, _, uncompared) = edited(page(old, "water"), page(new, "gas"));
+            assert_eq!((words, pictures, uncompared), (1, 1, 0), "{old} to {new}");
+        }
+        assert_eq!(edited(page(band, "water"), page(band, "gas")), (1, 0, 0, 0));
+
+        // Under the word that is another one: nobody can say what is there.
+        let small = "0.6 g 74 686 14 5 re f";
+        let (words, _, unsure, uncompared) =
+            edited(page(small, "water"), page("0.2 g 74 686 14 5 re f", "gas"));
+        assert_eq!((words, unsure, uncompared), (1, 1, 0));
+        // The same drawing there is no question.
+        assert_eq!(
+            edited(page(small, "water"), page(small, "gas")),
+            (1, 0, 0, 0)
+        );
+
+        // Another picture behind the label that stays.
+        let photo = |shades: [u8; 4], word: &str| {
+            let words = lines(700, &["The tenant pays for all of the", word]);
+            let photo = "q 40 0 0 15 70 596 cm /Im1 Do Q ";
+            drawn(&format!("{photo}{words}{}", lines(600, &["Width"])), shades)
+        };
+        let (words, pictures, ..) =
+            edited(photo(SHADES, "water"), photo([190, 140, 90, 40], "gas"));
+        assert_eq!((words, pictures), (1, 1));
+    });
+}
+
+#[test]
+fn a_line_just_below_a_word_that_changed_is_not_called_the_same() {
+    on_ui_thread(|| {
+        let words = |word: &str| lines(700, &["The tenant pays for all of the", word]);
+        // The lowest place that the letters of the other word take, from the top of the page.
+        let bottom = ["water", "gas"].map(|word| {
+            let doc = Document::open(drawn(&words(word), SHADES), Limits::attachment()).unwrap();
+            let text = doc.page_text(0).unwrap();
+            let ends = text.glyphs.iter().map(|g| g.rect.y + g.rect.h);
+            ends.fold(0.0, f32::max)
+        });
+        // Two points further down begins a line, which is one point thick.
+        let y = 842.0 - bottom[0].max(bottom[1]) - 3.0;
+        let page = |wide: i32, word: &str| {
+            let line = format!("0.2 g 74 {y} {wide} 1 re f 0 g ");
+            drawn(&(line + &words(word)), SHADES)
+        };
+        let (words, pictures, unsure, uncompared) = edited(page(6, "water"), page(14, "gas"));
+        assert_eq!((words, uncompared), (1, 0));
+        assert!(pictures > 0 || unsure > 0, "the other line is not told");
+        // The same line leaves nothing open.
+        let same = edited(page(14, "water"), page(14, "gas"));
+        assert_eq!(same, (1, 0, 0, 0));
+    });
+}
+
+#[test]
+fn a_diagram_that_is_gone_or_a_photo_that_moved_is_told() {
+    on_ui_thread(|| {
+        let shapes = "0.3 0.6 0.9 rg 72 500 80 30 re f 200 500 80 30 re f 152 513 48 4 re f 0 g ";
+        let labels = "BT /F1 12 Tf 84 510 Td (Start) Tj 128 0 Td (End) Tj ET ";
+        let page = |diagram: &str, word: &str| {
+            let words = lines(700, &["The tenant pays for all of the", word]);
+            drawn(&(diagram.to_string() + &words), SHADES)
+        };
+        let whole = format!("{shapes}{labels}");
+        // The labels stay without their boxes.
+        let (_, pictures, _, uncompared) = edited(page(&whole, "water"), page(labels, "gas"));
+        assert!(pictures > 0);
+        assert_eq!(uncompared, 0);
+        // All of it is gone.
+        let (words, pictures, unsure, _) = edited(page(&whole, "water"), page("", "gas"));
+        assert!(words > 0);
+        assert!(pictures > 0 || unsure > 0);
+
+        // One more line above it moves the photo down.
+        let photo = |y: i32| format!("q 200 0 0 200 72 {y} cm /Im1 Do Q ");
+        let old = lines(700, &["The tenant pays for the water", "every month."]);
+        let new = lines(
+            700,
+            &[
+                "The tenant pays for the water",
+                "and for the gas",
+                "every month.",
+            ],
+        );
+        let (words, pictures, unsure, uncompared) = edited(
+            drawn(&(photo(440) + &old), SHADES),
+            drawn(&(photo(424) + &new), SHADES),
+        );
+        assert!(words > 0);
+        assert!(pictures > 0 || unsure > 0);
+        assert_eq!(uncompared, 0);
     });
 }
 

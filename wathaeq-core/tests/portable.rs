@@ -19,7 +19,7 @@ use std::{
     sync::atomic::AtomicBool,
 };
 use wathaeq_core::{
-    archive::{self, Check},
+    archive::{self, Check, Validator},
     create,
     export::{export_office, OfficeFormat},
     recipients::{recipient_ids, Identity, Recipient},
@@ -358,26 +358,34 @@ fn pdfa_corpus_conversion_and_missing_metadata() {
         archive::check(edit.base_document(), &stop),
         Check::Violations(_)
     ));
-    if !archive::available() {
-        assert!(std::env::var_os("WATHAEQ_VERAPDF_JAR").is_none());
-        assert!(!matches!(archive::check(&good, &stop), Check::Passed(_)));
-        assert!(archive::convert(&edit, false, &stop, &|_, _| unreachable!()).is_err());
-        return;
-    }
+    // The jar that was named has to be used, and without one the app checks alone.
+    assert_eq!(
+        archive::verapdf_available(),
+        std::env::var_os("WATHAEQ_VERAPDF_JAR").is_some()
+    );
+    let expected = if archive::verapdf_available() {
+        Validator::VeraPdf
+    } else {
+        Validator::BuiltIn
+    };
     let intent =
         Document::open(include_bytes!("data/verapdf-1b-pass.pdf").to_vec(), limits).unwrap();
     let transparency =
         Document::open(include_bytes!("data/verapdf-1b-fail.pdf").to_vec(), limits).unwrap();
-    assert_eq!(archive::check(&intent, &stop), Check::Passed("1b".into()));
-    assert!(
-        matches!(archive::check(&transparency, &stop), Check::Violations(rules) if rules.iter().any(|s| s.contains("6.4")))
-    );
-    assert_eq!(archive::check(&good, &stop), Check::Passed("2b".into()));
-    assert!(
-        matches!(archive::check(&bad,&stop),Check::Violations(v) if v.iter().any(|s|s.contains("6.2.11.3.1")))
-    );
+    for check in [archive::check, archive::validate_builtin] {
+        assert_eq!(check(&intent, &stop), Check::Passed("1b".into()));
+        assert!(
+            matches!(check(&transparency, &stop), Check::Violations(rules) if rules.iter().any(|s| s.contains("6.4")))
+        );
+        assert_eq!(check(&good, &stop), Check::Passed("2b".into()));
+        assert!(
+            matches!(check(&bad, &stop), Check::Violations(v) if v.iter().any(|s| s.contains("6.2.11.3.1")))
+        );
+    }
+    assert_eq!(archive::validate(&good, &stop).by, expected);
     let archive = archive::convert(&edit, false, &stop, &|_, _| unreachable!()).unwrap();
     assert!(!archive.rendered);
+    assert_eq!(archive.by, expected);
     // Same-length XMP edits leave all xref offsets intact on these text-free pages.
     for (part, level, profile) in [(b'2', b'U', "2u"), (b'3', b'B', "3b"), (b'3', b'U', "3u")] {
         let mut data = archive.bytes.clone();
@@ -390,6 +398,10 @@ fn pdfa_corpus_conversion_and_missing_metadata() {
         }
         let file = Document::open(data, limits).unwrap();
         assert_eq!(archive::check(&file, &stop), Check::Passed(profile.into()));
+        assert_eq!(
+            archive::validate_builtin(&file, &stop),
+            Check::Passed(profile.into())
+        );
     }
     let doc = Document::open(archive.bytes, limits).unwrap();
     assert_eq!(doc.page_count(), 2);

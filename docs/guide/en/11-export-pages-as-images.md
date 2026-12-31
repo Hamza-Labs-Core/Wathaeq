@@ -82,6 +82,6 @@ Press <kbd>Ctrl+K</kbd>, type **EPUB** and choose **Export EPUB, CBZ, Markdown, 
 - **E-book (EPUB)** creates an EPUB 3 book with reflowable text, pictures and a table of contents. Check the reading order and picture positions.
 - **Comic book (CBZ)** saves each page as a PNG picture. Text in those pictures cannot be searched.
 - **Markdown (MD)**, **Plain text (TXT)** and **Web page (HTML)** export the text. Use text recognition first for scans.
-- For an archival copy, choose **Check or save PDF/A** in the command field, then **Save PDF/A-2b copy**. This requires Java and a local veraPDF CLI JAR configured with `WATHAEQ_VERAPDF_JAR`. Wathaeq saves the copy only if validation passes. The copy drops signatures and encryption and may use page images.
+- For an archival copy, choose **Check or save PDF/A** in the command field, then **Save PDF/A-2b copy**. Wathaeq saves the copy only if it passes the built-in check. Where veraPDF is set up, it has to start and the copy has to pass it too. The copy drops signatures and encryption and may use page images.
 
 From a terminal, use `wathaeq export-epub -o book.epub book.md`, `wathaeq export-cbz -o comic.cbz comic.pdf`, `wathaeq export-text --format md -o notes.md book.epub` or `wathaeq export-pdfa -o archive.pdf book.pdf`. Replace `md` with `txt` or `html` for the other text formats.

@@ -56,8 +56,8 @@ Wathaeq compares the words, not the page they are on. A new page or a longer par
 
 - A page that is a scan or a picture is only called the same when both files have exactly the same picture. Otherwise the line at the top counts it as not compared, so look at it yourself. Two scans of one sheet are never exactly the same. A page number or a header typed on such a page is compared as text. Where a page number changed, the picture under its digits is not compared.
 - Pages with drawings and no text are compared by their look.
-- When every word of a page is the same, its pictures and drawings are compared too. When some words changed, they are not. A line at the top then says on how many pages that is so. Very small changes in a picture can be missed.
-- A very small difference is not marked, such as another font with nearly the same letters, or a thin pale line. A line at the top then says on how many pages that is so.
+- Pictures and drawings are compared too, also on a page where some words changed. Letters that changed or moved can hide what lies under them on a picture, or on a drawing that changed. That can't be compared, and a line at the top then says on how many pages something is uncertain. When the same words and the drawings are at other places, only the words are compared. A line at the top says on how many pages that is so. Very small changes in a picture can be missed.
+- A very small difference is not marked, such as another font with nearly the same letters, or a thin pale line. A line at the top counts those pages together with the uncertain ones.
 - Another color or font of the same words is a change when the words stay in the same places. When the lines are broken elsewhere, only the words, their colors and the pictures are compared.
 - A page number at the top or bottom that is different is not listed. A line at the top of the window says that there are some. A number counts as a page number when it is close to the position of its page, stands after a word such as "Page", or is written like "3 of 9". All others are listed, such as the numbers of bills.
 - Not compared: comments, the text of notes, the addresses that links go to, and what is in form fields but not shown.
@@ -69,7 +69,7 @@ What it says when there is nothing in the list:
 - **No visible differences found.** The same, but there are pages among them that are compared by their look.
 - **Only page numbers are different.** Everything else is the same.
 - **The words are the same.** The words were compared, but not the look of every page.
-- **Not everything could be compared.** Some pages are scans or have small differences that are not marked, or some text or pictures can't be read. Look at those pages yourself.
+- **Not everything could be compared.** Some pages are scans, have small differences that are not marked, or have parts that are uncertain because letters that changed or moved lie over them. Or some text or pictures can't be read. Look at those pages yourself.
 
 ## Save beside another file
 

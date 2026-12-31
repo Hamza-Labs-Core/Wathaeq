@@ -127,7 +127,7 @@ export component PortablePanel inherits VerticalLayout {
         text: Tokens.rtl ? "الأرشفة (PDF/A)" : "Archive (PDF/A)";
     }
     Note {
-        text: Tokens.rtl ? "يفحص veraPDF الملف الأصلي محليًا. تشمل النسخة تعديلاتك، وتُحفظ بلا تشفير أو توقيع. قد تتحول الصفحات إلى صور." : "Local veraPDF checks the original file. The archive includes your edits and removes encryption and signatures. Some pages may become pictures.";
+        text: Tokens.rtl ? "يجري الفحص على جهازك، بالفحص المدمج في التطبيق وبأداة veraPDF أيضًا إن كانت مثبّتة. تشمل النسخة تعديلاتك، وتُحفظ بلا تشفير أو توقيع. قد تتحول الصفحات إلى صور." : "Files are checked on this computer, by the built-in check and also by veraPDF where it is installed. The archive includes your edits and removes encryption and signatures. Some pages may become pictures.";
     }
     check-row := Across {
         check := IconLabelButton {

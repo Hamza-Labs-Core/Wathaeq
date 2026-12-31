@@ -85,8 +85,8 @@ impl Job {
                 Ok(Some(result)) => result,
                 Ok(None) => {
                     return done(
-                        "No scanned text recognized. No copy made.".into(),
-                        "لم يُتعرّف على نص ممسوح. لم تُنشأ نسخة.".into(),
+                        "No text recognized in scans or pictures. No copy made.".into(),
+                        "لم يُتعرّف على نص في الصفحات الممسوحة أو الصور. لم تُنشأ نسخة.".into(),
                     )
                 }
                 Err(Error::Cancelled) => return not_made(&Error::Cancelled),
@@ -105,9 +105,7 @@ impl Job {
                     let name = name_of(&path);
                     unclear(
                         done(
-                            format!(
-                                "Recognized text on {count} scanned pages. Open {name} to search."
-                            ),
+                            format!("Recognized text on {count} pages. Open {name} to search."),
                             format!("عدد الصفحات التي تعرّفنا على نصها {count}. افتح {name} للبحث."),
                         ),
                         copy.unclear,

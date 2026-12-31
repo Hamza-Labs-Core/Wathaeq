@@ -55,7 +55,7 @@ There is no Replace. Wathaeq does not change the text of a page.
 2. Choose the current page, selected pages or all pages. For a range, select pages in the organizer first. Use <kbd>Tab</kbd> and <kbd>Enter</kbd> to choose, or **Stop** during recognition.
 3. Open the searchable copy beside the original. Press <kbd>Ctrl+F</kbd> to find words. You can select and copy them. Save and Save As retain the invisible text.
 
-Recognition runs on your device without uploading anything. It skips pages with six or more non-space characters and avoids duplicating short headings. The original stays intact. Digital signatures lose validity in the copy. Check the words against the picture, especially names and numbers. Handwriting, photographs, unfamiliar fonts and faint or touching letters can produce wrong or missing words.
+Recognition runs on your device without uploading anything. On a page with hardly any text, the whole page is read. On a page that has text already, only the pictures are read, and a word that the page has in the same place is not added again. A picture in a round or slanted frame counts as the rectangle around that frame. Pages with text and no pictures are skipped. The original stays intact. Digital signatures lose validity in the copy. Check the words against the picture, especially names and numbers. Handwriting, photographs, unfamiliar fonts and faint or touching letters can produce wrong or missing words.
 
 From a terminal, use `wathaeq ocr input.pdf --pages 2-5 -o searchable.pdf`. Omit `--pages` for the whole document.
 
