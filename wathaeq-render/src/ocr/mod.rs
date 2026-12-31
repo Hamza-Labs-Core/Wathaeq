@@ -33,7 +33,9 @@ pub fn needs_ocr(page: &PageText) -> bool {
     scanned(page) || !pictures(page).is_empty()
 }
 
-/// What can be seen of each picture on a page.
+/// Where each picture on a page can be seen. For one in a round or slanted frame this is the box
+/// around the frame. The page is read as it looks, so what the frame hides of a picture is not read
+/// even there. But a word that is drawn in a corner of the box is taken for part of the picture.
 fn images(page: &PageText) -> impl Iterator<Item = Rect> + '_ {
     let images = page
         .paints

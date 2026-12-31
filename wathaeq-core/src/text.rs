@@ -4195,7 +4195,8 @@ impl Device<'_> for TextExtractorDevice<'_> {
             f64::from(image.width()),
             f64::from(image.height()),
         ));
-        // Only the part that the frames around it leave can be seen.
+        // Only the part that the frames around it leave can be seen. Of a frame that is no box this
+        // takes the box around it, so the place can be larger than what is seen, and never smaller.
         let r = self.frames.last().map_or(r, |f| r.intersect(f.bounds));
         if r.width() > 0. && r.height() > 0. {
             self.record(

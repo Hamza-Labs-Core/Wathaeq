@@ -101,12 +101,16 @@ fn profile(doc: &Document) -> Option<String> {
             _ => None,
         }
     };
-    let value = format!(
-        "{}{}",
-        field("part")?,
-        field("conformance")?.to_ascii_lowercase()
-    );
-    matches!(value.as_str(), "1b" | "2b" | "2u" | "3b" | "3u").then_some(value)
+    // Each of the two is one of its own values, so that no other pair can look like a profile.
+    let profile = match (field("part")?, field("conformance")?) {
+        ("1", "B" | "b") => "1b",
+        ("2", "B" | "b") => "2b",
+        ("2", "U" | "u") => "2u",
+        ("3", "B" | "b") => "3b",
+        ("3", "U" | "u") => "3u",
+        _ => return None,
+    };
+    Some(profile.into())
 }
 
 fn report(bytes: &[u8], flavour: &str, success: bool) -> Option<Check> {

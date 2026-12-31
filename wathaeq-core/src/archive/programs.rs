@@ -67,7 +67,8 @@ fn sfnt_at(data: &[u8], start: usize) -> Option<Outlines> {
         return None;
     }
     let widths = table(b"hmtx")?;
-    if widths.len() < wide * 4 {
+    // The letters after the wide ones have only the space before them.
+    if widths.len() < wide * 4 + (letters - wide) * 2 {
         return None;
     }
     let right = match outlines {
@@ -93,25 +94,30 @@ fn sfnt_at(data: &[u8], start: usize) -> Option<Outlines> {
         }
         Outlines::Cff => match table(b"CFF ") {
             Some(program) => cff(program),
-            None => table(b"CFF2").is_some_and(|t| t.first() == Some(&2)),
+            None => table(b"CFF2").is_some_and(cff2),
         },
     };
     right.then_some(outlines)
 }
 
-/// The parts of a list in a compact font, and where it ends.
-fn index(data: &[u8], at: usize) -> Option<(Vec<&[u8]>, usize)> {
-    let count = u16_at(data, at)?;
+/// The parts of a list in a compact font, and where it ends. In the second version the count of
+/// them is `wide`: it has four bytes and not two.
+fn index(data: &[u8], at: usize, wide: bool) -> Option<(Vec<&[u8]>, usize)> {
+    let (count, head) = if wide {
+        (u32_at(data, at)?, at.checked_add(4)?)
+    } else {
+        (u16_at(data, at)?, at.checked_add(2)?)
+    };
     if count == 0 {
-        return Some((Vec::new(), at + 2));
+        return Some((Vec::new(), head));
     }
-    let size = usize::from(*data.get(at + 2)?);
+    let size = usize::from(*data.get(head)?);
     if !(1..=4).contains(&size) {
         return None;
     }
-    let offsets = part(data, at + 3, (count + 1) * size)?;
+    let offsets = part(data, head + 1, count.checked_add(1)?.checked_mul(size)?)?;
     // The first byte of the data has the number one.
-    let base = at + 2 + (count + 1) * size;
+    let base = head + offsets.len();
     let offset = |bytes: &[u8]| bytes.iter().fold(0, |n, b| (n << 8) | usize::from(*b));
     let mut offsets = offsets.chunks(size).map(offset);
     let mut from = offsets.next().filter(|first| *first == 1)?;
@@ -132,16 +138,16 @@ pub(super) fn cff(data: &[u8]) -> bool {
         if major != 1 || start < 4 || !(1..=4).contains(&size) {
             return None;
         }
-        let (names, at) = index(data, usize::from(start))?;
-        let (tops, at) = index(data, at)?;
-        let (_, at) = index(data, at)?;
-        index(data, at)?;
+        let (names, at) = index(data, usize::from(start), false)?;
+        let (tops, at) = index(data, at, false)?;
+        let (_, at) = index(data, at, false)?;
+        index(data, at, false)?;
         if names.is_empty() || names.len() != tops.len() {
             return None;
         }
         for top in tops {
-            let at = usize::try_from(letters_of(top)?).ok()?;
-            if at == 0 || index(data, at)?.0.is_empty() {
+            let at = usize::try_from(letters_of(top, false)?).ok()?;
+            if at == 0 || index(data, at, false)?.0.is_empty() {
                 return None;
             }
         }
@@ -150,8 +156,27 @@ pub(super) fn cff(data: &[u8]) -> bool {
     read().is_some()
 }
 
-/// Where the letters begin, from the list of facts about a compact font.
-fn letters_of(mut facts: &[u8]) -> Option<i32> {
+/// The second version of a compact font, which is only inside a font with tables: the facts about
+/// it, a list that all of its parts share, and its letters.
+fn cff2(data: &[u8]) -> bool {
+    let read = || -> Option<bool> {
+        let &[2, 0, start, ..] = data else {
+            return None;
+        };
+        if start < 5 {
+            return None;
+        }
+        let top = part(data, usize::from(start), u16_at(data, 3)?)?;
+        index(data, usize::from(start) + top.len(), true)?;
+        let at = usize::try_from(letters_of(top, true)?).ok()?;
+        Some(at != 0 && !index(data, at, true)?.0.is_empty())
+    };
+    read() == Some(true)
+}
+
+/// Where the letters begin, from the list of facts about a compact font. The second version of it
+/// has one more fact.
+fn letters_of(mut facts: &[u8], second: bool) -> Option<i32> {
     let mut last = None;
     let mut found = None;
     while let Some((&first, rest)) = facts.split_first() {
@@ -162,6 +187,7 @@ fn letters_of(mut facts: &[u8]) -> Option<i32> {
             }
             12 => 1,
             0..=21 => 0,
+            24 if second => 0,
             28 => {
                 last = Some(i32::from(i16::from_be_bytes(
                     rest.get(..2)?.try_into().ok()?,
@@ -247,6 +273,27 @@ pub(super) fn type1(data: &[u8], lengths: [Option<f64>; 3]) -> bool {
     clear(&data[..first]) && hidden.iter().any(|b| *b != 0)
 }
 
+/// What a tag of a colour profile has begins with its kind and four empty bytes. For the tags that
+/// are needed here, the kind is one of those they may have, with the bytes that this kind has at
+/// least. The numbers in it are not looked at.
+fn is_typed(name: &[u8; 4], tag: &[u8]) -> bool {
+    let &[a, b, c, d, 0, 0, 0, 0, ..] = tag else {
+        return false;
+    };
+    let kinds: &[(&[u8; 4], usize)] = match name {
+        b"wtpt" | b"rXYZ" | b"gXYZ" | b"bXYZ" => &[(b"XYZ ", 20)],
+        b"rTRC" | b"gTRC" | b"bTRC" | b"kTRC" => &[(b"curv", 12), (b"para", 12)],
+        b"desc" => &[(b"desc", 12), (b"mluc", 16)],
+        b"cprt" => &[(b"text", 8), (b"mluc", 16)],
+        b"A2B0" => &[(b"mft1", 48), (b"mft2", 52), (b"mAB ", 32)],
+        _ => return true,
+    };
+    let kind = [a, b, c, d];
+    kinds
+        .iter()
+        .any(|(known, least)| **known == kind && tag.len() >= *least)
+}
+
 /// The facts of an ICC profile that matter for the file it is in.
 pub(super) struct Profile {
     pub major: u8,
@@ -277,11 +324,11 @@ impl Profile {
         let mut tags = Vec::new();
         for entry in list.as_chunks::<12>().0 {
             let (at, size) = (u32_at(entry, 4)?, u32_at(entry, 8)?);
-            if at < 132 + list.len() || size == 0 {
+            let name = tag_at(entry, 0)?;
+            if at < 132 + list.len() || !is_typed(&name, part(data, at, size)?) {
                 return None;
             }
-            part(data, at, size)?;
-            tags.push(tag_at(entry, 0)?);
+            tags.push(name);
         }
         let has = |names: &[&[u8; 4]]| names.iter().all(|name| tags.contains(name));
         // How its colours become others: by tables, or by a curve for each colour.

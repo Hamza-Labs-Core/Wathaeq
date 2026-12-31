@@ -125,12 +125,43 @@ struct Place<'r, 'a> {
 struct Font<'a> {
     dict: Dict<'a>,
     visible: bool,
+    /// Something was written with it, whether anybody sees it or not.
+    shown: bool,
     /// A text has bytes that are no code of this font.
     unmapped: bool,
+    /// Its codes are the letters themselves.
+    units: Option<Units>,
     /// How the bytes of a text become codes. Empty when that is not known.
     spaces: Vec<Codes>,
     /// The codes that were shown, with their length in bytes.
     codes: BTreeSet<(u8, u32)>,
+}
+
+/// How the CMaps of ISO 32000 with codes that are letters write them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Units {
+    /// As UTF-16, with pairs of units for the letters that need them.
+    Utf16,
+    /// One unit for each letter, and no pairs.
+    Ucs2,
+}
+
+impl Units {
+    fn of(cmap: &[u8]) -> Option<Self> {
+        if !cmap.starts_with(b"Uni") || !among(CMAPS, cmap) {
+            return None;
+        }
+        // Those that are not in UTF-16 are in UCS-2.
+        let wide = cmap.windows(7).any(|part| part == b"-UTF16-");
+        Some(if wide { Self::Utf16 } else { Self::Ucs2 })
+    }
+
+    /// All of the bytes are letters.
+    fn holds(self, bytes: &[u8]) -> bool {
+        text_of(bytes).is_some_and(|text| {
+            self == Self::Utf16 || !text.iter().any(|unit| (0xD800..=0xDFFF).contains(unit))
+        })
+    }
 }
 
 struct Checker<'a> {
@@ -159,6 +190,8 @@ struct Checker<'a> {
     /// The drawings and fonts that are being read now. One that draws itself has no end.
     active: HashSet<Id>,
     files: Vec<Dict<'a>>,
+    /// Everything that names files which belong to it, whether it may or not.
+    naming: Vec<Dict<'a>>,
     linked: HashSet<Id>,
 }
 
@@ -190,6 +223,7 @@ pub(super) fn check(doc: &Document, stop: &AtomicBool, nested: usize) -> Check {
         forms: HashMap::new(),
         active: HashSet::new(),
         files: Vec::new(),
+        naming: Vec::new(),
         linked: HashSet::new(),
     };
     checker.file();
@@ -296,6 +330,7 @@ impl<'a> Checker<'a> {
             }
             self.object(&object, 0);
         }
+        self.associated(&root);
         self.catalog(&root);
         self.pages();
         for font in std::mem::take(&mut self.fonts) {
@@ -660,6 +695,8 @@ impl<'a> Checker<'a> {
                 if packet.contains_key(b"Filter") {
                     self.fail("6.7.2", "", "/Metadata /Filter");
                 }
+            } else {
+                self.fail("6.7.2", "6.6.2.1", "/Metadata");
             }
         }
         let group = dict.get::<Dict<'a>>(b"Group");
@@ -669,30 +706,133 @@ impl<'a> Checker<'a> {
         if is(dict, b"Type", b"Page") && dict.contains_key(b"PresSteps") {
             self.fail("", "6.10", "/PresSteps");
         }
-        let attached = dict.contains_key(b"EF");
-        if attached {
+        if dict.contains_key(b"EF") {
             self.fail("6.1.11", "", "/EF");
             self.files.push(dict.clone());
         }
         if self.part == 3 && dict.contains_key(b"AF") {
-            self.associated(dict, attached || is(dict, b"Type", b"Filespec"));
+            self.naming.push(dict.clone());
         }
     }
 
-    /// The files that belong to this part of the document.
-    fn associated(&mut self, owner: &Dict<'a>, is_file: bool) {
-        let list = owner.get::<Array<'a>>(b"AF").filter(|_| !is_file);
-        let Some(list) = list else {
-            self.fail("", "6.8", "/AF");
+    /// The files that belong to a part of the document. Only some of its parts can have any.
+    fn associated(&mut self, root: &Dict<'a>) {
+        let naming = std::mem::take(&mut self.naming);
+        if naming.is_empty() {
             return;
-        };
-        let count = list.raw_iter().count();
-        let files = dicts(Some(list));
-        // Each one is a file, and it is inside this document.
-        if files.len() != count || files.iter().any(|file| !file.contains_key(b"EF")) {
-            self.fail("", "6.8", "/AF");
         }
-        self.linked.extend(files.iter().map(identity));
+        let owners = self.owners(root);
+        let mut elsewhere = 0;
+        for owner in &naming {
+            if !owners.contains(&identity(owner)) {
+                elsewhere += 1;
+                self.fail("", "6.8", "/AF");
+                continue;
+            }
+            let Some(list) = owner.get::<Array<'a>>(b"AF") else {
+                self.fail("", "6.8", "/AF");
+                continue;
+            };
+            let count = list.raw_iter().count();
+            let files = dicts(Some(list));
+            // Each one is a file, and it is inside this document.
+            if files.len() != count || files.iter().any(|file| !file.contains_key(b"EF")) {
+                self.fail("", "6.8", "/AF");
+            }
+            self.linked.extend(files.iter().map(identity));
+        }
+        tracing::debug!(
+            naming = naming.len(),
+            elsewhere,
+            owners = owners.len(),
+            "looked for the parts that attached files belong to"
+        );
+    }
+
+    /// The parts of the document that files can belong to: the document, its pages and their
+    /// notes, the pictures and forms that these lead to, the lists of properties for marked
+    /// content, and the parts of its structure. What nothing leads to is not among them.
+    fn owners(&self, root: &Dict<'a>) -> HashSet<Id> {
+        let mut owners = HashSet::from([identity(root)]);
+        let mut drawings: Vec<Stream<'a>> = Vec::new();
+        let mut named: Vec<Resources<'a>> = Vec::new();
+        for page in self.doc.raw_pdf().pages().iter() {
+            let raw = page.raw();
+            owners.insert(identity(raw));
+            named.push(page.resources().clone());
+            drawings.extend(raw.get::<Stream<'a>>(b"Thumb"));
+            for note in dicts(raw.get::<Array<'a>>(b"Annots")) {
+                owners.insert(identity(&note));
+                let looks = note.get::<Dict<'a>>(b"AP").unwrap_or_default();
+                for key in looks.keys() {
+                    match looks.get::<Object<'a>>(&key) {
+                        Some(Object::Stream(look)) => drawings.push(look),
+                        Some(Object::Dict(states)) => drawings.extend(streams(&states)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        while !self.stopped() {
+            if let Some(drawing) = drawings.pop() {
+                let dict = drawing.dict();
+                let is_image = is(dict, b"Subtype", b"Image");
+                let is_known = is_image || is(dict, b"Subtype", b"Form");
+                if is_known && owners.insert(identity(dict)) {
+                    if is_image {
+                        drawings.extend(dict.get::<Stream<'a>>(b"SMask"));
+                        drawings.extend(dict.get::<Stream<'a>>(b"Mask"));
+                    } else {
+                        named.extend(resources_of(dict));
+                    }
+                }
+            } else if let Some(list) = named.pop() {
+                if !seen.insert(lists(&list)) {
+                    continue;
+                }
+                drawings.extend(streams(&list.x_objects));
+                owners.extend(inner_dicts(&list.properties).iter().map(identity));
+                // The letters of a font can be drawings.
+                let fonts = inner_dicts(&list.fonts);
+                named.extend(fonts.iter().filter_map(resources_of));
+                let mut settings = inner_dicts(&list.ext_g_states);
+                for key in list.patterns.keys() {
+                    match list.patterns.get::<Object<'a>>(&key) {
+                        Some(Object::Stream(tile)) => named.extend(resources_of(tile.dict())),
+                        Some(Object::Dict(pattern)) => {
+                            settings.extend(pattern.get::<Dict<'a>>(b"ExtGState"));
+                        }
+                        _ => {}
+                    }
+                }
+                let masks = settings
+                    .iter()
+                    .filter_map(|s| s.get::<Dict<'a>>(b"SMask"))
+                    .filter_map(|mask| mask.get::<Stream<'a>>(b"G"));
+                drawings.extend(masks);
+            } else {
+                break;
+            }
+        }
+        let below = |part: &Dict<'a>| match part.get::<Object<'a>>(b"K") {
+            Some(Object::Dict(one)) => vec![one],
+            Some(Object::Array(list)) => dicts(Some(list)),
+            _ => Vec::new(),
+        };
+        let tree = root.get::<Dict<'a>>(b"StructTreeRoot");
+        let mut open = tree.as_ref().map(below).unwrap_or_default();
+        while let Some(part) = open.pop() {
+            if self.stopped() {
+                break;
+            }
+            // A part of the structure can also name marked content or an object of a page.
+            let typed = !part.contains_key(b"Type") || is(&part, b"Type", b"StructElem");
+            if typed && part.contains_key(b"S") && owners.insert(identity(&part)) {
+                open.extend(below(&part));
+            }
+        }
+        owners
     }
 
     fn action(&mut self, dict: &Dict<'a>, kind: &[u8]) {
@@ -1316,7 +1456,10 @@ impl<'a> Checker<'a> {
         }
         let at = self.fonts.len();
         self.known_fonts.insert(id, at);
-        let spaces = if !is(&dict, b"Subtype", b"Type0") {
+        let composite = is(&dict, b"Subtype", b"Type0");
+        let cmap = dict.get::<Name<'a>>(b"Encoding").filter(|_| composite);
+        let units = cmap.and_then(|name| Units::of(&name));
+        let spaces = if !composite {
             vec![Codes::all(1)]
         } else {
             match dict.get::<Object<'a>>(b"Encoding") {
@@ -1337,7 +1480,9 @@ impl<'a> Checker<'a> {
         self.fonts.push(Font {
             dict: dict.clone(),
             visible: false,
+            shown: false,
             unmapped: false,
+            units,
             spaces,
             codes: BTreeSet::new(),
         });
@@ -1615,6 +1760,11 @@ impl<'a> Checker<'a> {
             self.fail("", "6.2.11.7.2", "/ToUnicode");
             return;
         }
+        // Its bytes are cut into codes by a table that is not here, so nobody can say whether they
+        // are codes at all.
+        if listed && map.is_none() && font.units.is_none() && font.shown {
+            self.unread = true;
+        }
         let is_part = map.as_ref().is_some_and(|map| map.is_part);
         for &(size, code) in &font.codes {
             let known = map.as_ref().and_then(|map| map.meaning(size, code));
@@ -1712,6 +1862,14 @@ impl<'a> Checker<'a> {
 
 impl Font<'_> {
     fn take(&mut self, mut text: &[u8]) {
+        if text.is_empty() {
+            return;
+        }
+        self.shown = true;
+        if let Some(units) = self.units {
+            self.unmapped |= !units.holds(text);
+            return;
+        }
         while !text.is_empty() && !self.spaces.is_empty() {
             let found = (1..=text.len().min(4)).find(|&n| {
                 let code = &text[..n];
@@ -1733,6 +1891,24 @@ fn dicts(list: Option<Array<'_>>) -> Vec<Dict<'_>> {
         Some(list) => list.filter_iter::<Dict<'_>>().collect(),
         None => Vec::new(),
     }
+}
+
+/// What a dictionary has under any of its names, where that is a stream.
+fn streams<'a>(dict: &Dict<'a>) -> Vec<Stream<'a>> {
+    dict.keys()
+        .filter_map(|key| dict.get::<Stream<'a>>(&key))
+        .collect()
+}
+
+/// The same for dictionaries.
+fn inner_dicts<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
+    dict.keys()
+        .filter_map(|key| dict.get::<Dict<'a>>(&key))
+        .collect()
+}
+
+fn resources_of<'a>(dict: &Dict<'a>) -> Option<Resources<'a>> {
+    dict.get::<Dict<'a>>(b"Resources").map(Resources::new)
 }
 
 fn descendant<'a>(font: &Dict<'a>) -> Option<Dict<'a>> {
@@ -1829,13 +2005,24 @@ fn is_letter(name: &[u8]) -> Option<bool> {
         rest.iter()
             .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b))
     };
-    let code = match name {
-        [one] => one.is_ascii_alphabetic(),
-        [b'u', b'n', b'i', rest @ ..] => rest.len() == 4 && hex(rest),
-        [b'u', rest @ ..] => (4..=6).contains(&rest.len()) && hex(rest),
-        _ => false,
+    let letter = |code: &[u8]| {
+        let code = std::str::from_utf8(code).ok();
+        let code = code.and_then(|code| u32::from_str_radix(code, 16).ok());
+        code.and_then(char::from_u32).is_some_and(is_real)
     };
-    if code || among(LETTERS, name) {
+    match name {
+        // One letter or more, each with four digits.
+        [b'u', b'n', b'i', rest @ ..] if !rest.is_empty() && hex(rest) => {
+            let (letters, more) = rest.as_chunks::<4>();
+            return Some(more.is_empty() && letters.iter().all(|code| letter(code)));
+        }
+        // One letter, with no more digits than it needs.
+        [b'u', rest @ ..] if (4..=6).contains(&rest.len()) && hex(rest) => {
+            return Some((rest.len() == 4 || rest[0] != b'0') && letter(rest));
+        }
+        _ => {}
+    }
+    if matches!(name, [one] if one.is_ascii_alphabetic()) || among(LETTERS, name) {
         return Some(true);
     }
     // All of its names are of letters and digits, and none is only a number.
@@ -1899,7 +2086,7 @@ impl Profile {
 }
 
 /// How many numbers a colour of this space has. `None` for one that can't stand for the colours of
-/// a device: ISO 32000 leaves out Lab, Indexed and Pattern.
+/// a device: that is only done here by what was measured, or by the device itself.
 fn components(space: &Object<'_>) -> Option<usize> {
     let items: Vec<Object<'_>> = match space {
         Object::Name(_) => vec![space.clone()],
@@ -1910,7 +2097,7 @@ fn components(space: &Object<'_>) -> Option<usize> {
         return None;
     };
     match kind.as_ref() {
-        b"DeviceGray" | b"CalGray" | b"Separation" => Some(1),
+        b"DeviceGray" | b"CalGray" => Some(1),
         b"DeviceRGB" | b"CalRGB" => Some(3),
         b"DeviceCMYK" => Some(4),
         b"ICCBased" => match items.get(1)? {
@@ -1920,10 +2107,6 @@ fn components(space: &Object<'_>) -> Option<usize> {
                 4.0 => Some(4),
                 _ => None,
             },
-            _ => None,
-        },
-        b"DeviceN" => match items.get(1)? {
-            Object::Array(names) => Some(names.raw_iter().count()),
             _ => None,
         },
         _ => None,
@@ -2091,8 +2274,33 @@ fn text_of(bytes: &[u8]) -> Option<Rc<[u16]>> {
 
 fn is_text(units: &[u16]) -> bool {
     let mut letters = char::decode_utf16(units.iter().copied());
-    let right = |c: char| !matches!(c, '\0' | '\u{FEFF}' | '\u{FFFE}');
-    !units.is_empty() && letters.all(|letter| letter.is_ok_and(right))
+    !units.is_empty() && letters.all(|letter| letter.is_ok_and(is_real))
+}
+
+/// It says something. Zero and the two marks for the order of bytes don't.
+fn is_real(letter: char) -> bool {
+    !matches!(letter, '\0' | '\u{FEFF}' | '\u{FFFE}')
+}
+
+/// The last unit of `text` goes up from `least` to `most`, and what comes out is always a text.
+/// `text` is one itself, so what stands before its last unit is right.
+fn stays_text(text: &[u16], least: u32, most: u32) -> bool {
+    let Some((&last, before)) = text.split_last() else {
+        return false;
+    };
+    let unit = |further: u32| {
+        let further = u16::try_from(further).ok()?;
+        last.checked_add(further)
+    };
+    let (Some(low), Some(high)) = (unit(least), unit(most)) else {
+        return false;
+    };
+    // The second half of a pair stays one.
+    if matches!(before.last(), Some(0xD800..=0xDBFF)) {
+        return low >= 0xDC00 && high <= 0xDFFF;
+    }
+    let free = |from: u16, to: u16| high < from || low > to;
+    free(0, 0) && free(0xD800, 0xDFFF) && free(0xFEFF, 0xFEFF) && free(0xFFFE, 0xFFFE)
 }
 
 impl CMap {
@@ -2211,17 +2419,19 @@ impl CMap {
         self.spans.insert((size, from), Span { to, base, meaning });
     }
 
-    /// Everything that it has is a text.
+    /// Everything that it has is a text, from the first code of each span to the last.
     fn is_sound(&self) -> bool {
-        self.spans
-            .iter()
-            .all(|(&(size, from), span)| match &span.meaning {
-                Meaning::From(_) => {
-                    let right = |code| self.meaning(size, code) == Some(true);
-                    right(from) && right(span.to)
-                }
-                Meaning::Each(each) => each.iter().all(|is| *is),
-            })
+        self.spans.iter().all(|(&(_, from), span)| {
+            let (least, most) = (from - span.base, span.to - span.base);
+            match &span.meaning {
+                Meaning::From(text) => text
+                    .as_ref()
+                    .is_some_and(|text| stays_text(text, least, most)),
+                Meaning::Each(each) => each
+                    .get(least as usize..=most as usize)
+                    .is_some_and(|each| each.iter().all(|is| *is)),
+            }
+        })
     }
 
     /// Whether this code has a text, or `None` when the map does not know it.

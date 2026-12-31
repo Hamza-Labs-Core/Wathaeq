@@ -40,6 +40,8 @@ const TOGETHER: usize = 16;
 const NEAR: f32 = 0.5;
 /// The same for letters.
 const NEAR_LETTER: f32 = 0.1;
+/// This close to a letter, a difference can be a part of the letter.
+const BESIDE: f32 = 4.0;
 
 /// The file chosen to compare with is 0, the one that was showing is 1.
 type Pair<T> = [T; 2];
@@ -822,12 +824,12 @@ impl Looking<'_> {
         texts.iter().flatten().any(|text| text.complex_paint)
     }
 
-    /// Something was drawn at one of these places on only one of the pages. The places themselves
-    /// are not compared.
+    /// Something was drawn at one of these places, or so close that it was not compared either, on
+    /// only one of the pages.
     fn has_other_drawing_at(&self, a: usize, b: usize, places: &[Rect]) -> bool {
         let texts = self.text(0, a).zip(self.text(1, b));
         texts.is_some_and(|(old, new)| {
-            let near = |r: &Rect| places.iter().any(|p| touches(r, p));
+            let near = |r: &Rect| places.iter().any(|p| touches_near(r, p, BESIDE));
             other_drawings(old, new).iter().any(near)
         })
     }
@@ -908,7 +910,7 @@ impl Looking<'_> {
         let texts = [self.text(0, a), self.text(1, b)];
         move |x: f32, y: f32| {
             let mut texts = texts.iter().flatten();
-            texts.any(|t| t.glyphs.iter().any(|g| holds(&g.rect, 4.0, x, y)))
+            texts.any(|t| t.glyphs.iter().any(|g| holds(&g.rect, BESIDE, x, y)))
         }
     }
 
@@ -1062,8 +1064,11 @@ fn holds(r: &Rect, near: f32, x: f32, y: f32) -> bool {
     x >= r.x - near && x <= r.x + r.w + near && y >= r.y - near && y <= r.y + r.h + near
 }
 
-fn touches(a: &Rect, b: &Rect) -> bool {
-    a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h
+fn touches_near(a: &Rect, b: &Rect, near: f32) -> bool {
+    a.x <= b.x + b.w + near
+        && b.x <= a.x + a.w + near
+        && a.y <= b.y + b.h + near
+        && b.y <= a.y + a.h + near
 }
 
 fn is_within(a: &Rect, b: &Rect) -> bool {
@@ -1342,7 +1347,7 @@ fn compare(
             let away = |by: f32, x: f32, y: f32| !but.iter().any(|r| holds(r, by, x * w, y * h));
             // A little of a letter lies outside of its box, and a place is a little larger than
             // what is in it.
-            let counts = |x: f32, y: f32| away(4.0, x, y);
+            let counts = |x: f32, y: f32| away(BESIDE, x, y);
             let exactly = |x: f32, y: f32| away(1.5, x, y);
             // Words with another color are listed for it.
             let colored: Vec<Rect> = plan
@@ -1371,7 +1376,7 @@ fn compare(
                 }
                 How::Edited => {
                     let pictures = look.on_pictures(a, b);
-                    let letters = |x: f32, y: f32| changed.iter().any(|r| holds(r, 4.0, x, y));
+                    let letters = |x: f32, y: f32| changed.iter().any(|r| holds(r, BESIDE, x, y));
                     let drawings = look.on_other_drawings(a, b);
                     // Some of the drawings are at places that nobody knows.
                     let anywhere = look.is_complex(a, b);
